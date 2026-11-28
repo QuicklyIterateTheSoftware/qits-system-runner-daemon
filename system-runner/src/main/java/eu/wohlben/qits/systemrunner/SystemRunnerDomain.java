@@ -13,6 +13,7 @@ import eu.wohlben.qits.runner.toolkit.RunnerDomain;
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
 import eu.wohlben.qits.runner.toolkit.RunnerSession;
 import eu.wohlben.qits.runner.toolkit.RunnerSettings;
+import eu.wohlben.qits.runner.toolkit.SuccessorNetworking;
 import eu.wohlben.qits.runner.toolkit.TeardownItem;
 import eu.wohlben.qits.runner.toolkit.health.HealthChecks;
 import eu.wohlben.qits.runner.toolkit.health.HealthContext;
@@ -192,6 +193,13 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * rollover ({@link #successorDns()}) — always asked afresh (qits-2068, qits-2090).
    */
   private final NodeTunnel nodeTunnel;
+
+  /**
+   * The resolver edge on {@code qits-private}, where the node's daemon has one: a lease's at its
+   * create ({@link LeaseLauncher}) and the successor's at each rollover ({@link
+   * #successorNetworking()}, qits-2775).
+   */
+  private final PrivateEdge privateEdge;
 
   /** Keeps the node's {@code qits-node-tunnel} at the served one (qits-2385). */
   private final NodeTunnelUpdate nodeTunnelUpdate;
@@ -443,7 +451,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             unlessClosing(pullWork), unlessClosing(warmWork), this::reconvergeSoon, clock);
     this.dockerWork = daemonPool("system-runner-docker", DOCKER_THREADS);
     this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker);
-    PrivateEdge privateEdge = new PrivateEdge(docker, resolvConf);
+    this.privateEdge = new PrivateEdge(docker, resolvConf);
     this.loginProbe =
         new LoginProbe(
             identity,
@@ -552,6 +560,24 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       LOG.infof("system-runner starts its successor via the node tunnel, resolvers %s", dns);
     }
     return dns;
+  }
+
+  /**
+   * Where the toolkit starts this runner's successor, asked at each rollover on the self-update
+   * thread (qits-2775). Where the node's daemon has the private edge — the platform host — the
+   * successor joins {@code qits-private} with the edge's VIP first and the runner's upstreams after
+   * ({@link PrivateEdge#successorResolvers()}), as its leases do. Elsewhere it is {@link
+   * #successorDns()} and no network, the argv as before. Never throws.
+   */
+  @Override
+  public SuccessorNetworking successorNetworking() {
+    Optional<List<String>> edge = privateEdge.successorResolvers();
+    if (edge.isPresent()) {
+      LOG.infof(
+          "system-runner starts its successor on %s, resolvers %s", PrivateEdge.NETWORK, edge.get());
+      return new SuccessorNetworking(edge.get(), List.of(PrivateEdge.NETWORK));
+    }
+    return SuccessorNetworking.resolvers(successorDns());
   }
 
   @Override

@@ -18,6 +18,7 @@ import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
 import eu.wohlben.qits.runner.toolkit.RunnerRuntime;
 import eu.wohlben.qits.runner.toolkit.RunnerSettings;
 import eu.wohlben.qits.runner.toolkit.SelfUpdate;
+import eu.wohlben.qits.runner.toolkit.SuccessorNetworking;
 import eu.wohlben.qits.runner.toolkit.TeardownItem;
 import eu.wohlben.qits.runner.toolkit.Telemetry;
 import eu.wohlben.qits.runner.toolkit.testing.FakeDocker;
@@ -974,6 +975,46 @@ class EstateReconcileTest {
     start();
 
     assertEquals(List.of(), domain.successorDns());
+  }
+
+  /**
+   * qits-2775: on the platform host the successor joins qits-private with the edge's VIP first and
+   * the runner's upstreams after, as a lease does, and the tunnel is never asked.
+   */
+  @Test
+  void whereThePrivateEdgeIsVisibleTheSuccessorJoinsQitsPrivateWithItsVipFirst()
+      throws Exception {
+    nodeTunnelUp();
+    privateEdgeVisible();
+    start();
+
+    assertEquals(
+        new SuccessorNetworking(
+            List.of("10.231.0.2", "192.168.188.1", "1.1.1.1"), List.of(PrivateEdge.NETWORK)),
+        domain.successorNetworking());
+    long asked = askedHere();
+    domain.successorNetworking();
+    assertEquals(asked, askedHere(), "the tunnel is never asked where the edge answers");
+  }
+
+  /** qits-2775: off the platform host the successor is the tunnel's resolvers and no network. */
+  @Test
+  void withoutThePrivateEdgeTheSuccessorIsTheTunnelsResolversAndNoNetwork() throws Exception {
+    nodeTunnelUp();
+    start();
+
+    assertEquals(
+        SuccessorNetworking.resolvers(List.of("100.96.0.1", "192.168.188.1")),
+        domain.successorNetworking());
+  }
+
+  /** qits-2775: with neither, the successor is exactly as before: no resolvers, no network. */
+  @Test
+  void withNeitherTheSuccessorHasNoResolversAndNoNetwork() throws Exception {
+    Files.writeString(resolvConf, "nameserver 192.168.188.1\n");
+    start();
+
+    assertEquals(SuccessorNetworking.NONE, domain.successorNetworking());
   }
 
   @Test

@@ -187,9 +187,13 @@ The same answer (`NodeTunnel.resolvers()`, qits-2090) is given to the runner's o
 containers, each time asked afresh:
 
 - **The runner's own container**, from its next rollover: the toolkit asks
-  `SystemRunnerDomain.successorDns()` each time it builds the successor's `docker run`, and each
-  resolver becomes one `--dns`, logged as `system-runner starts its successor via the node tunnel,
-  resolvers [...]`. On the platform host, or where the tunnel is silent, the answer is empty and the
+  `SystemRunnerDomain.successorNetworking()` each time it builds the successor, and each resolver
+  becomes one `--dns`. On the platform host (qits-2775) the answer is `PrivateEdge`'s, the one a
+  lease gets: the edge's VIP, then the runner's upstreams, and the network `qits-private`. The
+  toolkit then creates the successor on its own network, joins it to `qits-private`, and only then
+  starts it, logged as `system-runner starts its successor on qits-private, resolvers [...]`.
+  Elsewhere it is `successorDns()`, the tunnel's answer, logged as `system-runner starts its
+  successor via the node tunnel, resolvers [...]`, and no network. Where neither answers, the
   successor runs with the node's resolvers, as before.
 - **buildkitd**: asked once per `BuildPlane.ensure`, the list goes in as one `--dns` each right
   after `--network <build network>` and into the builder's stamp — only when it is non-empty, so a

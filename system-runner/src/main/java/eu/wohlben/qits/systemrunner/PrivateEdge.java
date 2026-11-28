@@ -184,6 +184,39 @@ final class PrivateEdge {
     }
   }
 
+  /**
+   * The resolvers this runner's own successor is started with on {@code qits-private} (qits-2775):
+   * the edge's VIP, then the runner's upstreams — the very list {@link #apply} gives a lease — when
+   * the lookup finds all of it, else empty. Logged as {@link #apply} logs: WARN when the overlay is
+   * here and something is missing, DEBUG on a node without it. Never throws.
+   */
+  Optional<List<String>> successorResolvers() {
+    try {
+      Lookup lookup = lookup();
+      if (!lookup.found()) {
+        if (lookup.overlay() || lookup.why() != null) {
+          LOG.warnf(
+              "system-runner starts its successor off the private edge%s: %s",
+              lookup.overlay() ? " although this node has the " + NETWORK + " network" : "",
+              lookup.why());
+        } else {
+          LOG.debugf(
+              "system-runner starts its successor off the private edge: this node has no %s"
+                  + " network",
+              NETWORK);
+        }
+        return Optional.empty();
+      }
+      List<String> dns = new ArrayList<>();
+      dns.add(lookup.vip());
+      dns.addAll(lookup.upstreams());
+      return Optional.of(List.copyOf(dns));
+    } catch (RuntimeException e) {
+      LOG.warnf("system-runner starts its successor off the private edge: %s", e.getMessage());
+      return Optional.empty();
+    }
+  }
+
   private ContainerSpec resolve(ContainerSpec spec, String containerName) {
     Lookup lookup = lookup();
     if (!lookup.found()) {
