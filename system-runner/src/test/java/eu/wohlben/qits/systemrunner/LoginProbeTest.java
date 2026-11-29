@@ -255,13 +255,14 @@ class LoginProbeTest {
         runnerDocker,
         volumes,
         Clock.fixed(NOW, ZoneOffset.UTC),
-        new ClaudeHandOver(runnerDocker, volumes, new TargetNames(IDENTITY, "r1"), egress));
+        new ClaudeHandOver(
+                runnerDocker, volumes, new TargetNames(IDENTITY, "r1"), egress, Clock.fixed(NOW, ZoneOffset.UTC)));
   }
 
   @Test
   void withThePlaceholderOnTheVolumeAHeldLoginWithNoRefreshErrorIsPresent() throws Exception {
     FakeEgressDoor egress = new FakeEgressDoor();
-    docker.answerFor("run", "read", 0, ClaudeHandOverTest.PLACEHOLDER + "\n", "");
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.read(ClaudeHandOverTest.PLACEHOLDER), "");
     kimiExits(0);
 
     assertEquals(
@@ -281,7 +282,7 @@ class LoginProbeTest {
   void withThePlaceholderOnTheVolumeNothingHeldIsAbsent() throws Exception {
     FakeEgressDoor egress = new FakeEgressDoor();
     egress.getBody = FakeEgressDoor.NOT_HELD;
-    docker.answerFor("run", "read", 0, ClaudeHandOverTest.PLACEHOLDER + "\n", "");
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.read(ClaudeHandOverTest.PLACEHOLDER), "");
     kimiExits(0);
 
     assertEquals(
@@ -294,7 +295,7 @@ class LoginProbeTest {
       throws Exception {
     FakeEgressDoor egress = new FakeEgressDoor();
     egress.getBody = FakeEgressDoor.held("invalid_grant: refresh token revoked");
-    docker.answerFor("run", "read", 0, ClaudeHandOverTest.PLACEHOLDER + "\n", "");
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.read(ClaudeHandOverTest.PLACEHOLDER), "");
     kimiExits(0);
     LoginProbe probe = probeHandingOverTo(egress);
 
@@ -310,7 +311,7 @@ class LoginProbeTest {
   @Test
   void aRealLoginIsHandedOverOnTheProbeTickAndThenReadsQitsEgresssState() throws Exception {
     FakeEgressDoor egress = new FakeEgressDoor();
-    docker.answerFor("run", "read", 0, ClaudeHandOverTest.REAL + "\n", "");
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.read(ClaudeHandOverTest.REAL), "");
     kimiExits(0);
 
     assertEquals(
@@ -318,15 +319,15 @@ class LoginProbeTest {
         probeHandingOverTo(egress).probe(runnerDocker.driver(), IMAGE, pull).claude());
     assertEquals(List.of("adopt"), egress.puts.stream().map(FakeEgressDoor.Put::mode).toList());
     assertEquals(
-        List.of("read", "write", "check", LoginProbe.KIMI_CHECK),
+        List.of("read", "read", "write", "check", LoginProbe.KIMI_CHECK),
         docker.calls("run").stream().map(List::getLast).toList());
   }
 
   @Test
   void aLoginTheGuardHoldsBackIsStillProbedWithAuthStatus() throws Exception {
     FakeEgressDoor egress = new FakeEgressDoor();
-    docker.answerFor("run", "read", 0, ClaudeHandOverTest.REAL + "\n", "");
-    docker.answerFor("ps", "{{.ID}} {{.Names}}", 0, "c0ffee000001 qits-workspace-old\n", "");
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.read(ClaudeHandOverTest.REAL), "");
+    docker.answerFor("ps", ClaudeHandOver.PS_FORMAT, 0, "c0ffee000001 running qits-workspace-old\n", "");
     claudeSays(0, "{\"loggedIn\": true}");
     kimiExits(0);
 

@@ -254,7 +254,8 @@ class SignInsTest {
             runnerDocker,
             volumes,
             Clock.fixed(Instant.EPOCH, ZoneOffset.UTC),
-            new ClaudeHandOver(runnerDocker, volumes, new TargetNames(IDENTITY, "r1"), egress));
+            new ClaudeHandOver(
+                runnerDocker, volumes, new TargetNames(IDENTITY, "r1"), egress, Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)));
     return signIns(handingOver, volumes, SignIns.DEADLINE);
   }
 
@@ -262,7 +263,7 @@ class SignInsTest {
   void aClaudeLoginRunsAgainstAThrowawayVolumeGoesToQitsEgressAndLeavesThePlaceholder()
       throws Exception {
     FakeEgressDoor egress = new FakeEgressDoor();
-    docker.answerFor("run", "read", 0, ClaudeHandOverTest.REAL + "\n", "");
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.read(ClaudeHandOverTest.REAL), "");
     SignIns signIns = signInsHandingOverTo(egress);
     signIns.start(new SignIn(S1, "claude"), IMAGE, runnerDocker.driver(), pull);
 
@@ -305,7 +306,7 @@ class SignInsTest {
   void aRefusedReplaceFailsTheSignInAndNeverWritesTheLoginToTheSharedVolume() throws Exception {
     FakeEgressDoor egress = new FakeEgressDoor();
     egress.putStatus = 500;
-    docker.answerFor("run", "read", 0, ClaudeHandOverTest.REAL + "\n", "");
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.read(ClaudeHandOverTest.REAL), "");
     SignIns signIns = signInsHandingOverTo(egress);
     signIns.start(new SignIn(S1, "claude"), IMAGE, runnerDocker.driver(), pull);
     FakeRunning login = processes.last();
@@ -361,7 +362,7 @@ class SignInsTest {
   void aLoginQitsEgressHoldsIsAlreadySignedInAndOneWithARefreshErrorSignsInAgain()
       throws Exception {
     FakeEgressDoor egress = new FakeEgressDoor();
-    docker.answerFor("run", "read", 0, ClaudeHandOverTest.PLACEHOLDER + "\n", "");
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.read(ClaudeHandOverTest.PLACEHOLDER), "");
     docker.answerFor("run", "status", 0, "{\"loggedIn\": true}\n", "");
     SignIns signIns = signInsHandingOverTo(egress);
 

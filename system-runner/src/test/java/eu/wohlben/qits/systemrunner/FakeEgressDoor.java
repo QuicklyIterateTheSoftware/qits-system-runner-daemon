@@ -29,9 +29,17 @@ final class FakeEgressDoor implements EgressCredentialDoor {
   static final String NOT_HELD =
       "{\"held\":false,\"expiresAt\":null,\"scopes\":null,\"lastRefreshError\":null}";
 
+  /** Run on each PUT, before it answers: a suite's way to change the file meanwhile. */
+  volatile ThrowingRunnable onPut = () -> {};
+
+  interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
   @Override
   public Answer put(String mode, String body) throws Exception {
     puts.add(new Put(mode, body));
+    onPut.run();
     if (putFails != null) {
       throw putFails;
     }

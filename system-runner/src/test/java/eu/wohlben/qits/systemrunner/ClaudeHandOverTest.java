@@ -12,7 +12,10 @@ import eu.wohlben.qits.runner.toolkit.testing.FakeDocker;
 import io.vertx.core.json.JsonObject;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -40,7 +43,8 @@ class ClaudeHandOverTest {
   private static final String IMAGE = "registry.qits.example.eu/qits/workspace:2026.1126.1";
   private static final String DOT_CLAUDE = "qits-system-runner-dot-claude-r1";
   private static final String BOX = "qits-system-runner-claude-credential-r1";
-  private static final String PS_FORMAT = "{{.ID}} {{.Names}}";
+  private static final String PS_FORMAT = ClaudeHandOver.PS_FORMAT;
+  private static final Instant NOW = Instant.parse("2026-11-29T20:00:00Z");
   private static final String LABEL_FORMAT =
       "{{index .Config.Labels \"eu.wohlben.qits.egress-hook\"}}";
 
@@ -97,7 +101,8 @@ class ClaudeHandOverTest {
             runnerDocker,
             new TargetVolumes(IDENTITY, "r1", ExternalVolumes.NONE),
             new TargetNames(IDENTITY, "r1"),
-            egress);
+            egress,
+            Clock.fixed(NOW, ZoneOffset.UTC));
     java.util.logging.Logger.getLogger("").addHandler(capture);
   }
 
@@ -152,7 +157,7 @@ class ClaudeHandOverTest {
     egress.putStatus = 503;
 
     assertEquals(ClaudeHandOver.Kind.REAL, handOver.handOver(runnerDocker.driver(), IMAGE));
-    assertEquals(List.of("read"), lastArgsOfRuns(), "no write");
+    assertEquals(List.of("read"), lastArgsOfRuns(), "no write, no re-read");
 
     egress.putStatus = 400;
     assertEquals(ClaudeHandOver.Kind.REAL, handOver.handOver(runnerDocker.driver(), IMAGE));
@@ -177,7 +182,7 @@ class ClaudeHandOverTest {
   @Test
   void theGuardBlocksOnAContainerWhoseImageIsNotLabelledWithTheHook() throws Exception {
     fileHolds(REAL);
-    running("c0ffee000001 qits-workspace-old");
+    running("c0ffee000001 running qits-workspace-old");
     imageOf("c0ffee000001", "sha256:0ld", "");
 
     assertEquals(ClaudeHandOver.Kind.REAL, handOver.handOver(runnerDocker.driver(), IMAGE));
@@ -197,7 +202,7 @@ class ClaudeHandOverTest {
   @Test
   void theGuardBlocksOnAHookedContainerWithoutAPlatformTrustAnchor() throws Exception {
     fileHolds(REAL);
-    running("c0ffee000002 qits-desk-unanchored");
+    running("c0ffee000002 running qits-desk-unanchored");
     imageOf("c0ffee000002", "sha256:h00k", "1");
     docker.answerFor("exec", ClaudeHandOver.ANCHOR_CHECK, 1, "", "");
 
@@ -224,7 +229,7 @@ class ClaudeHandOverTest {
   @Test
   void anExecThatCannotRunIsNoAnchorEither() throws Exception {
     fileHolds(REAL);
-    running("c0ffee000003 qits-agent-noshell");
+    running("c0ffee000003 running qits-agent-noshell");
     imageOf("c0ffee000003", "sha256:h00k", "1");
     docker.answerFor("exec", ClaudeHandOver.ANCHOR_CHECK, 126, "", "OCI runtime exec failed");
 
@@ -235,15 +240,15 @@ class ClaudeHandOverTest {
   @Test
   void aHookedAnchoredContainerPassesAndItsImageIsReadByTheIdItRunsNotATag() throws Exception {
     fileHolds(REAL);
-    running("c0ffee000004 qits-workspace-new");
+    running("c0ffee000004 running qits-workspace-new");
     imageOf("c0ffee000004", "sha256:h00k", "1");
 
     assertEquals(ClaudeHandOver.Kind.PLACEHOLDER, handOver.handOver(runnerDocker.driver(), IMAGE));
 
     assertEquals(
-        List.of("ps", "--filter", "volume=" + DOT_CLAUDE, "--format", PS_FORMAT),
+        List.of("ps", "-a", "--filter", "volume=" + DOT_CLAUDE, "--format", PS_FORMAT),
         docker.calls("ps").getFirst(),
-        "running containers only, every one mounting the credential volume");
+        "every container mounting the credential volume, running or stopped");
     assertEquals(
         List.of("inspect", "--type", "container", "--format", "{{.Image}}", "c0ffee000004"),
         docker.calls("inspect").getFirst());
@@ -252,6 +257,183 @@ class ClaudeHandOverTest {
             List.of("image", "inspect", "--format", LABEL_FORMAT, "sha256:h00k")),
         docker.calls("image")::toString);
     assertEquals(1, egress.puts.size());
+  }
+
+  @Test
+  void aStoppedContainerOnAnUnhookedImageBlocks() throws Exception {
+    fileHolds(REAL);
+    running("c0ffee000005 exited qits-workspace-stopped-old");
+    imageOf("c0ffee000005", "sha256:0ld", "");
+
+    assertEquals(ClaudeHandOver.Kind.REAL, handOver.handOver(runnerDocker.driver(), IMAGE));
+
+    assertTrue(egress.puts.isEmpty());
+    assertEquals(List.of("read"), lastArgsOfRuns());
+    assertTrue(
+        logged.stream()
+            .anyMatch(
+                l ->
+                    l.contains("qits-workspace-stopped-old (exited)")
+                        && l.contains("eu.wohlben.qits.egress-hook=1")),
+        logged::toString);
+  }
+
+  @Test
+  void aStoppedContainerOnAHookedImageBlocksTooForItsAnchorCannotBeChecked() throws Exception {
+    fileHolds(REAL);
+    running(
+        "c0ffee000006 running qits-workspace-new",
+        "c0ffee000007 exited qits-desk-stopped",
+        "c0ffee000008 created qits-agent-created");
+    imageOf("c0ffee000006", "sha256:h00k", "1");
+    imageOf("c0ffee000007", "sha256:h00k", "1");
+    imageOf("c0ffee000008", "sha256:h00k", "1");
+
+    assertEquals(ClaudeHandOver.Kind.REAL, handOver.handOver(runnerDocker.driver(), IMAGE));
+
+    assertTrue(egress.puts.isEmpty(), "nothing is handed over");
+    assertEquals(List.of("read"), lastArgsOfRuns());
+    assertEquals(
+        List.of(List.of("exec", "c0ffee000006", "sh", "-c", ClaudeHandOver.ANCHOR_CHECK)),
+        docker.calls("exec"),
+        "only a running container is exec'd into");
+    assertTrue(
+        logged.stream()
+            .anyMatch(
+                l ->
+                    l.contains("qits-desk-stopped (exited)")
+                        && l.contains("qits-agent-created (created)")
+                        && l.contains("start or remove them")
+                        && !l.contains("qits-workspace-new")),
+        logged::toString);
+  }
+
+  // --- the refresh race --------------------------------------------------------------------------
+
+  @Test
+  void aLoginExpiringWithinTwoHoursWaitsForTheNextTick() throws Exception {
+    long soon = NOW.plus(Duration.ofMinutes(119)).toEpochMilli();
+    fileHolds(REAL.replace("\"expiresAt\":1796126400000", "\"expiresAt\":" + soon));
+
+    assertEquals(ClaudeHandOver.Kind.REAL, handOver.handOver(runnerDocker.driver(), IMAGE));
+
+    assertTrue(egress.puts.isEmpty());
+    assertTrue(docker.calls("ps").isEmpty(), "not even the guard is asked");
+    assertEquals(List.of("read"), lastArgsOfRuns());
+    assertTrue(logged.stream().anyMatch(l -> l.contains("expires within 2 h")), logged::toString);
+  }
+
+  @Test
+  void aFileRefreshedBetweenThePutAndTheRenameIsReplacedThenRenamed() throws Exception {
+    fileHolds(REAL);
+    String refreshed =
+        REAL.replace(ACCESS, "sk-ant-oat01-REFRESHED-ACCESS")
+            .replace(REFRESH, "sk-ant-ort01-REFRESHED-REFRESH");
+    egress.onPut =
+        () -> {
+          if (egress.puts.size() == 1) {
+            fileHolds(refreshed);
+          }
+        };
+
+    assertEquals(ClaudeHandOver.Kind.PLACEHOLDER, handOver.handOver(runnerDocker.driver(), IMAGE));
+
+    assertEquals(
+        List.of("adopt", "replace"), egress.puts.stream().map(FakeEgressDoor.Put::mode).toList());
+    assertEquals(
+        "sk-ant-ort01-REFRESHED-REFRESH",
+        new JsonObject(egress.puts.getLast().body()).getString("refreshToken"),
+        "the refreshed login is what qits-egress ends up holding");
+    assertEquals(List.of("read", "read", "read", "write"), lastArgsOfRuns());
+    String expected = read(refreshed).substring(0, 64);
+    assertTrue(
+        docker.calls("run").getLast().contains(ClaudeHandOver.EXPECT_ENV + "=" + expected),
+        "the rename is conditional on the file still being the one egress holds");
+    assertTrue(
+        logged.stream().noneMatch(l -> l.contains("REFRESHED")), "no token logged: " + logged);
+  }
+
+  @Test
+  void aFileThatChangesInEveryRoundIsNeverRenamed() throws Exception {
+    fileHolds(REAL);
+    int[] version = {0};
+    egress.onPut =
+        () -> {
+          version[0]++;
+          fileHolds(
+              REAL.replace(REFRESH, "sk-ant-ort01-ROUND-" + version[0])
+                  .replace(ACCESS, "sk-ant-oat01-ROUND-" + version[0]));
+        };
+
+    assertEquals(ClaudeHandOver.Kind.REAL, handOver.handOver(runnerDocker.driver(), IMAGE));
+
+    assertEquals(
+        List.of("adopt", "replace", "replace", "replace"),
+        egress.puts.stream().map(FakeEgressDoor.Put::mode).toList(),
+        "the adoption, then one replace per round");
+    assertFalse(lastArgsOfRuns().contains("write"), "never renamed: " + lastArgsOfRuns());
+    assertTrue(
+        logged.stream().anyMatch(l -> l.contains("changed in each of 3 rounds")),
+        logged::toString);
+  }
+
+  @Test
+  void aRenameTheScriptRefusesBecauseTheFileChangedIsReadAgainNotTakenForDone() throws Exception {
+    fileHolds(REAL);
+    docker.answerFor("run", "write", ClaudeHandOver.CHANGED_EXIT, "", "changed since it was read");
+
+    assertEquals(ClaudeHandOver.Kind.REAL, handOver.handOver(runnerDocker.driver(), IMAGE));
+    assertEquals(
+        List.of("read", "read", "write", "read", "write", "read", "write"), lastArgsOfRuns());
+  }
+
+  @Test
+  void theScriptReadsWithADigestAndRenamesOnlyWhileTheFileIsUnchanged() throws Exception {
+    Path config = dir.resolve("home").resolve(".claude");
+    assertEquals(3, script(config, "read", null, null).exitCode, "no file yet");
+
+    assertEquals(0, script(config, "write", REAL, null).exitCode, "an unconditional write");
+    Path file = config.resolve(".credentials.json");
+    assertEquals(
+        "rw-------",
+        java.nio.file.attribute.PosixFilePermissions.toString(
+            java.nio.file.Files.getPosixFilePermissions(file)),
+        "chmod 600");
+    Run read = script(config, "read", null, null);
+    assertEquals(0, read.exitCode);
+    assertEquals(read(REAL), read.stdout, "the digest of the file, then the file");
+
+    String digest = read.stdout.substring(0, 64);
+    java.nio.file.Files.writeString(file, "{\"changed\":true}\n");
+    assertEquals(4, script(config, "write", PLACEHOLDER, digest).exitCode, "changed: no rename");
+    assertEquals("{\"changed\":true}\n", java.nio.file.Files.readString(file));
+    try (var left = java.nio.file.Files.list(config)) {
+      assertEquals(1, left.count(), "no temp file left behind");
+    }
+
+    String now = script(config, "read", null, null).stdout.substring(0, 64);
+    assertEquals(0, script(config, "write", PLACEHOLDER, now).exitCode);
+    assertEquals(PLACEHOLDER + "\n", java.nio.file.Files.readString(file));
+  }
+
+  private record Run(int exitCode, String stdout) {}
+
+  /** {@link ClaudeHandOver#SCRIPT} under a real bash, as the container runs it. */
+  private static Run script(Path config, String mode, String content, String expect)
+      throws Exception {
+    ProcessBuilder run =
+        new ProcessBuilder("bash", "-c", ClaudeHandOver.SCRIPT, ClaudeHandOver.SCRIPT_NAME, mode);
+    run.environment().put("CLAUDE_CONFIG_DIR", config.toString());
+    if (content != null) {
+      run.environment().put(ClaudeHandOver.CONTENT_ENV, content);
+    }
+    if (expect != null) {
+      run.environment().put(ClaudeHandOver.EXPECT_ENV, expect);
+    }
+    run.redirectError(ProcessBuilder.Redirect.DISCARD);
+    Process process = run.start();
+    String out = new String(process.getInputStream().readAllBytes());
+    return new Run(process.waitFor(), out);
   }
 
   @Test
@@ -330,7 +512,15 @@ class ClaudeHandOverTest {
   // --- fixtures ----------------------------------------------------------------------------------
 
   private void fileHolds(String json) throws Exception {
-    docker.answerFor("run", "read", 0, json + "\n", "");
+    docker.answerFor("run", "read", 0, read(json), "");
+  }
+
+  /** What the {@code read} mode prints for a file holding {@code json}: its SHA-256, then it. */
+  static String read(String json) {
+    String file = json + "\n";
+    return NodeTunnelUpdate.sha256(file.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        + "\n"
+        + file;
   }
 
   private void running(String... rows) throws Exception {
