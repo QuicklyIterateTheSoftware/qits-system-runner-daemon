@@ -56,6 +56,12 @@
              golden masters yet: its pin joins here when it does. -->
         <qits.observability-golden-masters.version>2026.1126.34016</qits.observability-golden-masters.version>
 
+        <!-- qits-egress's recordings of its Claude credential doors (qits-2665): the states "a claude
+             credential is held" and "no claude credential is held", which EgressCredentialPactTest
+             pacts the runner's hand-over and login state against. A first adoption, so this pin was
+             set by hand; the maintenance bump moves it from here on. -->
+        <qits.egress-golden-masters.version>2026.1126.60653</qits.egress-golden-masters.version>
+
         <!-- Where the platform publishes it. Overridden by CI (-Dqits.maven.repository.url), derived
              from QITS_DOMAIN; the default below is the public host. -->
         <qits.maven.repository.url>https://registry.qits.wohlben.eu/artifacts/maven/maven</qits.maven.repository.url>
@@ -125,6 +131,12 @@
                 <groupId>eu.wohlben.qits</groupId>
                 <artifactId>qits-observability-golden-masters</artifactId>
                 <version>${qits.observability-golden-masters.version}</version>
+                <scope>test</scope>
+            </dependency>
+            <dependency>
+                <groupId>eu.wohlben.qits</groupId>
+                <artifactId>qits-egress-golden-masters</artifactId>
+                <version>${qits.egress-golden-masters.version}</version>
                 <scope>test</scope>
             </dependency>
         </dependencies>

@@ -242,6 +242,152 @@ class SignInsTest {
     assertTrue(docker.calls("run").isEmpty(), "no auth status, no first-run keys for kimi");
   }
 
+  // --- claude via qits-egress (qits-2665) ---------------------------------------------------------
+
+  private static final String CLAUDE_HOME = "qits-system-runner-claude-sign-in-home-r1";
+
+  private SignIns signInsHandingOverTo(FakeEgressDoor egress) {
+    LoginProbe handingOver =
+        new LoginProbe(
+            IDENTITY,
+            "r1",
+            runnerDocker,
+            volumes,
+            Clock.fixed(Instant.EPOCH, ZoneOffset.UTC),
+            new ClaudeHandOver(runnerDocker, volumes, new TargetNames(IDENTITY, "r1"), egress));
+    return signIns(handingOver, volumes, SignIns.DEADLINE);
+  }
+
+  @Test
+  void aClaudeLoginRunsAgainstAThrowawayVolumeGoesToQitsEgressAndLeavesThePlaceholder()
+      throws Exception {
+    FakeEgressDoor egress = new FakeEgressDoor();
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.REAL + "\n", "");
+    SignIns signIns = signInsHandingOverTo(egress);
+    signIns.start(new SignIn(S1, "claude"), IMAGE, runnerDocker.driver(), pull);
+
+    assertEquals(
+        List.of(
+            runnerDocker.binary(), "run", "--rm", "--name", CLAUDE_BOX, "-i", "--user", "1000",
+            "--entrypoint", "claude", "-v", CLAUDE_HOME + ":/claude-home", "-e",
+            "HOME=/claude-home", "-e", "CLAUDE_CONFIG_DIR=/claude-home/.claude", IMAGE, "auth",
+            "login"),
+        processes.argv(),
+        "auth login never mounts the credential volume");
+    assertTrue(docker.volumes().containsKey(CLAUDE_HOME), "the throwaway volume is made first");
+
+    FakeRunning login = processes.last();
+    login.print("If the browser didn't open, visit: " + CLAUDE_URL + "\nPaste code here > ");
+    signIns.code(new SignInCode(S1, "c0de#st4te"));
+    login.exit(0);
+
+    assertEquals(SignInState.SUCCEEDED, sent.getLast().state(), sent::toString);
+    assertEquals(List.of("replace"), egress.puts.stream().map(FakeEgressDoor.Put::mode).toList());
+    List<List<String>> runs = docker.calls("run");
+    List<String> readHome =
+        runs.stream().filter(c -> c.getLast().equals("read")).toList().getLast();
+    assertTrue(readHome.contains(CLAUDE_HOME + ":/claude-home"), "the login is read off the home");
+    List<String> write = runs.stream().filter(c -> c.getLast().equals("write")).findFirst().get();
+    assertTrue(write.contains(DOT_CLAUDE + ":/claude-home"), "the placeholder, to the shared one");
+    assertTrue(
+        write.stream()
+            .anyMatch(a -> a.startsWith("QITS_CLAUDE_CREDENTIAL=") && a.contains("qits-egress-placeholder")),
+        write::toString);
+    for (List<String> call : docker.calls()) {
+      assertFalse(
+          String.join(" ", call).contains(ClaudeHandOverTest.ACCESS), "a token in " + call);
+    }
+    assertFalse(docker.volumes().containsKey(CLAUDE_HOME), "the throwaway volume is gone");
+    assertEquals(1, probed.get());
+  }
+
+  @Test
+  void aRefusedReplaceFailsTheSignInAndNeverWritesTheLoginToTheSharedVolume() throws Exception {
+    FakeEgressDoor egress = new FakeEgressDoor();
+    egress.putStatus = 500;
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.REAL + "\n", "");
+    SignIns signIns = signInsHandingOverTo(egress);
+    signIns.start(new SignIn(S1, "claude"), IMAGE, runnerDocker.driver(), pull);
+    FakeRunning login = processes.last();
+    login.print("If the browser didn't open, visit: " + CLAUDE_URL + "\nPaste code here > ");
+    signIns.code(new SignInCode(S1, "c0de#st4te"));
+    login.exit(0);
+
+    SignInProgress last = sent.getLast();
+    assertEquals(SignInState.FAILED, last.state());
+    assertEquals("qits-egress refused the new claude login: it answered 500", last.detail());
+    assertTrue(
+        docker.calls("run").stream().noneMatch(c -> c.getLast().equals("write")),
+        "nothing is written to the credential volume");
+    assertTrue(
+        docker.calls("run").stream()
+            .noneMatch(c -> c.getLast().equals("check") || c.getLast().equals("apply")),
+        "no first-run keys for a sign-in that failed");
+    assertFalse(docker.volumes().containsKey(CLAUDE_HOME), "the throwaway volume is gone");
+    assertEquals(0, probed.get());
+    assertEquals(Optional.empty(), signIns.runningFor("claude"));
+
+    egress.putStatus = 204;
+    egress.putFails = new java.io.IOException("Connection refused");
+    signIns.start(new SignIn(S2, "claude"), IMAGE, runnerDocker.driver(), pull);
+    processes.last().exit(0);
+    assertEquals(SignInState.FAILED, sent.getLast().state());
+    assertEquals(
+        "could not hand the new claude login to qits-egress: Connection refused",
+        sent.getLast().detail());
+    assertTrue(docker.calls("run").stream().noneMatch(c -> c.getLast().equals("write")));
+  }
+
+  @Test
+  void aFailedOrCancelledClaudeLoginRemovesItsThrowawayVolume() throws Exception {
+    FakeEgressDoor egress = new FakeEgressDoor();
+    docker.answerFor("run", "read", 3, "", "");
+    SignIns signIns = signInsHandingOverTo(egress);
+
+    signIns.start(new SignIn(S1, "claude"), IMAGE, runnerDocker.driver(), pull);
+    processes.last().exit(1);
+    assertEquals(SignInState.FAILED, sent.getLast().state());
+    assertFalse(docker.volumes().containsKey(CLAUDE_HOME));
+
+    signIns.start(new SignIn(S2, "claude"), IMAGE, runnerDocker.driver(), pull);
+    assertTrue(docker.volumes().containsKey(CLAUDE_HOME));
+    signIns.cancel(new SignInCancel(S2));
+    assertEquals(SignInState.CANCELLED, sent.getLast().state());
+    assertFalse(docker.volumes().containsKey(CLAUDE_HOME));
+    assertTrue(egress.puts.isEmpty());
+  }
+
+  @Test
+  void aLoginQitsEgressHoldsIsAlreadySignedInAndOneWithARefreshErrorSignsInAgain()
+      throws Exception {
+    FakeEgressDoor egress = new FakeEgressDoor();
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.PLACEHOLDER + "\n", "");
+    docker.answerFor("run", "status", 0, "{\"loggedIn\": true}\n", "");
+    SignIns signIns = signInsHandingOverTo(egress);
+
+    signIns.start(new SignIn(S1, "claude"), IMAGE, runnerDocker.driver(), pull);
+    assertEquals(
+        new SignInProgress(S1, "claude", SignInState.SUCCEEDED, null, null, "already signed in"),
+        sent.getLast());
+    assertTrue(processes.started.isEmpty());
+
+    egress.getBody = FakeEgressDoor.held("invalid_grant");
+    signIns.start(new SignIn(S2, "claude"), IMAGE, runnerDocker.driver(), pull);
+    assertEquals(state(S2, "claude", SignInState.STARTING), sent.getLast());
+    assertEquals(1, processes.started.size(), "auth status's yes to a placeholder is not asked");
+  }
+
+  @Test
+  void kimiStillSignsInOnTheCredentialVolumeWithTheHandOverOn() throws Exception {
+    signInsHandingOverTo(new FakeEgressDoor())
+        .start(new SignIn(S1, "kimi"), IMAGE, runnerDocker.driver(), pull);
+
+    assertTrue(processes.argv().contains(DOT_CLAUDE + ":/claude-home"), processes.argv()::toString);
+    processes.last().exit(0);
+    assertEquals(SignInState.SUCCEEDED, sent.getLast().state());
+    assertTrue(docker.calls("run").isEmpty(), "no read, no write for kimi");
+  }
+
   // --- refusals ----------------------------------------------------------------------------------
 
   @Test

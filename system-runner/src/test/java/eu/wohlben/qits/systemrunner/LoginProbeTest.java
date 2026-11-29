@@ -245,6 +245,101 @@ class LoginProbeTest {
         docker.calls("run").stream().map(List::getLast).toList());
   }
 
+  // --- the login held by qits-egress (qits-2665) --------------------------------------------------
+
+  private LoginProbe probeHandingOverTo(FakeEgressDoor egress) {
+    TargetVolumes volumes = new TargetVolumes(IDENTITY, "r1", ExternalVolumes.NONE);
+    return new LoginProbe(
+        IDENTITY,
+        "r1",
+        runnerDocker,
+        volumes,
+        Clock.fixed(NOW, ZoneOffset.UTC),
+        new ClaudeHandOver(runnerDocker, volumes, new TargetNames(IDENTITY, "r1"), egress));
+  }
+
+  @Test
+  void withThePlaceholderOnTheVolumeAHeldLoginWithNoRefreshErrorIsPresent() throws Exception {
+    FakeEgressDoor egress = new FakeEgressDoor();
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.PLACEHOLDER + "\n", "");
+    kimiExits(0);
+
+    assertEquals(
+        new LoginState(LoginPresence.PRESENT, LoginPresence.PRESENT, NOW.toString(), DOT_CLAUDE),
+        probeHandingOverTo(egress).probe(runnerDocker.driver(), IMAGE, pull));
+    assertEquals(1, egress.gets);
+    assertTrue(egress.puts.isEmpty(), "a placeholder is never handed over");
+    assertFalse(
+        docker.calls("run").stream().anyMatch(c -> c.getLast().equals("status")),
+        "auth status says yes to a placeholder whatever qits-egress holds: not asked");
+    assertTrue(
+        docker.calls("run").stream().anyMatch(c -> c.getLast().equals("check")),
+        "the first-run keys are still made sure of");
+  }
+
+  @Test
+  void withThePlaceholderOnTheVolumeNothingHeldIsAbsent() throws Exception {
+    FakeEgressDoor egress = new FakeEgressDoor();
+    egress.getBody = FakeEgressDoor.NOT_HELD;
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.PLACEHOLDER + "\n", "");
+    kimiExits(0);
+
+    assertEquals(
+        LoginPresence.ABSENT,
+        probeHandingOverTo(egress).probe(runnerDocker.driver(), IMAGE, pull).claude());
+  }
+
+  @Test
+  void withThePlaceholderOnTheVolumeARefreshErrorIsAbsentAndAnUnreachableEgressUnknown()
+      throws Exception {
+    FakeEgressDoor egress = new FakeEgressDoor();
+    egress.getBody = FakeEgressDoor.held("invalid_grant: refresh token revoked");
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.PLACEHOLDER + "\n", "");
+    kimiExits(0);
+    LoginProbe probe = probeHandingOverTo(egress);
+
+    assertEquals(LoginPresence.ABSENT, probe.probe(runnerDocker.driver(), IMAGE, pull).claude());
+
+    egress.getStatus = 503;
+    assertEquals(
+        LoginPresence.UNKNOWN,
+        probe.probe(runnerDocker.driver(), IMAGE, pull).claude(),
+        "qits-egress not answering is no reason to sign in again");
+  }
+
+  @Test
+  void aRealLoginIsHandedOverOnTheProbeTickAndThenReadsQitsEgresssState() throws Exception {
+    FakeEgressDoor egress = new FakeEgressDoor();
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.REAL + "\n", "");
+    kimiExits(0);
+
+    assertEquals(
+        LoginPresence.PRESENT,
+        probeHandingOverTo(egress).probe(runnerDocker.driver(), IMAGE, pull).claude());
+    assertEquals(List.of("adopt"), egress.puts.stream().map(FakeEgressDoor.Put::mode).toList());
+    assertEquals(
+        List.of("read", "write", "check", LoginProbe.KIMI_CHECK),
+        docker.calls("run").stream().map(List::getLast).toList());
+  }
+
+  @Test
+  void aLoginTheGuardHoldsBackIsStillProbedWithAuthStatus() throws Exception {
+    FakeEgressDoor egress = new FakeEgressDoor();
+    docker.answerFor("run", "read", 0, ClaudeHandOverTest.REAL + "\n", "");
+    docker.answerFor("ps", "{{.ID}} {{.Names}}", 0, "c0ffee000001 qits-workspace-old\n", "");
+    claudeSays(0, "{\"loggedIn\": true}");
+    kimiExits(0);
+
+    assertEquals(
+        LoginPresence.PRESENT,
+        probeHandingOverTo(egress).probe(runnerDocker.driver(), IMAGE, pull).claude());
+    assertTrue(egress.puts.isEmpty());
+    assertEquals(0, egress.gets);
+    assertEquals(
+        List.of("read", "status", "check", LoginProbe.KIMI_CHECK),
+        docker.calls("run").stream().map(List::getLast).toList());
+  }
+
   @Test
   void theReadingsAreTheWorkspacesRunners() {
     assertEquals(LoginPresence.PRESENT, LoginProbe.claude(result(0, "{\"loggedIn\":true}", false)));
