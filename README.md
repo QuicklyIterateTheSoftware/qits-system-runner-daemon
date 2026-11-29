@@ -195,6 +195,10 @@ containers, each time asked afresh:
   Elsewhere it is `successorDns()`, the tunnel's answer, logged as `system-runner starts its
   successor via the node tunnel, resolvers [...]`, and no network. Where neither answers, the
   successor runs with the node's resolvers, as before.
+  The PREDECESSOR builds the successor, with its own code. So a release that changes this answer
+  takes effect one rollover after it lands: the runner that first carries it was started by the
+  old code, and only its own successor gets the new networking. On 2026-11-29 the localhost runner
+  rolled to 2026.1129.13729 still on `bridge` alone, and joined `qits-private` at the next release.
 - **buildkitd**: asked once per `BuildPlane.ensure`, the list goes in as one `--dns` each right
   after `--network <build network>` and into the builder's stamp — only when it is non-empty, so a
   builder without it keeps exactly the stamp it had and is not recreated by this change. On the
