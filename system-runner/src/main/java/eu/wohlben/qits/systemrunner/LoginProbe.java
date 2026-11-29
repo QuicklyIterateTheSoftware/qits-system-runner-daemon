@@ -29,7 +29,9 @@ import org.jboss.logging.Logger;
  *       stops a lease at its onboarding screen, so a login without them has them merged in here
  *       and is ABSENT when that fails (UNKNOWN when docker could not run the merge). A signed-out
  *       CLI has them merged in as well — they are not login state (qits-2088) — and reads ABSENT
- *       whatever the merge did;
+ *       whatever the merge did. <b>Before it, the hand-over</b> ({@link ClaudeHandOver},
+ *       qits-2665): a real login on the volume goes to qits-egress and the volume gets the
+ *       placeholder, and while it holds the placeholder qits-egress's state is the login's;
  *   <li>Kimi Code: the credential file's presence under {@code /claude-home/.kimi-code} — the flat
  *       {@code credentials} file or {@code credentials/kimi-code.json}.
  * </ul>
@@ -76,6 +78,7 @@ final class LoginProbe {
   private final TargetVolumes volumes;
   private final TargetNames names;
   private final ClaudeFirstRun firstRun;
+  private final ClaudeHandOver handOver;
   private final Clock clock;
 
   /**
@@ -87,13 +90,34 @@ final class LoginProbe {
       RunnerDocker docker,
       TargetVolumes volumes,
       Clock clock) {
+    this(identity, targetId, docker, volumes, clock, null);
+  }
+
+  /**
+   * The same, with Claude's login held by qits-egress (qits-2665): {@code handOver} runs on every
+   * probe before the claude check, and null is the runner from before it — the kill switch off, or
+   * no qits-egress URL derived from the server's.
+   */
+  LoginProbe(
+      RunnerIdentity identity,
+      String targetId,
+      RunnerDocker docker,
+      TargetVolumes volumes,
+      Clock clock,
+      ClaudeHandOver handOver) {
     this.identity = identity;
     this.targetId = targetId;
     this.docker = docker;
     this.volumes = volumes;
     this.names = new TargetNames(identity, targetId);
     this.firstRun = new ClaudeFirstRun(docker, volumes, names.firstRun());
+    this.handOver = handOver;
     this.clock = clock;
+  }
+
+  /** The hand-over to qits-egress, or null when this runner keeps the login on the volume. */
+  ClaudeHandOver handOver() {
+    return handOver;
   }
 
   /** The first-run keys, against the same volume under the same deadline. */
@@ -121,7 +145,7 @@ final class LoginProbe {
         }
         return unknown(checkedAt, volume);
       }
-      LoginPresence claude = claudeLogin(driver, image);
+      LoginPresence claude = claudeState(driver, image, true);
       if (claude == LoginPresence.PRESENT) {
         claude = firstRunKeys(driver, image);
       } else if (claude == LoginPresence.ABSENT) {
@@ -163,7 +187,26 @@ final class LoginProbe {
     return home.ok() ? Optional.empty() : Optional.of("no credential volume: " + home.detail());
   }
 
-  /** {@code claude auth status} alone, read as {@link #claude}: what a sign-in asks first. */
+  /**
+   * Claude's login: with the placeholder on the volume, qits-egress's state ({@link
+   * ClaudeHandOver#egressPresence}) — {@code auth status} says yes to a placeholder whatever
+   * qits-egress holds — else {@code claude auth status}. {@code handOver} runs the hand-over
+   * first; a sign-in only asks.
+   */
+  synchronized LoginPresence claudeState(ContainersDriver driver, String image, boolean handOver) {
+    if (this.handOver != null) {
+      ClaudeHandOver.Kind kind =
+          handOver
+              ? this.handOver.handOver(driver, image)
+              : this.handOver.onVolume(driver, image);
+      if (kind == ClaudeHandOver.Kind.PLACEHOLDER) {
+        return this.handOver.egressPresence();
+      }
+    }
+    return claudeLogin(driver, image);
+  }
+
+  /** {@code claude auth status} alone, read as {@link #claude}. */
   synchronized LoginPresence claudeLogin(ContainersDriver driver, String image) {
     driver.remove(names.loginProbe(), docker.deadline());
     return claude(docker.run(claudeArgv(image)));

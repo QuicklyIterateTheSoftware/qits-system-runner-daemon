@@ -311,7 +311,8 @@ start's log names each volume and where it came from (`env`, `recorded`, `own`).
 ### Signing in
 
 `qits targets sign-in` needs no shell on the node (qits-1593): the server sends `signIn`, and the
-runner runs the harness's own login in the probe image against the credential volume —
+runner runs the harness's own login in the probe image against the credential volume (for claude
+with the hand-over on, a throwaway volume instead — see "The Claude login lives in qits-egress") —
 `docker run --rm -i --name qits-system-runner-sign-in-<harness>-<id8> --user 1000 --entrypoint
 claude … auth login` (kimi: `--entrypoint kimi … login`) — relaying the url (and kimi's user code)
 as `signInProgress` and writing the code a `signInCode` carries to claude's stdin. An already
@@ -333,6 +334,56 @@ command from it, so it can never name another volume:
     docker run --rm -it --user 1000 --entrypoint claude -v <volume>:/claude-home -e HOME=/claude-home -e CLAUDE_CONFIG_DIR=/claude-home/.claude <probeImage>
 
 Kimi's has the same shape with `--entrypoint kimi … login`.
+
+### The Claude login lives in qits-egress
+
+Since qits-2665 the node's Claude login is **held by qits-egress, not by the credential volume**.
+Agent containers' Claude Code reaches Anthropic through qits-egress (the image's egress hook),
+which injects the real login and answers its refreshes; the volume keeps only a placeholder —
+both tokens `qits-egress-placeholder`, both expiries 2100-01-01, the login's scopes, subscription
+type and tier copied — which is not a secret. `.claude.json` is never touched.
+
+**The hand-over**, on every claude login-probe tick, when the volume holds a real login:
+
+1. `.credentials.json` is read through a throwaway `qits-system-runner-claude-credential-<id8>`
+   container (the probe image, user 1000, the probe's mounts). Missing, or already the
+   placeholder: nothing to do.
+2. **The guard.** Every running container on this docker host that mounts the credential volume
+   (`docker ps --filter volume=<credential>`, DIRECT workspaces on the platform host included) must
+   run an image — by the image id it was created from — labelled `eu.wohlben.qits.egress-hook=1`,
+   **and** hold a platform trust anchor: `docker exec <c> sh -c 'test -s
+   /etc/ssl/qits/anchors.pem && grep -q … BEGIN CERTIFICATE …'` exits 0. A hooked image without
+   an anchor keeps its hook off and talks to Anthropic directly (the outage of 2026-11-26), and so
+   does an unhooked one: after the rewrite either would send only the placeholder and get a 401.
+   One container failing either check — or a docker call that fails — holds the hand-over back:
+   an INFO line names the containers, and the next tick asks again. A node that keeps waiting on
+   an old container needs that container recreated.
+3. `PUT https://egress.qits.<domain>/egress/api/claude-credential?mode=adopt` with the runner's own
+   bearer (`qits:target-runner`); the URL derives from `QITS_SYSTEM_RUNNER_URL` as qits-network-access's
+   does. `204` (stored) and `409` (one is held already — the first adoption wins) both mean
+   qits-egress holds a login; anything else is a WARN and the file stays as it is.
+4. The file is rewritten to the placeholder: a temp file beside it, `chmod 600`, a rename.
+
+A placeholder Claude Code has written over (its blanked access token after a failed refresh) is
+put back whole, with no PUT.
+
+**Signing in** with the hand-over on, `claude auth login` runs against a fresh throwaway volume,
+`qits-system-runner-claude-sign-in-home-<id8>`, never the credential volume. On exit 0 its
+`.credentials.json` goes to `PUT …?mode=replace`; only on `204` does the credential volume get the
+placeholder, and the throwaway volume is removed whatever happened. A refused PUT fails the
+sign-in with its reason — the real login is never written to the shared volume. "Already signed
+in" is qits-egress holding a login with no refresh error. Kimi is unchanged.
+
+**The login state.** While the volume holds the placeholder, `claude auth status` says yes whatever
+qits-egress holds, so claude's `loginState` follows `GET …/claude-credential` instead: PRESENT when
+`held` and no `lastRefreshError`, ABSENT otherwise (the error is logged — `loginState` has no field
+for it), UNKNOWN when qits-egress does not answer.
+
+Nothing of a real login is ever logged: not the file, not a token, not a request body.
+
+**The kill switch** is `QITS_SYSTEM_RUNNER_CLAUDE_HANDOVER=false`: no hand-over, a claude sign-in
+writes its login onto the credential volume, and the login state is `auth status`'s — the runner
+from before qits-2665. A server URL from which no qits-egress URL derives means the same.
 
 ### Updating
 
@@ -428,6 +479,7 @@ for the runner too.
 | `QITS_SYSTEM_RUNNER_DOCKER_TIMEOUT` | Seconds any one docker call may take. | `120` |
 | `QITS_SYSTEM_RUNNER_ROLLOVER_TIMEOUT` | Seconds a successor has to take over. | `180` |
 | `QITS_SYSTEM_RUNNER_SELF_UPDATE` | `false`: ignore updates. | `true` |
+| `QITS_SYSTEM_RUNNER_CLAUDE_HANDOVER` | `false`: keep the Claude login on the credential volume rather than handing it to qits-egress (see "The Claude login lives in qits-egress"). | `true` |
 | `QITS_SYSTEM_RUNNER_TELEMETRY_URL` | Where the runner's own log is shipped (OTLP). Empty switches it off. | derived |
 | `QITS_SYSTEM_RUNNER_PRINT_VERSION` | `1`: print the version and exit 0, needing nothing else. | unset |
 | `QITS_SYSTEM_RUNNER_DECOMMISSION` | The decommission helper's mode (the toolkit's). | unset |

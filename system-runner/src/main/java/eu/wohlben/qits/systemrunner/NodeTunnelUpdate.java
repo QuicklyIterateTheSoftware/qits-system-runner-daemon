@@ -338,7 +338,17 @@ final class NodeTunnelUpdate {
    * at least three DNS labels: a shorter parent could be a public suffix the platform does not own.
    */
   static String networkAccessUrl(String hostUrl) {
-    if (hostUrl == null) {
+    return applicationUrl(hostUrl, "network-access");
+  }
+
+  /**
+   * {@code application}'s base on the edge, derived from the runner's server URL as {@link
+   * #networkAccessUrl} derives qits-network-access's: {@code https://system.qits.example.eu} and
+   * {@code egress} → {@code https://egress.qits.example.eu/egress} (qits-2665). Null under the same
+   * conditions, so the runner's bearer goes to the platform's own host or nowhere.
+   */
+  static String applicationUrl(String hostUrl, String application) {
+    if (hostUrl == null || application == null || !application.matches("[a-z][a-z0-9-]*")) {
       return null;
     }
     URI uri;
@@ -365,10 +375,12 @@ final class NodeTunnelUpdate {
     if (labels[labels.length - 1].matches("[0-9]+")) {
       return null;
     }
-    return "https://network-access"
+    return "https://"
+        + application
         + host.substring(host.indexOf('.')).toLowerCase(Locale.ROOT)
         + (uri.getPort() == -1 ? "" : ":" + uri.getPort())
-        + "/network-access";
+        + "/"
+        + application;
   }
 
   /**

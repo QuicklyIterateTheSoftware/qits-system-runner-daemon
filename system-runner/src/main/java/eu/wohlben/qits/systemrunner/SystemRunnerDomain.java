@@ -343,6 +343,19 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       ExternalVolumes external,
       BuildkitSettings buildkit,
       CgroupSettings cgroups) {
+    this(settings, external, buildkit, cgroups, true);
+  }
+
+  /**
+   * {@link Main}'s: the same, with the Claude hand-over's kill switch ({@link
+   * ClaudeHandOver#enabled}, {@code QITS_SYSTEM_RUNNER_CLAUDE_HANDOVER}).
+   */
+  SystemRunnerDomain(
+      RunnerSettings settings,
+      ExternalVolumes external,
+      BuildkitSettings buildkit,
+      CgroupSettings cgroups,
+      boolean claudeHandover) {
     this(
         settings,
         external,
@@ -350,7 +363,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         cgroups,
         Timing.defaults(),
         Clock.systemUTC(),
-        SignInProcesses.FORKED);
+        SignInProcesses.FORKED,
+        PrivateEdge.RESOLV_CONF,
+        NodeTunnel.UDP,
+        claudeHandover);
   }
 
   /** The same, with the runner's own resolv.conf, which {@link PrivateEdge} reads. */
@@ -415,6 +431,36 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       SignInProcesses processes,
       Path resolvConf,
       NodeTunnel.Probe tunnelProbe) {
+    this(
+        settings,
+        external,
+        buildkit,
+        cgroups,
+        timing,
+        clock,
+        processes,
+        resolvConf,
+        tunnelProbe,
+        true);
+  }
+
+  /**
+   * The root, with the Claude hand-over's kill switch (qits-2665). On, and with a qits-egress URL
+   * derived from the server's ({@code https://egress.qits.<domain>/egress}), the login probe hands
+   * the node's Claude login to qits-egress and a sign-in sends its login there; otherwise both
+   * keep the login on the credential volume, as before.
+   */
+  SystemRunnerDomain(
+      RunnerSettings settings,
+      ExternalVolumes external,
+      BuildkitSettings buildkit,
+      CgroupSettings cgroups,
+      Timing timing,
+      Clock clock,
+      SignInProcesses processes,
+      Path resolvConf,
+      NodeTunnel.Probe tunnelProbe,
+      boolean claudeHandover) {
     // qits-2503: the node's facts carry the builder's cap, which only the build plane's settings know;
     // qits-2568: and the width of its gate, which placement caps the image-building CI leases by.
     this.memory =
@@ -452,13 +498,33 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.dockerWork = daemonPool("system-runner-docker", DOCKER_THREADS);
     this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker);
     this.privateEdge = new PrivateEdge(docker, resolvConf);
+    RunnerDocker probeDocker =
+        new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE);
+    String egress =
+        claudeHandover ? NodeTunnelUpdate.applicationUrl(settings.url(), "egress") : null;
+    if (!claudeHandover) {
+      LOG.infof(
+          "system-runner keeps the claude login on its credential volume: %s is false",
+          identity.env(ClaudeHandOver.ENV));
+    } else if (egress == null) {
+      LOG.infof(
+          "system-runner keeps the claude login on its credential volume: its server URL is not"
+              + " https://system.<platform domain>, so no qits-egress URL derives");
+    }
     this.loginProbe =
         new LoginProbe(
             identity,
             settings.runnerId(),
-            new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE),
+            probeDocker,
             volumes,
-            clock);
+            clock,
+            egress == null
+                ? null
+                : new ClaudeHandOver(
+                    probeDocker,
+                    volumes,
+                    names,
+                    EgressCredentialDoor.http(egress, this::bearer)));
     this.launcher =
         new LeaseLauncher(
             identity,
@@ -800,14 +866,15 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /**
    * The build plane's builder, network and state volume, in that order — named, because none of
-   * them carries the owner label the helper removes by — then the first-run keys' container and
-   * each harness's sign-in container, which carry none either, then the lease network (qits-2269),
-   * after every container named here. The CI caches do carry it, and go with the labelled volumes.
+   * them carries the owner label the helper removes by — then the first-run keys' container, the
+   * claude credential's ({@link ClaudeHandOver}) and each harness's sign-in container, which carry
+   * none either, then the lease network (qits-2269), after every container named here. The CI caches do carry it, and go with the labelled volumes.
    */
   @Override
   public List<TeardownItem> teardown() {
     List<TeardownItem> items = new ArrayList<>(basePlane.names().teardown());
     items.add(new TeardownItem(TeardownItem.Type.CONTAINER, names.firstRun()));
+    items.add(new TeardownItem(TeardownItem.Type.CONTAINER, names.claudeCredential()));
     for (String harness : SignIns.HARNESSES) {
       items.add(new TeardownItem(TeardownItem.Type.CONTAINER, names.signIn(harness)));
     }
@@ -1258,6 +1325,25 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     boolean bothPresent =
         state.claude() == LoginPresence.PRESENT && state.kimi() == LoginPresence.PRESENT;
     scheduleProbe(bothPresent ? timing.loginPresentEvery() : timing.loginAbsentEvery());
+  }
+
+  /**
+   * The runner's own bearer, for qits-egress's credential doors: the session's, never logged or
+   * kept.
+   */
+  private String bearer() {
+    RunnerSession s = session;
+    if (s == null) {
+      throw new IllegalStateException("no session, so no bearer");
+    }
+    try {
+      return s.bearer().get().toCompletableFuture().get(1, TimeUnit.MINUTES);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("interrupted while minting the bearer");
+    } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+      throw new IllegalStateException("no bearer (" + e.getMessage() + ")");
+    }
   }
 
   /** The last login probe's answer, or null before one. */

@@ -33,6 +33,8 @@ final class TargetNames {
   static final String LOGIN_PROBE = "login-probe";
   static final String FIRST_RUN = "first-run";
   static final String SIGN_IN = "sign-in-";
+  static final String CLAUDE_CREDENTIAL = "claude-credential";
+  static final String CLAUDE_SIGN_IN_HOME = "claude-sign-in-home";
 
   private final RunnerIdentity identity;
   private final String targetId;
@@ -68,6 +70,22 @@ final class TargetNames {
   /** {@code qits-system-runner-first-run-<id8>}: {@link ClaudeFirstRun}'s container. */
   String firstRun() {
     return identity.nodeName(targetId, FIRST_RUN);
+  }
+
+  /**
+   * {@code qits-system-runner-claude-credential-<id8>}: {@link ClaudeHandOver}'s container, which
+   * reads or rewrites a {@code .credentials.json} (qits-2665).
+   */
+  String claudeCredential() {
+    return identity.nodeName(targetId, CLAUDE_CREDENTIAL);
+  }
+
+  /**
+   * {@code qits-system-runner-claude-sign-in-home-<id8>}: the throwaway volume a Claude sign-in's
+   * {@code auth login} writes into, never the credential volume (qits-2665).
+   */
+  String claudeSignInHome() {
+    return identity.nodeName(targetId, CLAUDE_SIGN_IN_HOME);
   }
 
   /**

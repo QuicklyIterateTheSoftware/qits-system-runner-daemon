@@ -40,7 +40,13 @@ import org.jboss.logging.Logger;
  *       qits-system-runner-sign-in-claude-<id8> --user 1000 --entrypoint claude -v
  *       <credential>:/claude-home -e HOME=/claude-home -e CLAUDE_CONFIG_DIR=/claude-home/.claude
  *       <image> auth login}; the url on its {@code visit:} line is AWAITING_CODE, and the {@code
- *       signInCode}'s code goes to its stdin.
+ *       signInCode}'s code goes to its stdin. <b>With the hand-over on</b> ({@link ClaudeHandOver},
+ *       qits-2665) the login mounts a fresh throwaway volume, {@code
+ *       qits-system-runner-claude-sign-in-home-<id8>}, instead of the credential volume; on exit 0
+ *       what it wrote goes to qits-egress ({@code PUT …?mode=replace}), the credential volume gets
+ *       the placeholder, and the throwaway volume goes. A refused PUT is FAILED with its reason,
+ *       and the real login is never written to the credential volume. "Already logged in" is then
+ *       qits-egress holding a login with no refresh error.
  *   <li><b>Kimi Code</b>: STARTING, then the same with {@code --entrypoint kimi}, {@code -e
  *       KIMI_CODE_HOME=/claude-home/.kimi-code} as the probe sets it, and {@code login}; its url
  *       and user code are AWAITING_BROWSER — the person approves the device, nothing comes back.
@@ -216,7 +222,7 @@ final class SignIns {
             .interactive()
             .user(LoginProbe.USER)
             .entrypoint(harness)
-            .volume(volumes.credential() + ":" + LoginProbe.CLAUDE_HOME);
+            .volume(home(harness) + ":" + LoginProbe.CLAUDE_HOME);
     if (harness.equals(CLAUDE)) {
       run.env("HOME", LoginProbe.CLAUDE_HOME)
           .env("CLAUDE_CONFIG_DIR", LoginProbe.CLAUDE_CONFIG_DIR)
@@ -225,6 +231,20 @@ final class SignIns {
       run.env("KIMI_CODE_HOME", LoginProbe.KIMI_HOME).args("login");
     }
     return HostRunArgv.render(docker.binary(), run.build());
+  }
+
+  /**
+   * The volume a harness's login writes into: for Claude with the hand-over on, the throwaway
+   * {@link TargetNames#claudeSignInHome} — never the credential volume (qits-2665) — else the
+   * credential volume.
+   */
+  private String home(String harness) {
+    return viaEgress(harness) ? names.claudeSignInHome() : volumes.credential();
+  }
+
+  /** Whether this harness's login goes to qits-egress rather than onto the credential volume. */
+  private boolean viaEgress(String harness) {
+    return harness.equals(CLAUDE) && probe.handOver() != null;
   }
 
   private synchronized Attempt find(String signInId) {
@@ -288,7 +308,7 @@ final class SignIns {
           return;
         }
         if (harness.equals(CLAUDE)
-            && probe.claudeLogin(driver, image) == LoginPresence.PRESENT) {
+            && probe.claudeState(driver, image, false) == LoginPresence.PRESENT) {
           succeed("already signed in");
           return;
         }
@@ -296,15 +316,45 @@ final class SignIns {
           return;
         }
         driver.remove(names.signIn(harness), docker.deadline());
-        synchronized (this) {
-          if (state.terminal()) {
+        if (viaEgress(harness)) {
+          // A leftover of an earlier sign-in may hold its login: gone before this one writes.
+          dropHome();
+          ContainersDriver.OpResult home =
+              volumes.ensureNode(driver, names.claudeSignInHome(), docker.deadline());
+          if (!home.ok()) {
+            finish(SignInState.FAILED, "no volume for the claude login: " + home.detail());
             return;
           }
-          process = processes.start(argv(harness, image), this::output);
+        }
+        boolean ended;
+        synchronized (this) {
+          ended = state.terminal();
+          if (!ended) {
+            process = processes.start(argv(harness, image), this::output);
+          }
+        }
+        if (ended) {
+          dropHome();
+          return;
         }
         process.exit().whenComplete((code, failed) -> exited(code == null ? -1 : code));
       } catch (IOException | RuntimeException e) {
         finish(SignInState.FAILED, "could not start the " + harness + " login: " + e.getMessage());
+        dropHome();
+      }
+    }
+
+    /** The throwaway login volume, removed; a no-op for a sign-in that has none. */
+    private void dropHome() {
+      if (!viaEgress(harness)) {
+        return;
+      }
+      ContainersDriver.OpResult gone =
+          driver.removeVolume(names.claudeSignInHome(), docker.deadline());
+      if (!gone.ok() && !TargetVolumes.absent(gone.detail())) {
+        LOG.warnf(
+            "system-runner could not remove sign-in %s's login volume %s: %s",
+            signInId, names.claudeSignInHome(), gone.detail());
       }
     }
 
@@ -369,9 +419,9 @@ final class SignIns {
       }
       if (code == 0) {
         try {
-          work.execute(() -> succeed(null));
+          work.execute(this::loggedIn);
         } catch (RejectedExecutionException shutDown) {
-          succeed(null);
+          loggedIn();
         }
         return;
       }
@@ -382,6 +432,37 @@ final class SignIns {
       finish(
           SignInState.FAILED,
           last == null ? "the " + harness + " login exited " + code : last);
+      dropHome();
+    }
+
+    /**
+     * The CLI logged in. For Claude with the hand-over on, its login goes to qits-egress ({@code
+     * mode=replace}) and the credential volume gets the placeholder — a refused PUT fails the
+     * sign-in, and the real login never reaches the credential volume. The throwaway volume goes
+     * either way.
+     */
+    private void loggedIn() {
+      if (viaEgress(harness)) {
+        Optional<String> refused;
+        synchronized (this) {
+          if (state.terminal()) {
+            dropHome();
+            return;
+          }
+        }
+        try {
+          refused = probe.handOver().replace(driver, image, names.claudeSignInHome());
+        } catch (RuntimeException e) {
+          refused = Optional.of("could not hand the new claude login to qits-egress");
+        } finally {
+          dropHome();
+        }
+        if (refused.isPresent()) {
+          finish(SignInState.FAILED, refused.get());
+          return;
+        }
+      }
+      succeed(null);
     }
 
     /** SUCCEEDED, with Claude Code's first-run keys merged first; then the probe. */
@@ -427,6 +508,7 @@ final class SignIns {
                   "system-runner could not remove sign-in %s's container: %s",
                   signInId, gone.detail());
             }
+            dropHome();
           };
       try {
         work.execute(kill);
