@@ -11,6 +11,9 @@ import eu.wohlben.qits.runner.toolkit.RunnerSettings;
 import eu.wohlben.qits.systemrunner.protocol.LoginPresence;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -30,20 +33,30 @@ import org.jboss.logging.Logger;
  *   <li>{@code .credentials.json} is read off the credential volume by a throwaway container ({@link
  *       #argv}, mode {@code read}) — the probe image, user 1000, the probe's mounts. Missing, or
  *       already the placeholder: nothing to hand over;
- *   <li><b>the guard</b> ({@link #guard}): every running container on this docker host that mounts
- *       the credential volume must run an image labelled {@value #HOOK_LABEL}{@code =1} <b>and</b>
- *       hold a platform trust anchor ({@value #ANCHORS} non-empty, a {@code BEGIN CERTIFICATE} in
- *       it, asked by {@code docker exec}). An image without the hook talks to Anthropic directly,
- *       and so does one with the hook but no anchor (qits-workspace-oci keeps its hook off then —
- *       the outage of 2026-11-26): after the rewrite either would send only the placeholder and be
- *       cut off with a 401. One container failing either check, or a listing docker would not
- *       give, holds the hand-over back: an INFO line names them, and the next tick asks again;
+ *   <li>a login whose {@code expiresAt} is not more than {@link #MIN_REMAINING} ahead waits: Claude
+ *       Code refreshes — and rotates the refresh token — near expiry, and a hand-over racing that
+ *       would hand qits-egress a refresh token that is already spent;
+ *   <li><b>the guard</b> ({@link #guard}): every container on this docker host that mounts the
+ *       credential volume — running <b>or stopped</b> ({@code docker ps -a}) — must run an image
+ *       labelled {@value #HOOK_LABEL}{@code =1} <b>and</b> hold a platform trust anchor ({@value
+ *       #ANCHORS} non-empty, a {@code BEGIN CERTIFICATE} in it, asked by {@code docker exec}). An
+ *       image without the hook talks to Anthropic directly, and so does one with the hook but no
+ *       anchor (qits-workspace-oci keeps its hook off then — the outage of 2026-11-26): after the
+ *       rewrite either would send only the placeholder and be cut off with a 401. A stopped
+ *       container cannot be asked for its anchor, and started later it may have none, so it holds
+ *       the hand-over back whatever its image. One container failing, or a listing docker would
+ *       not give, holds the hand-over back: an INFO line names them, and the next tick asks again;
  *   <li>{@code PUT …?mode=adopt} with the login. 204 (stored) and 409 (one is held already — the
  *       first adoption wins) both mean qits-egress holds a login; anything else is a WARN and the
  *       file stays as it is;
+ *   <li><b>the file is read again</b> right before the rename. When its tokens are no longer the
+ *       ones sent (by a SHA-256 of them — Claude Code refreshed meanwhile), the new ones go to
+ *       {@code PUT …?mode=replace} and the file is read again, at most {@link #ROUNDS} rounds; a
+ *       file that kept changing stays real this tick, with a WARN;
  *   <li>the file is rewritten to the placeholder — a temp file beside it, {@code chmod 600}, a
- *       rename — with the login's scopes, subscription type and tier. {@code .claude.json} is
- *       never touched.
+ *       rename — with the login's scopes, subscription type and tier, and only when the file's
+ *       SHA-256 is still the one that last read saw (checked in the same container, just before
+ *       the rename). {@code .claude.json} is never touched.
  * </ol>
  *
  * <p><b>The sign-in</b> ({@link #replace}): what {@code claude auth login} wrote into a throwaway
@@ -78,6 +91,12 @@ final class ClaudeHandOver {
   /** 2100-01-01: Claude Code never refreshes on its own, and no preflight margin ever fires. */
   static final long PLACEHOLDER_EXPIRES_AT = 4102444800000L;
 
+  /** How far ahead a login's {@code expiresAt} must be for the hand-over to take it. */
+  static final Duration MIN_REMAINING = Duration.ofHours(2);
+
+  /** How many re-reads a hand-over makes before it leaves a file that keeps changing. */
+  static final int ROUNDS = 3;
+
   /** The image label that says its entrypoint routes Claude Code through qits-egress. */
   static final String HOOK_LABEL = "eu.wohlben.qits.egress-hook";
 
@@ -88,6 +107,12 @@ final class ClaudeHandOver {
   static final String ANCHOR_CHECK =
       "test -s " + ANCHORS + " && grep -q -F -e '-----BEGIN CERTIFICATE-----' " + ANCHORS;
 
+  /** The guard's listing: id, state and names of every container, running or not. */
+  static final String PS_FORMAT = "{{.ID}} {{.State}} {{.Names}}";
+
+  /** {@code {{.State}}} of a container whose anchor can be asked. */
+  static final String RUNNING = "running";
+
   static final String READ = "read";
   static final String WRITE = "write";
 
@@ -97,12 +122,24 @@ final class ClaudeHandOver {
   /** The variable the {@code write} mode takes the placeholder from — never a real login. */
   static final String CONTENT_ENV = "QITS_CLAUDE_CREDENTIAL";
 
+  /**
+   * The SHA-256 the {@code write} mode requires the file to still have before it renames; empty
+   * for an unconditional write.
+   */
+  static final String EXPECT_ENV = "QITS_CLAUDE_CREDENTIAL_SHA256";
+
   /** The {@code read} mode's exit when there is no file. */
   static final int MISSING_EXIT = 3;
 
+  /** The {@code write} mode's exit when the file is no longer the one {@link #EXPECT_ENV} names. */
+  static final int CHANGED_EXIT = 4;
+
   /**
-   * {@code read} prints the file, exit {@value #MISSING_EXIT} when there is none; {@code write}
-   * puts {@code $QITS_CLAUDE_CREDENTIAL} there through a temp file, {@code chmod 600} and a rename.
+   * {@code read} prints the file's SHA-256 on a line of its own, then the file; exit {@value
+   * #MISSING_EXIT} when there is none. {@code write} puts {@code $QITS_CLAUDE_CREDENTIAL} there
+   * through a temp file, {@code chmod 600} and a rename — when {@code
+   * $QITS_CLAUDE_CREDENTIAL_SHA256} is set, only while the file still has that SHA-256 (checked
+   * after the temp file is written, right before the rename), else exit {@value #CHANGED_EXIT}.
    */
   static final String SCRIPT =
       String.join(
@@ -113,14 +150,23 @@ final class ClaudeHandOver {
           "case \"${1:-}\" in",
           "  " + READ + ")",
           "    [ -e \"$f\" ] || exit " + MISSING_EXIT,
+          "    h=$(sha256sum < \"$f\") || exit 1",
+          "    printf '%s\\n' \"${h%% *}\"",
           "    exec cat -- \"$f\"",
           "    ;;",
           "  " + WRITE + ")",
           "    mkdir -p \"$dir\" || exit 1",
           "    t=\"$f.qits-egress.$$\"",
           "    umask 077",
-          "    if printf '%s\\n' \"$" + CONTENT_ENV + "\" > \"$t\" && chmod 600 \"$t\""
-              + " && mv -f \"$t\" \"$f\"; then exit 0; fi",
+          "    printf '%s\\n' \"$" + CONTENT_ENV + "\" > \"$t\" && chmod 600 \"$t\" \\",
+          "      || { rm -f \"$t\"; echo \"$0: could not write $t\" >&2; exit 1; }",
+          "    if [ -n \"${" + EXPECT_ENV + ":-}\" ]; then",
+          "      h=$( [ -e \"$f\" ] && sha256sum < \"$f\" )",
+          "      if [ \"${h%% *}\" != \"$" + EXPECT_ENV + "\" ]; then",
+          "        rm -f \"$t\"; echo \"$0: $f changed since it was read\" >&2; exit " + CHANGED_EXIT,
+          "      fi",
+          "    fi",
+          "    if mv -f \"$t\" \"$f\"; then exit 0; fi",
           "    rm -f \"$t\"",
           "    echo \"$0: could not write $f\" >&2",
           "    exit 1",
@@ -163,9 +209,21 @@ final class ClaudeHandOver {
     final Kind kind;
     private final JsonObject oauth;
 
+    /** The file's SHA-256 as the read container saw it; null when not read off a volume. */
+    private String fileSha256;
+
     private Credential(Kind kind, JsonObject oauth) {
       this.kind = kind;
       this.oauth = oauth;
+    }
+
+    /** A SHA-256 of both tokens: what "the same login" is compared by, never the tokens. */
+    String tokens() {
+      String access = oauth == null ? null : string(oauth, "accessToken");
+      String refresh = oauth == null ? null : string(oauth, "refreshToken");
+      return NodeTunnelUpdate.sha256(
+          (String.valueOf(access) + "\u0000" + String.valueOf(refresh))
+              .getBytes(StandardCharsets.UTF_8));
     }
 
     @Override
@@ -178,17 +236,24 @@ final class ClaudeHandOver {
   private final TargetVolumes volumes;
   private final TargetNames names;
   private final EgressCredentialDoor door;
+  private final Clock clock;
 
   /**
    * @param docker the probe's docker: every run is under its deadline
    * @param door qits-egress's credential doors, with the runner's own bearer
+   * @param clock what a login's {@code expiresAt} is compared against
    */
   ClaudeHandOver(
-      RunnerDocker docker, TargetVolumes volumes, TargetNames names, EgressCredentialDoor door) {
+      RunnerDocker docker,
+      TargetVolumes volumes,
+      TargetNames names,
+      EgressCredentialDoor door,
+      Clock clock) {
     this.docker = docker;
     this.volumes = volumes;
     this.names = names;
     this.door = door;
+    this.clock = clock;
   }
 
   /**
@@ -234,6 +299,18 @@ final class ClaudeHandOver {
         return file.kind;
       }
     }
+    Long expiresAt = number(file.oauth, "expiresAt");
+    if (expiresAt == null
+        || expiresAt <= clock.instant().plus(MIN_REMAINING).toEpochMilli()) {
+      LOG.infof(
+          "system-runner does not hand the claude login on %s to qits-egress yet: it %s, and"
+              + " Claude Code may refresh it meanwhile; the next login probe asks again",
+          volume,
+          expiresAt == null
+              ? "states no expiry"
+              : "expires within " + MIN_REMAINING.toHours() + " h");
+      return Kind.REAL;
+    }
     Optional<String> blocked = guard();
     if (blocked.isPresent()) {
       LOG.infof(
@@ -242,39 +319,90 @@ final class ClaudeHandOver {
           volume, blocked.get());
       return Kind.REAL;
     }
-    int status;
-    try {
-      status = door.put(EgressCredentialDoor.ADOPT, body(file)).status();
-    } catch (Exception e) {
-      LOG.warnf(
-          "system-runner could not hand the claude login on %s to qits-egress: %s",
-          volume, e.getMessage());
+    Optional<Integer> adopted = put(EgressCredentialDoor.ADOPT, file, volume);
+    if (adopted.isEmpty()) {
       return Kind.REAL;
     }
-    if (status != 204 && status != 409) {
-      LOG.warnf(
-          "system-runner could not hand the claude login on %s to qits-egress: it answered %d;"
-              + " the file stays as it is",
-          volume, status);
-      return Kind.REAL;
-    }
-    RunnerDocker.Result written = write(driver, image, volume, placeholder(file));
-    if (!written.ok()) {
+    String how = adopted.get() == 204 ? "adopted" : "it held one already";
+    Credential sent = file;
+    for (int round = 1; round <= ROUNDS; round++) {
+      Credential now = read(driver, image, volume);
+      if (now.kind == Kind.PLACEHOLDER) {
+        // A sign-in finished meanwhile: what qits-egress holds is its, and the volume is done.
+        return Kind.PLACEHOLDER;
+      }
+      if (now.kind != Kind.REAL) {
+        LOG.warnf(
+            "system-runner handed the claude login on %s to qits-egress (%s), but read the file"
+                + " again as %s; it is left as it is",
+            volume, how, now.kind);
+        return now.kind == Kind.UNREADABLE ? Kind.REAL : now.kind;
+      }
+      if (!now.tokens().equals(sent.tokens())) {
+        // Claude Code refreshed meanwhile: the tokens sent may already be spent.
+        LOG.infof(
+            "system-runner found the claude login on %s refreshed since it was sent to"
+                + " qits-egress; it sends the new one (round %d of %d)",
+            volume, round, ROUNDS);
+        if (put(EgressCredentialDoor.REPLACE, now, volume).filter(s -> s == 204).isEmpty()) {
+          return Kind.REAL;
+        }
+        sent = now;
+        how = "replaced after a refresh";
+        continue;
+      }
+      RunnerDocker.Result written =
+          write(driver, image, volume, placeholder(now), now.fileSha256);
+      if (written.ok()) {
+        LOG.infof(
+            "system-runner handed the claude login on %s to qits-egress (%s); the volume holds"
+                + " the placeholder",
+            volume, how);
+        return Kind.PLACEHOLDER;
+      }
+      if (!written.timedOut() && written.exitCode() == CHANGED_EXIT) {
+        continue;
+      }
       LOG.warnf(
           "system-runner handed the claude login on %s to qits-egress (%s) but could not write the"
               + " placeholder (exit %d%s): %s",
           volume,
-          status == 204 ? "adopted" : "it held one already",
+          how,
           written.exitCode(),
           written.timedOut() ? ", timed out" : "",
           LeaseLauncher.brief(written.stderr()));
       return Kind.REAL;
     }
-    LOG.infof(
-        "system-runner handed the claude login on %s to qits-egress (%s); the volume holds the"
-            + " placeholder",
-        volume, status == 204 ? "adopted" : "it held one already");
-    return Kind.PLACEHOLDER;
+    LOG.warnf(
+        "system-runner leaves the real claude login on %s this tick: it changed in each of %d"
+            + " rounds between the PUT and the rename",
+        volume, ROUNDS);
+    return Kind.REAL;
+  }
+
+  /**
+   * {@code PUT …?mode=<mode>} with {@code login}: the status when it is one a hand-over goes on
+   * with (adopt: 204 or 409; replace: 204), else empty after a WARN. Never throws.
+   */
+  private Optional<Integer> put(String mode, Credential login, String volume) {
+    int status;
+    try {
+      status = door.put(mode, body(login)).status();
+    } catch (Exception e) {
+      LOG.warnf(
+          "system-runner could not hand the claude login on %s to qits-egress (%s): %s",
+          volume, mode, e.getMessage());
+      return Optional.empty();
+    }
+    boolean held = status == 204 || (status == 409 && EgressCredentialDoor.ADOPT.equals(mode));
+    if (!held) {
+      LOG.warnf(
+          "system-runner could not hand the claude login on %s to qits-egress (%s): it answered"
+              + " %d; the file stays as it is",
+          volume, mode, status);
+      return Optional.empty();
+    }
+    return Optional.of(status);
   }
 
   /**
@@ -285,7 +413,8 @@ final class ClaudeHandOver {
     if (canonical(file.oauth)) {
       return;
     }
-    RunnerDocker.Result written = write(driver, image, volumes.credential(), placeholder(file));
+    RunnerDocker.Result written =
+        write(driver, image, volumes.credential(), placeholder(file), file.fileSha256);
     if (written.ok()) {
       LOG.infof("system-runner put the claude placeholder on %s back whole", volumes.credential());
     } else {
@@ -296,40 +425,48 @@ final class ClaudeHandOver {
   }
 
   /**
-   * Why the hand-over may not happen now, or empty when every running container mounting the
-   * credential volume runs a hooked image and holds a trust anchor. A docker call that fails is a
-   * reason too: the guard passes only on what it saw.
+   * Why the hand-over may not happen now, or empty when every container mounting the credential
+   * volume — running or stopped — runs a hooked image and, running, holds a trust anchor. A
+   * stopped container blocks whatever its image: its anchor cannot be asked. A docker call that
+   * fails is a reason too: the guard passes only on what it saw.
    */
   Optional<String> guard() {
     String volume = volumes.credential();
     RunnerDocker.Result listed =
-        docker.run(
-            DockerArgv.ps(docker.binary(), false, List.of("volume=" + volume), "{{.ID}} {{.Names}}"));
+        docker.run(DockerArgv.ps(docker.binary(), true, List.of("volume=" + volume), PS_FORMAT));
     if (!listed.ok() || listed.stdoutTruncated()) {
       return Optional.of(
           "docker would not list the containers mounting " + volume + " (exit "
               + listed.exitCode() + "): " + LeaseLauncher.brief(listed.stderr()));
     }
     List<String> unhooked = new ArrayList<>();
+    List<String> stopped = new ArrayList<>();
     List<String> unanchored = new ArrayList<>();
     for (String line : listed.stdout().split("\n")) {
       String row = line.strip();
       if (row.isEmpty()) {
         continue;
       }
-      String[] parts = row.split(" ", 2);
+      String[] parts = row.split(" ", 3);
       String id = parts[0];
-      String name = parts.length > 1 && !parts[1].isBlank() ? parts[1].strip() : id;
+      String state = parts.length > 1 ? parts[1] : "";
+      String name = parts.length > 2 && !parts[2].isBlank() ? parts[2].strip() : id;
       if (!hooked(id)) {
-        unhooked.add(name);
+        unhooked.add(name + (RUNNING.equals(state) ? "" : " (" + state + ")"));
+      } else if (!RUNNING.equals(state)) {
+        stopped.add(name + " (" + (state.isEmpty() ? "not running" : state) + ")");
       } else if (!anchored(id)) {
         unanchored.add(name);
       }
     }
     List<String> reasons = new ArrayList<>();
     if (!unhooked.isEmpty()) {
+      reasons.add("without an image labelled " + HOOK_LABEL + "=1: " + String.join(", ", unhooked));
+    }
+    if (!stopped.isEmpty()) {
       reasons.add(
-          "running without an image labelled " + HOOK_LABEL + "=1: " + String.join(", ", unhooked));
+          "not running, so their trust anchor cannot be checked (start or remove them): "
+              + String.join(", ", stopped));
     }
     if (!unanchored.isEmpty()) {
       reasons.add(
@@ -395,7 +532,8 @@ final class ClaudeHandOver {
     if (status != 204) {
       return Optional.of("qits-egress refused the new claude login: it answered " + status);
     }
-    RunnerDocker.Result written = write(driver, image, volumes.credential(), placeholder(login));
+    RunnerDocker.Result written =
+        write(driver, image, volumes.credential(), placeholder(login), null);
     if (!written.ok()) {
       return Optional.of(
           "qits-egress holds the new claude login, but the placeholder could not be written to "
@@ -466,7 +604,7 @@ final class ClaudeHandOver {
     driver.remove(names.claudeCredential(), docker.deadline());
     RunnerDocker.Result read;
     try {
-      read = docker.run(argv(image, volume, READ, null));
+      read = docker.run(argv(image, volume, READ, null, null));
     } catch (RuntimeException e) {
       LOG.warnf("system-runner could not read the claude login on %s", volume);
       return new Credential(Kind.UNREADABLE, null);
@@ -481,7 +619,16 @@ final class ClaudeHandOver {
           volume, read.exitCode(), read.timedOut() ? ", timed out" : "");
       return new Credential(Kind.UNREADABLE, null);
     }
-    return parse(read.stdout());
+    String out = read.stdout();
+    int newline = out.indexOf('\n');
+    String sha = newline < 0 ? "" : out.substring(0, newline).strip();
+    if (!sha.matches("[0-9a-f]{64}")) {
+      LOG.warnf("system-runner could not read the claude login on %s (no digest)", volume);
+      return new Credential(Kind.UNREADABLE, null);
+    }
+    Credential file = parse(out.substring(newline + 1));
+    file.fileSha256 = sha;
+    return file;
   }
 
   /** {@code .credentials.json}'s text, classified. Never throws; never logs it. */
@@ -569,10 +716,10 @@ final class ClaudeHandOver {
   }
 
   private RunnerDocker.Result write(
-      ContainersDriver driver, String image, String volume, String content) {
+      ContainersDriver driver, String image, String volume, String content, String expectSha256) {
     driver.remove(names.claudeCredential(), docker.deadline());
     try {
-      return docker.run(argv(image, volume, WRITE, content));
+      return docker.run(argv(image, volume, WRITE, content, expectSha256));
     } catch (RuntimeException e) {
       return new RunnerDocker.Result(-1, "", String.valueOf(e.getMessage()), false, false);
     }
@@ -581,10 +728,12 @@ final class ClaudeHandOver {
   /**
    * {@code docker run --rm --name <claude-credential> --user 1000 --entrypoint bash -v
    * <volume>:/claude-home -e HOME=/claude-home -e CLAUDE_CONFIG_DIR=/claude-home/.claude [-e
-   * QITS_CLAUDE_CREDENTIAL=<placeholder>] <image> -c <SCRIPT> qits-claude-credential <mode>}. Only
-   * the placeholder is ever passed in: a real login is read out, never written in.
+   * QITS_CLAUDE_CREDENTIAL=<placeholder> [-e QITS_CLAUDE_CREDENTIAL_SHA256=<sha>]] <image> -c
+   * <SCRIPT> qits-claude-credential <mode>}. Only the placeholder is ever passed in: a real login
+   * is read out, never written in, and the SHA-256 is of a file, not a token.
    */
-  List<String> argv(String image, String volume, String mode, String content) {
+  List<String> argv(
+      String image, String volume, String mode, String content, String expectSha256) {
     HostRunSpec.Builder run =
         HostRunSpec.removed(image)
             .name(names.claudeCredential())
@@ -595,6 +744,9 @@ final class ClaudeHandOver {
             .env("CLAUDE_CONFIG_DIR", LoginProbe.CLAUDE_CONFIG_DIR);
     if (content != null) {
       run.env(CONTENT_ENV, content);
+    }
+    if (expectSha256 != null) {
+      run.env(EXPECT_ENV, expectSha256);
     }
     return HostRunArgv.render(
         docker.binary(), run.args("-c", SCRIPT, SCRIPT_NAME, mode).build());

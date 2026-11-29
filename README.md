@@ -346,23 +346,31 @@ type and tier copied — which is not a secret. `.claude.json` is never touched.
 **The hand-over**, on every claude login-probe tick, when the volume holds a real login:
 
 1. `.credentials.json` is read through a throwaway `qits-system-runner-claude-credential-<id8>`
-   container (the probe image, user 1000, the probe's mounts). Missing, or already the
-   placeholder: nothing to do.
-2. **The guard.** Every running container on this docker host that mounts the credential volume
-   (`docker ps --filter volume=<credential>`, DIRECT workspaces on the platform host included) must
-   run an image — by the image id it was created from — labelled `eu.wohlben.qits.egress-hook=1`,
-   **and** hold a platform trust anchor: `docker exec <c> sh -c 'test -s
-   /etc/ssl/qits/anchors.pem && grep -q … BEGIN CERTIFICATE …'` exits 0. A hooked image without
-   an anchor keeps its hook off and talks to Anthropic directly (the outage of 2026-11-26), and so
-   does an unhooked one: after the rewrite either would send only the placeholder and get a 401.
-   One container failing either check — or a docker call that fails — holds the hand-over back:
-   an INFO line names the containers, and the next tick asks again. A node that keeps waiting on
-   an old container needs that container recreated.
+   container (the probe image, user 1000, the probe's mounts), with the file's SHA-256. Missing,
+   or already the placeholder: nothing to do. A login whose `expiresAt` is not more than 2 h ahead
+   waits for a later tick: Claude Code refreshes — rotating the refresh token — near expiry.
+2. **The guard.** Every container on this docker host that mounts the credential volume, **running
+   or stopped** (`docker ps -a --filter volume=<credential>`, DIRECT workspaces on the platform
+   host included), must run an image — by the image id it was created from — labelled
+   `eu.wohlben.qits.egress-hook=1`, **and** hold a platform trust anchor: `docker exec <c> sh -c
+   'test -s /etc/ssl/qits/anchors.pem && grep -q … BEGIN CERTIFICATE …'` exits 0. A hooked image
+   without an anchor keeps its hook off and talks to Anthropic directly (the outage of
+   2026-11-26), and so does an unhooked one: after the rewrite either would send only the
+   placeholder and get a 401. A stopped container's anchor cannot be asked, so a stopped container
+   blocks whatever its image — start it or remove it. One container failing — or a docker call that
+   fails — holds the hand-over back: an INFO line names the containers, and the next tick asks
+   again. A node that keeps waiting on an old container needs that container recreated or removed.
 3. `PUT https://egress.qits.<domain>/egress/api/claude-credential?mode=adopt` with the runner's own
    bearer (`qits:target-runner`); the URL derives from `QITS_SYSTEM_RUNNER_URL` as qits-network-access's
    does. `204` (stored) and `409` (one is held already — the first adoption wins) both mean
    qits-egress holds a login; anything else is a WARN and the file stays as it is.
-4. The file is rewritten to the placeholder: a temp file beside it, `chmod 600`, a rename.
+4. **The file is read again** before the rename. If its tokens are no longer the ones sent
+   (compared by a SHA-256 of them — Claude Code refreshed meanwhile), the new login goes to
+   `PUT …?mode=replace` and the file is read again; after three rounds that each found it changed,
+   a WARN, and the real file stays this tick.
+5. The file is rewritten to the placeholder: a temp file beside it, `chmod 600`, a rename — and the
+   rename happens only while the file's SHA-256 is still the one the last read saw (checked in the
+   same container right before it); otherwise that round counts as changed.
 
 A placeholder Claude Code has written over (its blanked access token after a failed refresh) is
 put back whole, with no PUT.

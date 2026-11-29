@@ -524,7 +524,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
                     probeDocker,
                     volumes,
                     names,
-                    EgressCredentialDoor.http(egress, this::bearer)));
+                    EgressCredentialDoor.http(egress, this::bearer),
+                    clock));
     this.launcher =
         new LeaseLauncher(
             identity,
