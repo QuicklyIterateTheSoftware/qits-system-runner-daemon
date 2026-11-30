@@ -52,7 +52,9 @@ import org.jboss.logging.Logger;
  *       not give, holds the hand-over back: an INFO line names them, and the next tick asks again;
  *   <li>{@code PUT …?mode=adopt} with the login. 204 (stored) and 409 (one is held already — the
  *       first adoption wins) both mean qits-egress holds a login; anything else is a WARN and the
- *       file stays as it is;
+ *       file stays as it is. After a 409 the status door is asked too: only {@code held:true} with
+ *       {@code usable} not {@code false} goes on — a dead login in qits-egress (expired, its
+ *       refresh failed) never costs the volume its live one, a WARN and the file stays;
  *   <li><b>the file is read again</b> right before the rename. When its tokens are no longer the
  *       ones sent (by a SHA-256 of them — Claude Code refreshed meanwhile), the new ones go to
  *       {@code PUT …?mode=replace} and the file is read again, at most {@link #ROUNDS} rounds; a
@@ -331,6 +333,9 @@ final class ClaudeHandOver {
     if (adopted.isEmpty()) {
       return Kind.REAL;
     }
+    if (adopted.get() == 409 && !egressHoldsAUsableLogin(volume)) {
+      return Kind.REAL;
+    }
     String how = adopted.get() == 204 ? "adopted" : "it held one already";
     Credential sent = file;
     for (int round = 1; round <= ROUNDS; round++) {
@@ -386,6 +391,39 @@ final class ClaudeHandOver {
             + " rounds between the PUT and the rename",
         volume, ROUNDS);
     return Kind.REAL;
+  }
+
+  /**
+   * After a 409 to the adoption: whether the login qits-egress already holds is one it can use —
+   * its status door answers {@code held:true} and {@code usable} is not {@code false} (a status
+   * without {@code usable}, from an older qits-egress, counts as usable). A dead login there (its
+   * access token expired, its refresh failed) must never cost the volume its live one: the file
+   * stays as it is this tick, with a WARN. Never throws; never logs a body.
+   */
+  private boolean egressHoldsAUsableLogin(String volume) {
+    String why;
+    try {
+      EgressCredentialDoor.Answer answer = door.get();
+      if (answer.status() != 200) {
+        why = "its status door answered " + answer.status();
+      } else {
+        JsonObject status = new JsonObject(answer.body());
+        if (!Boolean.TRUE.equals(status.getValue("held"))) {
+          why = "its status door says it holds none";
+        } else if (Boolean.FALSE.equals(status.getValue("usable"))) {
+          why = "its status door says usable:false";
+        } else {
+          return true;
+        }
+      }
+    } catch (Exception e) {
+      why = "its status door could not be asked (" + e.getClass().getSimpleName() + ")";
+    }
+    LOG.warnf(
+        "qits-egress holds a login it cannot use; the live login on %s stays (%s); the next login"
+            + " probe asks again",
+        volume, why);
+    return false;
   }
 
   /**

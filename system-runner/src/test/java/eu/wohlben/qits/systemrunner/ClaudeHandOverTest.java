@@ -152,6 +152,85 @@ class ClaudeHandOverTest {
   }
 
   @Test
+  void aConflictWhileQitsEgressHoldsALoginItCannotUseLeavesTheLiveLoginAlone() throws Exception {
+    fileHolds(REAL);
+    egress.putStatus = 409;
+    egress.getBody =
+        FakeEgressDoor.held(null).replace("{\"held\":true,", "{\"held\":true,\"usable\":false,");
+
+    assertEquals(ClaudeHandOver.Kind.REAL, handOver.handOver(runnerDocker.driver(), IMAGE));
+
+    assertEquals(1, egress.gets, "the status door is asked after the 409");
+    assertEquals(List.of("read"), lastArgsOfRuns(), "never a write");
+    assertTrue(
+        logged.stream()
+            .anyMatch(
+                l ->
+                    l.contains("qits-egress holds a login it cannot use; the live login on "
+                        + DOT_CLAUDE + " stays")),
+        logged::toString);
+    assertNothingCarriesATokenButTheBody();
+  }
+
+  @Test
+  void aConflictWhileQitsEgressHoldsAUsableLoginRewritesTheFile() throws Exception {
+    fileHolds(REAL);
+    egress.putStatus = 409;
+    egress.getBody =
+        FakeEgressDoor.held(null).replace("{\"held\":true,", "{\"held\":true,\"usable\":true,");
+
+    assertEquals(ClaudeHandOver.Kind.PLACEHOLDER, handOver.handOver(runnerDocker.driver(), IMAGE));
+
+    assertEquals(1, egress.gets);
+    assertEquals(new JsonObject(PLACEHOLDER), new JsonObject(written()));
+  }
+
+  @Test
+  void aConflictWhoseStatusSaysNothingOfUsableCountsAsUsable() throws Exception {
+    fileHolds(REAL);
+    egress.putStatus = 409;
+    egress.getBody = FakeEgressDoor.held(null);
+
+    assertEquals(ClaudeHandOver.Kind.PLACEHOLDER, handOver.handOver(runnerDocker.driver(), IMAGE));
+    assertEquals(new JsonObject(PLACEHOLDER), new JsonObject(written()));
+  }
+
+  @Test
+  void anAdoptionStoredWith204NeverAsksTheStatusDoor() throws Exception {
+    fileHolds(REAL);
+
+    assertEquals(ClaudeHandOver.Kind.PLACEHOLDER, handOver.handOver(runnerDocker.driver(), IMAGE));
+    assertEquals(0, egress.gets);
+  }
+
+  @Test
+  void aReplaceAnswered422LeavesTheFileAlone() throws Exception {
+    fileHolds(REAL);
+    String refreshed =
+        REAL.replace(ACCESS, "sk-ant-oat01-REFRESHED-ACCESS")
+            .replace(REFRESH, "sk-ant-ort01-REFRESHED-REFRESH");
+    egress.onPut =
+        () -> {
+          if (egress.puts.size() == 1) {
+            fileHolds(refreshed);
+          } else {
+            egress.putStatus = 422;
+          }
+        };
+
+    assertEquals(ClaudeHandOver.Kind.REAL, handOver.handOver(runnerDocker.driver(), IMAGE));
+
+    assertEquals(
+        List.of("adopt", "replace"), egress.puts.stream().map(FakeEgressDoor.Put::mode).toList());
+    assertFalse(lastArgsOfRuns().contains("write"), "never renamed: " + lastArgsOfRuns());
+    assertTrue(
+        logged.stream().anyMatch(l -> l.contains("(replace): it answered 422")),
+        logged::toString);
+    assertTrue(
+        logged.stream().noneMatch(l -> l.contains("REFRESHED")), "no token logged: " + logged);
+  }
+
+  @Test
   void aServerErrorOrAnUnreachableEgressLeavesTheFileUntouched() throws Exception {
     fileHolds(REAL);
     egress.putStatus = 503;
