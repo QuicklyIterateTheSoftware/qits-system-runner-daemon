@@ -9,12 +9,21 @@ import java.nio.file.Path;
  * (this cgroup's own limit was hit) and {@code oom_kill} (processes the OOM killer took in it or
  * below it), {@code memory.peak} (kernel 5.19 and newer) and {@code memory.max} — and the kernel's
  * own {@code oom_kill} out of {@code /proc/vmstat} and {@code MemTotal} out of {@code
- * /proc/meminfo} (qits-2362). qits-workspace-daemon's {@code CgroupMemory}, pointed at any
- * directory.
+ * /proc/meminfo} (qits-2362) — as well as {@code MemAvailable}, {@code SwapTotal} and {@code
+ * SwapFree} out of the same {@code /proc/meminfo}, and the {@code full} line's {@code avg300=} out
+ * of {@code /proc/pressure/memory} (qits-2844). qits-workspace-daemon's {@code CgroupMemory},
+ * pointed at any directory.
  *
  * <p><b>Every read is tolerant of the file not being there.</b> A cgroup v1 host, a bare host's root
  * cgroup (no {@code memory.events}), a lease whose container stopped (its cgroup is gone), an
  * unreadable file and a malformed value all answer null, never an exception.
+ *
+ * <p><b>Inside the runner's own container, {@code /proc/meminfo} and {@code /proc/pressure/memory}
+ * report the HOST's figures, not the container's</b> (qits-2844): neither file is namespaced by the
+ * kernel, so {@code cat} inside any container on the node already sees the physical host's
+ * available memory, swap and pressure — which is exactly what placement needs to see, the same way
+ * {@link #vmstatOomKills} already reads the host's kernel-wide {@code oom_kill} rather than this
+ * container's.
  */
 final class CgroupMemory {
 
@@ -64,16 +73,73 @@ final class CgroupMemory {
    * left to count the node's memory against at all.
    */
   static Long memTotalBytes(Path meminfo) {
+    return meminfoKbField(meminfo, "MemTotal");
+  }
+
+  /**
+   * {@code MemAvailable} out of a {@code /proc/meminfo}-shaped file, in bytes (its kB value ×
+   * 1024, qits-2844): the kernel's own estimate of what a new workload could take without
+   * swapping, or null when it cannot be read.
+   */
+  static Long memAvailableBytes(Path meminfo) {
+    return meminfoKbField(meminfo, "MemAvailable");
+  }
+
+  /**
+   * {@code SwapTotal} out of a {@code /proc/meminfo}-shaped file, in bytes (its kB value × 1024,
+   * qits-2844), or null when it cannot be read; {@code 0} (no swap configured) is a real answer.
+   */
+  static Long swapTotalBytes(Path meminfo) {
+    return meminfoKbField(meminfo, "SwapTotal");
+  }
+
+  /**
+   * {@code SwapFree} out of a {@code /proc/meminfo}-shaped file, in bytes (its kB value × 1024,
+   * qits-2844), or null when it cannot be read.
+   */
+  static Long swapFreeBytes(Path meminfo) {
+    return meminfoKbField(meminfo, "SwapFree");
+  }
+
+  /** The kB value of {@code <field>: <n> kB}, converted to bytes, or null when it is not there. */
+  private static Long meminfoKbField(Path meminfo, String field) {
     String text = read(meminfo);
     if (text == null) {
       return null;
     }
+    String key = field + ":";
     for (String line : text.split("\n")) {
       String[] parts = line.strip().split("\\s+");
-      if (parts.length >= 2 && "MemTotal:".equals(parts[0])) {
+      if (parts.length >= 2 && key.equals(parts[0])) {
         Long kb = parse(parts[1]);
         return kb == null ? null : kb * 1024;
       }
+    }
+    return null;
+  }
+
+  /**
+   * The {@code full} line's {@code avg300=} value out of a {@code /proc/pressure/memory}-shaped
+   * file (qits-2844): the share of the last 300 s during which every task on the node was stalled
+   * on memory at once, 0–100. Null when PSI is not compiled into the kernel (the file does not
+   * exist), the {@code full} line is missing, or the value is malformed.
+   */
+  static Double pressureFullAvg300(Path pressureMemory) {
+    String text = read(pressureMemory);
+    if (text == null) {
+      return null;
+    }
+    for (String line : text.split("\n")) {
+      String stripped = line.strip();
+      if (!stripped.startsWith("full")) {
+        continue;
+      }
+      for (String part : stripped.split("\\s+")) {
+        if (part.startsWith("avg300=")) {
+          return parseDouble(part.substring("avg300=".length()));
+        }
+      }
+      return null;
     }
     return null;
   }
@@ -100,6 +166,14 @@ final class CgroupMemory {
   private static Long parse(String value) {
     try {
       return Long.parseLong(value);
+    } catch (NumberFormatException e) {
+      return null;
+    }
+  }
+
+  private static Double parseDouble(String value) {
+    try {
+      return Double.parseDouble(value);
     } catch (NumberFormatException e) {
       return null;
     }

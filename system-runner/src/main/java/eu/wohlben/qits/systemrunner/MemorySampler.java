@@ -40,6 +40,14 @@ import java.util.Set;
  * gate's width, {@code builderConcurrentBuilds} ({@link BuildkitSettings#concurrentBuilds()},
  * qits-2568), travels beside it the same way: placement caps the image-building CI leases by it.
  *
+ * <p><b>The node's available memory, swap and pressure ride beside the rest</b> (qits-2844):
+ * {@code memoryAvailableBytes}, {@code swapTotalBytes} and {@code swapFreeBytes} out of {@code
+ * /proc/meminfo}, and {@code memoryPressureFullAvg300} out of {@code /proc/pressure/memory} — read
+ * the same way as {@code memoryTotalBytes} already was, and null the same way when unreadable.
+ * Inside the runner's own container both files report the HOST's figures, not the container's: the
+ * kernel does not namespace either one, which is exactly what placement needs to see host memory
+ * pressure at all.
+ *
  * <p>Nothing here throws: no tree, no file, no permission all read as null.
  */
 final class MemorySampler {
@@ -62,6 +70,7 @@ final class MemorySampler {
   private final Path root;
   private final Path vmstat;
   private final Path meminfo;
+  private final Path pressureMemory;
   private final Map<String, Sample> samples = new HashMap<>();
   private final Long builderMemoryBytes;
   private final Integer builderConcurrentBuilds;
@@ -89,6 +98,7 @@ final class MemorySampler {
     this.root = settings.hostCgroup();
     this.vmstat = settings.vmstat();
     this.meminfo = settings.meminfo();
+    this.pressureMemory = settings.pressureMemory();
     this.builderMemoryBytes = builderMemoryBytes;
     this.builderConcurrentBuilds = builderConcurrentBuilds;
   }
@@ -175,6 +185,13 @@ final class MemorySampler {
     // qits-2362: a root cgroup that is max (localhost, a workstation) leaves memoryMax null, so
     // MemTotal is read unconditionally — it is the only figure left to size such a node by.
     Long memoryTotal = CgroupMemory.memTotalBytes(meminfo);
+    // qits-2844: available memory, swap and pressure — the same meminfo and a sibling PSI file,
+    // read the host's own figures from inside the runner's own container (CgroupMemory's class
+    // doc), and null exactly like the readings above when unreadable.
+    Long memoryAvailable = CgroupMemory.memAvailableBytes(meminfo);
+    Long swapTotal = CgroupMemory.swapTotalBytes(meminfo);
+    Long swapFree = CgroupMemory.swapFreeBytes(meminfo);
+    Double pressure = CgroupMemory.pressureFullAvg300(pressureMemory);
     // qits-2503: the builder's cap counts as a figure too — a node that reads nothing else still
     // tells placement what its builder may take.
     if (nodeOomKills == null
@@ -182,11 +199,24 @@ final class MemorySampler {
         && memoryMax == null
         && memoryTotal == null
         && builderMemoryBytes == null
-        && builderConcurrentBuilds == null) {
+        && builderConcurrentBuilds == null
+        && memoryAvailable == null
+        && swapTotal == null
+        && swapFree == null
+        && pressure == null) {
       return null;
     }
     return new NodeMemory(
-        nodeOomKills, kernel, memoryMax, memoryTotal, builderMemoryBytes, builderConcurrentBuilds);
+        nodeOomKills,
+        kernel,
+        memoryMax,
+        memoryTotal,
+        builderMemoryBytes,
+        builderConcurrentBuilds,
+        memoryAvailable,
+        swapTotal,
+        swapFree,
+        pressure);
   }
 
   /** Where the container's cgroup is: the driver's path, else a bounded search; null when absent. */

@@ -44,9 +44,10 @@ import java.util.UUID;
  * and absent reads as those defaults — so neither frame changes for a lease the fields say nothing
  * about, and a peer before them reads the frame as it always did. The node's {@code
  * memoryTotalBytes} (qits-2362) joined the same left-out-when-null group, after {@code
- * memoryMaxBytes}, its {@code builderMemoryBytes} (qits-2503) after that, and its {@code
- * builderConcurrentBuilds} (qits-2568) last. {@code healthCheck}
- * and {@code healthChecked} are {@link HealthWire}'s, every runner kind's.
+ * memoryMaxBytes}, its {@code builderMemoryBytes} (qits-2503) after that, its {@code
+ * builderConcurrentBuilds} (qits-2568) after that, and its {@code memoryAvailableBytes}, {@code
+ * swapTotalBytes}, {@code swapFreeBytes} and {@code memoryPressureFullAvg300} (qits-2844) last.
+ * {@code healthCheck} and {@code healthChecked} are {@link HealthWire}'s, every runner kind's.
  */
 public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage> {
 
@@ -132,6 +133,10 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
           putPresent(node, Field.MEMORY_TOTAL_BYTES, m.node().memoryTotalBytes());
           putPresent(node, Field.BUILDER_MEMORY_BYTES, m.node().builderMemoryBytes());
           putPresent(node, Field.BUILDER_CONCURRENT_BUILDS, m.node().builderConcurrentBuilds());
+          putPresent(node, Field.MEMORY_AVAILABLE_BYTES, m.node().memoryAvailableBytes());
+          putPresent(node, Field.SWAP_TOTAL_BYTES, m.node().swapTotalBytes());
+          putPresent(node, Field.SWAP_FREE_BYTES, m.node().swapFreeBytes());
+          putPresent(node, Field.MEMORY_PRESSURE_FULL_AVG300, m.node().memoryPressureFullAvg300());
           map.put(Field.NODE, node);
         }
       }
@@ -322,7 +327,11 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         longValue(node, Field.MEMORY_MAX_BYTES),
         longValue(node, Field.MEMORY_TOTAL_BYTES),
         longValue(node, Field.BUILDER_MEMORY_BYTES),
-        integer(node, Field.BUILDER_CONCURRENT_BUILDS));
+        integer(node, Field.BUILDER_CONCURRENT_BUILDS),
+        longValue(node, Field.MEMORY_AVAILABLE_BYTES),
+        longValue(node, Field.SWAP_TOTAL_BYTES),
+        longValue(node, Field.SWAP_FREE_BYTES),
+        doubleValue(node, Field.MEMORY_PRESSURE_FULL_AVG300));
   }
 
   // --- the spec ----------------------------------------------------------------------------------
@@ -395,6 +404,12 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
   private static Long longValue(Map<String, Object> map, String key) {
     Number value = WireMaps.number(map, key);
     return value == null ? null : value.longValue();
+  }
+
+  /** An optional double: absent is null, either box for a number is fine. */
+  private static Double doubleValue(Map<String, Object> map, String key) {
+    Number value = WireMaps.number(map, key);
+    return value == null ? null : value.doubleValue();
   }
 
   /** An optional boolean: absent, or anything but a boolean, is null. */

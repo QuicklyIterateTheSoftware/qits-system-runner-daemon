@@ -120,6 +120,24 @@ class SystemRunnerCodecTest {
         new Inventory(List.of(), List.of(), new NodeMemory(null, null, null, null, 12L << 30)),
         new Inventory(List.of(), List.of(), new NodeMemory(null, null, null, null, 8L << 30, 1)),
         new Inventory(
+            List.of(),
+            List.of(),
+            new NodeMemory(
+                292L,
+                297L,
+                32L << 30,
+                64L << 30,
+                8L << 30,
+                1,
+                16L << 30,
+                4L << 30,
+                1L << 30,
+                12.5)),
+        new Inventory(
+            List.of(),
+            List.of(),
+            new NodeMemory(null, null, null, null, null, null, null, null, null, 0.0)),
+        new Inventory(
             List.of(
                 new LeaseReport(
                     L1,
@@ -426,6 +444,34 @@ class SystemRunnerCodecTest {
         "{\"type\":\"inventory\",\"leases\":[],\"volumes\":[],"
             + "\"node\":{\"builderMemoryBytes\":17179869184,\"builderConcurrentBuilds\":2}}",
         new Inventory(List.of(), List.of(), new NodeMemory(null, null, null, null, 16L << 30, 2)));
+    // qits-2844: available memory, swap and pressure are spelled last, after
+    // builderConcurrentBuilds.
+    assertJson(
+        "{\"type\":\"inventory\",\"leases\":[],\"volumes\":[],"
+            + "\"node\":{\"builderMemoryBytes\":17179869184,\"builderConcurrentBuilds\":2,"
+            + "\"memoryAvailableBytes\":17179869184,\"swapTotalBytes\":4294967296,"
+            + "\"swapFreeBytes\":1073741824,\"memoryPressureFullAvg300\":12.5}}",
+        new Inventory(
+            List.of(),
+            List.of(),
+            new NodeMemory(
+                null, null, null, null, 16L << 30, 2, 16L << 30, 4L << 30, 1L << 30, 12.5)));
+    // alone when it is all the node knows.
+    assertJson(
+        "{\"type\":\"inventory\",\"leases\":[],\"volumes\":[],"
+            + "\"node\":{\"memoryAvailableBytes\":8589934592}}",
+        new Inventory(
+            List.of(),
+            List.of(),
+            new NodeMemory(null, null, null, null, null, null, 8L << 30, null, null, null)));
+    // 0.0 is a real pressure reading, not an absence, so it is spelled too.
+    assertJson(
+        "{\"type\":\"inventory\",\"leases\":[],\"volumes\":[],"
+            + "\"node\":{\"memoryPressureFullAvg300\":0.0}}",
+        new Inventory(
+            List.of(),
+            List.of(),
+            new NodeMemory(null, null, null, null, null, null, null, null, null, 0.0)));
   }
 
   @Test
@@ -706,6 +752,34 @@ class SystemRunnerCodecTest {
     assertEquals(
         new NodeMemory(null, null, null, null, 8L << 30, 1),
         ((Inventory) CODEC.decode(old)).node());
+
+    // qits-2844: a payload from before memoryAvailableBytes, swapTotalBytes, swapFreeBytes and
+    // memoryPressureFullAvg300 existed decodes every one of them as null (above), and a payload
+    // that carries them decodes each like any other node field.
+    old.put(
+        "node",
+        Map.of(
+            "builderMemoryBytes",
+            8589934592L,
+            "builderConcurrentBuilds",
+            1,
+            "memoryAvailableBytes",
+            17179869184L,
+            "swapTotalBytes",
+            4294967296L,
+            "swapFreeBytes",
+            1073741824L,
+            "memoryPressureFullAvg300",
+            12.5));
+    assertEquals(
+        new NodeMemory(
+            null, null, null, null, 8L << 30, 1, 16L << 30, 4L << 30, 1L << 30, 12.5),
+        ((Inventory) CODEC.decode(old)).node());
+    // Either box for memoryPressureFullAvg300's number, as for every other one.
+    old.put("node", Map.of("memoryPressureFullAvg300", 7));
+    assertEquals(
+        7.0,
+        ((Inventory) CODEC.decode(old)).node().memoryPressureFullAvg300());
   }
 
   @Test

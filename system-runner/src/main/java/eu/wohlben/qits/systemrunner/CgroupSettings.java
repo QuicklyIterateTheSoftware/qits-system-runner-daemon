@@ -51,4 +51,14 @@ record CgroupSettings(Path hostCgroup, Path vmstat) {
   Path meminfo() {
     return vmstat.resolveSibling("meminfo");
   }
+
+  /**
+   * {@code pressure/memory}, below {@link #vmstat}'s own directory (qits-2844): PSI lives at
+   * {@code /proc/pressure/memory} by default, needing no env var of its own either. Read from
+   * inside the runner's own container it still answers the physical host's pressure, because
+   * {@code /proc/pressure} is not namespaced.
+   */
+  Path pressureMemory() {
+    return vmstat.resolveSibling("pressure").resolve("memory");
+  }
 }

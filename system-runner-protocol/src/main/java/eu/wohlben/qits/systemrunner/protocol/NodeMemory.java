@@ -28,6 +28,22 @@ package eu.wohlben.qits.systemrunner.protocol;
  *     at this plus one (qits-2568), because a lease past that only waits at the gate holding its
  *     memory. Null from a runner without a build plane or older than qits-2568. Appended last,
  *     additive on the wire like {@code builderMemoryBytes}.
+ * @param memoryAvailableBytes the node's available memory ({@code /proc/meminfo}'s {@code
+ *     MemAvailable}, its kB value × 1024, qits-2844): the kernel's own estimate of what could be
+ *     given to a new workload without swapping, closer to "how much headroom is left" than {@code
+ *     memoryTotalBytes} minus what merely sits in a reclaimable cache. Null when it is unreadable.
+ *     Appended last so the wire stays additive, like {@code memoryTotalBytes}.
+ * @param swapTotalBytes the node's configured swap ({@code /proc/meminfo}'s {@code SwapTotal}, kB
+ *     × 1024, qits-2844), null when it is unreadable; {@code 0} is a real answer — no swap
+ *     configured — not an absence. Appended last, additive on the wire like the rest.
+ * @param swapFreeBytes the swap not currently in use ({@code /proc/meminfo}'s {@code SwapFree}, kB
+ *     × 1024, qits-2844), null when it is unreadable. Appended last, additive on the wire like the
+ *     rest.
+ * @param memoryPressureFullAvg300 the node's memory pressure ({@code /proc/pressure/memory}'s
+ *     {@code full} line, its {@code avg300=} value, qits-2844): the share of the last 300 s during
+ *     which every task on the node was stalled on memory at once, 0–100. Null when PSI is not
+ *     compiled into the kernel (the file does not exist), the {@code full} line is missing, or the
+ *     value is otherwise unreadable. Appended last, additive on the wire like the rest.
  */
 public record NodeMemory(
     Long nodeOomKills,
@@ -35,7 +51,32 @@ public record NodeMemory(
     Long memoryMaxBytes,
     Long memoryTotalBytes,
     Long builderMemoryBytes,
-    Integer builderConcurrentBuilds) {
+    Integer builderConcurrentBuilds,
+    Long memoryAvailableBytes,
+    Long swapTotalBytes,
+    Long swapFreeBytes,
+    Double memoryPressureFullAvg300) {
+
+  /** The facts of a runner older than qits-2844: no available memory, swap or pressure figures. */
+  public NodeMemory(
+      Long nodeOomKills,
+      Long kernelOomKills,
+      Long memoryMaxBytes,
+      Long memoryTotalBytes,
+      Long builderMemoryBytes,
+      Integer builderConcurrentBuilds) {
+    this(
+        nodeOomKills,
+        kernelOomKills,
+        memoryMaxBytes,
+        memoryTotalBytes,
+        builderMemoryBytes,
+        builderConcurrentBuilds,
+        null,
+        null,
+        null,
+        null);
+  }
 
   /** The facts of a runner that reports no builder width (older than qits-2568). */
   public NodeMemory(

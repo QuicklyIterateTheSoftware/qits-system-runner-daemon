@@ -68,12 +68,48 @@ class MemorySamplerTest {
     // qits-2362: MemTotal is in kB, converted to bytes, from a /proc/meminfo-shaped file.
     Path meminfo = tmp.resolve("meminfo");
     Files.writeString(
-        meminfo, "MemTotal:       16369608 kB\nMemFree:         1234567 kB\nMemAvailable: 1 kB\n");
+        meminfo,
+        "MemTotal:       16369608 kB\nMemFree:         1234567 kB\nMemAvailable:    9876543 kB\n"
+            + "SwapTotal:       2097148 kB\nSwapFree:         524287 kB\n");
     assertEquals(16369608L * 1024, CgroupMemory.memTotalBytes(meminfo));
     assertNull(CgroupMemory.memTotalBytes(tmp.resolve("no-meminfo")), "unreadable is null");
     assertNull(
         CgroupMemory.memTotalBytes(Files.writeString(tmp.resolve("no-total"), "MemFree: 1 kB\n")),
         "absent is null");
+
+    // qits-2844: MemAvailable, SwapTotal and SwapFree are read the same way, out of the same file.
+    assertEquals(9876543L * 1024, CgroupMemory.memAvailableBytes(meminfo));
+    assertEquals(2097148L * 1024, CgroupMemory.swapTotalBytes(meminfo));
+    assertEquals(524287L * 1024, CgroupMemory.swapFreeBytes(meminfo));
+    assertNull(CgroupMemory.memAvailableBytes(tmp.resolve("no-meminfo")), "unreadable is null");
+    assertNull(CgroupMemory.swapTotalBytes(tmp.resolve("no-meminfo")), "unreadable is null");
+    assertNull(CgroupMemory.swapFreeBytes(tmp.resolve("no-meminfo")), "unreadable is null");
+    assertNull(
+        CgroupMemory.memAvailableBytes(
+            Files.writeString(tmp.resolve("no-avail"), "MemFree: 1 kB\n")),
+        "absent is null");
+    // SwapTotal of 0 (no swap configured) is a real answer, not an absence.
+    Path noSwap = tmp.resolve("no-swap-meminfo");
+    Files.writeString(noSwap, "MemTotal: 1 kB\nSwapTotal:       0 kB\nSwapFree:        0 kB\n");
+    assertEquals(0L, CgroupMemory.swapTotalBytes(noSwap));
+    assertEquals(0L, CgroupMemory.swapFreeBytes(noSwap));
+
+    // qits-2844: the full line's avg300= out of a /proc/pressure/memory-shaped file.
+    Path pressure = tmp.resolve("pressure-memory");
+    Files.writeString(
+        pressure,
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+            + "full avg10=1.23 avg60=4.56 avg300=7.89 total=12345\n");
+    assertEquals(7.89, CgroupMemory.pressureFullAvg300(pressure));
+    assertNull(CgroupMemory.pressureFullAvg300(tmp.resolve("no-pressure")), "unreadable is null");
+    assertNull(
+        CgroupMemory.pressureFullAvg300(
+            Files.writeString(tmp.resolve("no-full"), "some avg10=0.00 avg300=0.00 total=0\n")),
+        "missing the full line is null");
+    assertNull(
+        CgroupMemory.pressureFullAvg300(
+            Files.writeString(tmp.resolve("garbled-full"), "full avg10=1.23 avg300=garbage\n")),
+        "a malformed avg300 is null");
   }
 
   // ---- the node ----------------------------------------------------------------------------------
@@ -99,6 +135,50 @@ class MemorySamplerTest {
     Files.writeString(tmp.resolve("meminfo"), "MemTotal:       8388608 kB\n");
     sampler.sample(List.of());
     assertEquals(new NodeMemory(null, 297L, null, 8388608L * 1024, null), sampler.node());
+  }
+
+  @Test
+  void theNodesAvailableMemorySwapAndPressureRideBesideTheRest() throws IOException {
+    // qits-2844: read out of the same meminfo and a sibling PSI file, null the same way as the
+    // rest when unreadable.
+    events(root, 9, 292);
+    Files.writeString(root.resolve("memory.max"), "34359738368\n");
+    Files.writeString(
+        tmp.resolve("meminfo"),
+        "MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\nSwapTotal:       2097152 kB\n"
+            + "SwapFree:         524288 kB\n");
+    Path pressureDir = Files.createDirectories(tmp.resolve("pressure"));
+    Files.writeString(
+        pressureDir.resolve("memory"),
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+            + "full avg10=2.50 avg60=3.75 avg300=5.25 total=999\n");
+    MemorySampler sampler = sampler();
+    sampler.sample(List.of());
+    assertEquals(
+        new NodeMemory(
+            292L,
+            297L,
+            32L << 30,
+            16777216L * 1024,
+            null,
+            null,
+            8388608L * 1024,
+            2097152L * 1024,
+            524288L * 1024,
+            5.25),
+        sampler.node());
+  }
+
+  @Test
+  void aNodeWithoutMeminfoOrPressureLeavesTheNewFieldsNull() throws IOException {
+    events(root, 9, 292);
+    MemorySampler sampler = sampler();
+    sampler.sample(List.of());
+    NodeMemory node = sampler.node();
+    assertNull(node.memoryAvailableBytes());
+    assertNull(node.swapTotalBytes());
+    assertNull(node.swapFreeBytes());
+    assertNull(node.memoryPressureFullAvg300());
   }
 
   @Test
@@ -290,6 +370,11 @@ class MemorySamplerTest {
     assertEquals(
         Path.of("/tmp/meminfo"),
         new CgroupSettings(Path.of("/elsewhere"), Path.of("/tmp/vmstat")).meminfo());
+    // qits-2844: likewise pressure/memory, below vmstat's own directory.
+    assertEquals(Path.of("/proc/pressure/memory"), CgroupSettings.DEFAULTS.pressureMemory());
+    assertEquals(
+        Path.of("/tmp/pressure/memory"),
+        new CgroupSettings(Path.of("/elsewhere"), Path.of("/tmp/vmstat")).pressureMemory());
   }
 
   // ---- helpers -----------------------------------------------------------------------------------
