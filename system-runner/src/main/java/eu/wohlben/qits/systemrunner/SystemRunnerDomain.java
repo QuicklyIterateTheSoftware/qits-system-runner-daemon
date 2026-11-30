@@ -269,6 +269,13 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   private volatile Integer ackSlots;
 
+  /**
+   * The last positive total an {@code Ack} named (qits-2940): the builder's {@code max-parallelism}
+   * falls back to it, so a quarantined target's {@code Ack} of {@code 0} does not move the stamp
+   * back to the environment's own figure. 0 until one has.
+   */
+  private volatile int planSlots;
+
   /** Between this session's {@code Ack} and its loss. */
   private volatile boolean live;
 
@@ -732,9 +739,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     }
     // Merged over the environment's plane, never the previous merge: the host sends its whole map
     // and its whole slot total. A changed map or figure changes the stamp, so the next CI lease
-    // replaces the builder; a quarantined target's ack.slots() is 0, which withSlots keeps as a
-    // no-op, leaving the environment's own figure in place.
-    buildPlane = basePlane.withRegistryMirrors(this.ack.registryMirrors()).withSlots(ack.slots());
+    // replaces the builder; a quarantined target's ack.slots() is 0, so the last positive figure
+    // is kept, and the environment's own only before any.
+    if (ack.slots() > 0) {
+      planSlots = ack.slots();
+    }
+    buildPlane = basePlane.withRegistryMirrors(this.ack.registryMirrors()).withSlots(planSlots);
     connectedSince = clock.instant();
     ackSlots = ack.slots();
     if (decommissioning) {
