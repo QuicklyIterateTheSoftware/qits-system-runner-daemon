@@ -33,9 +33,13 @@ import org.jboss.logging.Logger;
  *   <li>{@code .credentials.json} is read off the credential volume by a throwaway container ({@link
  *       #argv}, mode {@code read}) — the probe image, user 1000, the probe's mounts. Missing, or
  *       already the placeholder: nothing to hand over;
- *   <li>a login whose {@code expiresAt} is not more than {@link #MIN_REMAINING} ahead waits: Claude
- *       Code refreshes — and rotates the refresh token — near expiry, and a hand-over racing that
- *       would hand qits-egress a refresh token that is already spent;
+ *   <li>a login still valid but due to expire within {@link #MIN_REMAINING} waits (as does one
+ *       stating no expiry): Claude Code refreshes — and rotates the refresh token — near expiry, and
+ *       a hand-over racing that would hand qits-egress a refresh token that is already spent. One
+ *       already expired proceeds: nobody is using it, or they would have refreshed it already, and
+ *       the re-read/replace rounds below plus the hash-checked rename cover a Claude Code that
+ *       refreshes it during the hand-over; qits-egress itself refreshes an expired access token on
+ *       its next check;
  *   <li><b>the guard</b> ({@link #guard}): every container on this docker host that mounts the
  *       credential volume — running <b>or stopped</b> ({@code docker ps -a}) — must run an image
  *       labelled {@value #HOOK_LABEL}{@code =1} <b>and</b> hold a platform trust anchor ({@value
@@ -300,8 +304,12 @@ final class ClaudeHandOver {
       }
     }
     Long expiresAt = number(file.oauth, "expiresAt");
-    if (expiresAt == null
-        || expiresAt <= clock.instant().plus(MIN_REMAINING).toEpochMilli()) {
+    long nowMillis = clock.instant().toEpochMilli();
+    boolean expiringSoon =
+        expiresAt != null
+            && expiresAt > nowMillis
+            && expiresAt <= clock.instant().plus(MIN_REMAINING).toEpochMilli();
+    if (expiresAt == null || expiringSoon) {
       LOG.infof(
           "system-runner does not hand the claude login on %s to qits-egress yet: it %s, and"
               + " Claude Code may refresh it meanwhile; the next login probe asks again",

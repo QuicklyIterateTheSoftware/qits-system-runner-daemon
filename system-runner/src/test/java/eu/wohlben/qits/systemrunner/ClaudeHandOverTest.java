@@ -324,6 +324,20 @@ class ClaudeHandOverTest {
   }
 
   @Test
+  void anAlreadyExpiredLoginProceedsToTheHandOverAllTheSame() throws Exception {
+    long past = NOW.minus(Duration.ofMinutes(1)).toEpochMilli();
+    fileHolds(REAL.replace("\"expiresAt\":1796126400000", "\"expiresAt\":" + past));
+
+    assertEquals(ClaudeHandOver.Kind.PLACEHOLDER, handOver.handOver(runnerDocker.driver(), IMAGE));
+
+    assertEquals(1, egress.puts.size());
+    assertEquals("adopt", egress.puts.getFirst().mode());
+    assertEquals(new JsonObject(PLACEHOLDER), new JsonObject(written()));
+    assertFalse(
+        logged.stream().anyMatch(l -> l.contains("expires within 2 h")), logged::toString);
+  }
+
+  @Test
   void aFileRefreshedBetweenThePutAndTheRenameIsReplacedThenRenamed() throws Exception {
     fileHolds(REAL);
     String refreshed =
