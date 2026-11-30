@@ -385,6 +385,59 @@ class BuildPlaneTest {
   }
 
   @Test
+  void theAcksSlotsReplaceTheEnvironmentsInMaxParallelism() {
+    BuildPlane base =
+        new BuildPlane(
+            IDENTITY,
+            TARGET,
+            new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(10)),
+            BuildkitSettings.DEFAULTS,
+            2);
+    assertTrue(base.toml().contains("max-parallelism = 2"), base.toml());
+
+    BuildPlane acked = base.withSlots(8);
+
+    assertTrue(acked.toml().contains("max-parallelism = 8"), acked.toml());
+    assertNotEquals(base.configuredStamp(), acked.configuredStamp(), "a changed figure moves the stamp");
+  }
+
+  @Test
+  void anAckOfZeroSlotsKeepsTheEnvironmentsFigure() {
+    BuildPlane base =
+        new BuildPlane(
+            IDENTITY,
+            TARGET,
+            new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(10)),
+            BuildkitSettings.DEFAULTS,
+            2);
+
+    BuildPlane quarantined = base.withSlots(0);
+
+    assertTrue(quarantined.toml().contains("max-parallelism = 2"), quarantined.toml());
+    assertEquals(base.configuredStamp(), quarantined.configuredStamp());
+  }
+
+  @Test
+  void anExplicitMaxParallelismStillWinsOverTheAcksSlots() {
+    BuildkitSettings settings =
+        new BuildkitSettings(
+            BuildkitSettings.DEFAULT_IMAGE, 3, BuildkitSettings.DEFAULT_CONCURRENT_BUILDS,
+            List.of(), List.of());
+    BuildPlane base =
+        new BuildPlane(
+            IDENTITY,
+            TARGET,
+            new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(10)),
+            settings,
+            8);
+
+    BuildPlane acked = base.withSlots(20);
+
+    assertTrue(acked.toml().contains("max-parallelism = 3"), acked.toml());
+    assertEquals(base.configuredStamp(), acked.configuredStamp(), "nothing moved, so neither does the stamp");
+  }
+
+  @Test
   void configuredStampDiffersBetweenTheDerivedAndAnExplicitParallelism() {
     BuildPlane derived =
         new BuildPlane(
