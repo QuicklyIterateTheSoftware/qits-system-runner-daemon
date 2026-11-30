@@ -60,7 +60,7 @@
              credential is held" and "no claude credential is held", which EgressCredentialPactTest
              pacts the runner's hand-over and login state against. A first adoption, so this pin was
              set by hand; the maintenance bump moves it from here on. -->
-        <qits.egress-golden-masters.version>2026.1126.60653</qits.egress-golden-masters.version>
+        <qits.egress-golden-masters.version>2026.1130.155946</qits.egress-golden-masters.version>
 
         <!-- Where the platform publishes it. Overridden by CI (-Dqits.maven.repository.url), derived
              from QITS_DOMAIN; the default below is the public host. -->
