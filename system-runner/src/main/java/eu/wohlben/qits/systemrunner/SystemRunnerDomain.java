@@ -88,7 +88,10 @@ import org.jboss.logging.Logger;
  *
  * <p><b>A slot is a running lease</b>, counted by the toolkit's slot ledger and fed from docker, so
  * the {@code Hello}'s {@code heldLeases} names what a reconnecting runner still runs. Nothing here
- * decides placement: the server takes {@code capabilities.slots} as the target's total.
+ * decides placement: the server records {@code capabilities.slots} as the reported figure only —
+ * the target's total is the server's own, decided from the target's memory and an operator's
+ * setting, and sent back as {@code ack.slots()} in every {@code Ack} ({@code 0} while the target is
+ * quarantined), re-sent whenever it changes.
  *
  * <p><b>No pull runs under the converge lock</b> (qits-1543): a lease whose image, or whose
  * builder's image, is not on the node is reported {@code STARTING}, {@code pulling <image> since
@@ -727,9 +730,11 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     } catch (IllegalArgumentException malformed) {
       LOG.warnf("system-runner ignored the Ack's own keys: %s", malformed.getMessage());
     }
-    // Merged over the environment's plane, never the previous merge: the host sends its whole map.
-    // A changed map changes the stamp, so the next CI lease replaces the builder.
-    buildPlane = basePlane.withRegistryMirrors(this.ack.registryMirrors());
+    // Merged over the environment's plane, never the previous merge: the host sends its whole map
+    // and its whole slot total. A changed map or figure changes the stamp, so the next CI lease
+    // replaces the builder; a quarantined target's ack.slots() is 0, which withSlots keeps as a
+    // no-op, leaving the environment's own figure in place.
+    buildPlane = basePlane.withRegistryMirrors(this.ack.registryMirrors()).withSlots(ack.slots());
     connectedSince = clock.instant();
     ackSlots = ack.slots();
     if (decommissioning) {

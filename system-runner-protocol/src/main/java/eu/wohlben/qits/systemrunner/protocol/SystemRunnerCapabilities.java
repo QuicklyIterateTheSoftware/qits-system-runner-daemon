@@ -15,7 +15,9 @@ import java.util.Map;
  * @param docker whether the docker socket is here
  * @param arch {@code amd64}, {@code arm64}, …
  * @param os {@code linux}
- * @param slots {@code QITS_SYSTEM_RUNNER_SLOTS}: <b>the server takes it as the target's total</b>
+ * @param slots {@code QITS_SYSTEM_RUNNER_SLOTS}: <b>the server records it as the reported figure
+ *     only</b> — the target's total is the server's own, decided from the target's memory and an
+ *     operator's setting, and sent back in every {@code Ack}'s {@code slots}
  * @param engineId {@code docker info --format '{{.ID}}'}, or null when docker did not say: what
  *     legacy adoption matches an old runner's node by
  * @param hostname the docker engine's host name ({@code docker info --format '{{.Name}}'}), or

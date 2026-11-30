@@ -485,7 +485,7 @@ for the runner too.
 | `QITS_SYSTEM_RUNNER_URL` | qits-system's public url, `https://system.qits.<domain>`. | required |
 | `QITS_SYSTEM_RUNNER_ID` | The target id the targets page minted. | required |
 | `QITS_SYSTEM_RUNNER_REGISTRATION_TOKEN` | One-time registration token, needed until registered. | required until registered |
-| `QITS_SYSTEM_RUNNER_SLOTS` | How many leases this machine runs. **The server takes it as the target's total.** | `1` |
+| `QITS_SYSTEM_RUNNER_SLOTS` | How many leases this machine runs, reported to the server. **The server decides the target's actual total from its memory and an operator's setting, and sends it back in every `Ack`; this is only the reported figure.** | `1` |
 | `QITS_SYSTEM_RUNNER_CREDENTIAL_VOLUME` | An existing docker volume every WORKSPACE, DESK and AGENT lease (and the login probe) mounts at `/claude-home`; `-` for the runner's own. Recorded in `node-volumes.json`. | unset: the recorded one, else `qits-system-runner-dot-claude-<id8>` |
 | `QITS_SYSTEM_RUNNER_M2_VOLUME` | Likewise for `/caches/m2`. | unset: the recorded one, else the runner's own |
 | `QITS_SYSTEM_RUNNER_PNPM_VOLUME` | Likewise for `/caches/pnpm`. | unset: the recorded one, else the runner's own |
@@ -500,7 +500,7 @@ for the runner too.
 | `QITS_SYSTEM_RUNNER_DECOMMISSION` | The decommission helper's mode (the toolkit's). | unset |
 
 | `QITS_SYSTEM_RUNNER_BUILDKIT_IMAGE` | The builder's image. | `moby/buildkit:v0.33.0` |
-| `QITS_SYSTEM_RUNNER_BUILDKIT_MAX_PARALLELISM` | Build operations the builder runs at once. | the runner's slot total (`QITS_SYSTEM_RUNNER_SLOTS`) |
+| `QITS_SYSTEM_RUNNER_BUILDKIT_MAX_PARALLELISM` | Build operations the builder runs at once. | the target's slot total: the server's, once an `Ack` has named it, else `QITS_SYSTEM_RUNNER_SLOTS` |
 | `QITS_SYSTEM_RUNNER_BUILDER_CONCURRENT_BUILDS` | How many image builds this target's CI leases may run on the shared builder at once; handed to each CI lease as `QITS_CI_BUILDER_SLOTS`. | `1` |
 | `QITS_SYSTEM_RUNNER_BUILDKIT_HTTP_REGISTRIES` | Comma list of `host[:port]` the builder speaks plain HTTP to. | none |
 | `QITS_SYSTEM_RUNNER_BUILDKIT_REGISTRY_MIRRORS` | Comma list of `from=to` (`to` may carry a path); the `Ack`'s `registryMirrors` win per host. | none |
