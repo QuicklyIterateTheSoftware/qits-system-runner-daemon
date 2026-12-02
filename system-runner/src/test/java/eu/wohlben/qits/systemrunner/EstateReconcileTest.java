@@ -1239,6 +1239,7 @@ class EstateReconcileTest {
     SystemRunnerAck withMirror =
         new SystemRunnerAck(ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), on);
     docker.answerFor("inspect", mirror, 1, "", "Error: No such object: " + mirror);
+    docker.answerFor("network-inspect", LEASE_NET, 0, "172.30.0.1 \n", "");
     host.script =
         (h, message) -> {
           if (message instanceof Hello) {
@@ -1251,8 +1252,8 @@ class EstateReconcileTest {
     awaitTrue(() -> docker.calls("create").stream().anyMatch(c -> c.contains(mirror)));
     List<String> create =
         docker.calls("create").stream().filter(c -> c.contains(mirror)).findFirst().orElseThrow();
-    assertTrue(create.contains("qits-node-mirror"), create::toString);
-    assertEquals(LEASE_NET, create.get(create.indexOf("--network") + 1));
+    assertEquals("host", create.get(create.indexOf("--network") + 1));
+    assertTrue(create.contains("QITS_MIRROR_NODE_BIND_ADDRESS=172.30.0.1"), create::toString);
 
     docker.answerFor("inspect", mirror, 0, "stamp|running|starting\n", "");
     host.send(

@@ -223,9 +223,6 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** A mirror convergence is queued and has not started: a second ask joins it. */
   private final AtomicBoolean mirrorQueued = new AtomicBoolean();
 
-  /** The queued convergence rebuilds the mirror's container from the Ack (an Ack asked). */
-  private volatile boolean mirrorForce;
-
   private final HealthChecks healthChecks;
   private final Timing timing;
   private final Clock clock;
@@ -521,18 +518,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.dockerWork = daemonPool("system-runner-docker", DOCKER_THREADS);
     this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker);
     this.privateEdge = new PrivateEdge(docker, resolvConf);
-    // The mirror gets a lease's networking: the same two passes a lease's spec takes before its
-    // create, so the same resolvers and, where the private edge is visible, qits-private.
     this.mirror =
         new NodeMirrorPlane(
-            identity,
-            settings.runnerId(),
-            docker,
-            leaseNetwork,
-            spec ->
-                nodeTunnel.apply(
-                    privateEdge.apply(spec, spec.explicitName()), spec.explicitName()),
-            NodeMirrorPlane.ownImage(docker));
+            identity, settings.runnerId(), docker, leaseNetwork, NodeMirrorPlane.ownImage(docker));
     this.mirrorWork = daemonPool("system-runner-mirror", 1);
     RunnerDocker probeDocker =
         new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE);
@@ -788,7 +776,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         LOG.warnf("system-runner could not create %s: %s", node, made.detail());
       }
     }
-    convergeMirror(true);
+    convergeMirror();
     sendInventory(session, true);
     startTick();
     scheduleProbe(Duration.ZERO);
@@ -801,14 +789,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /**
    * The node mirror and the routing file brought to the latest {@code Ack}'s {@code nodeMirror}
-   * (qits-3003), on {@link #mirrorWork}: asked by every {@code Ack} ({@code force}, so the mirror's
-   * container is rebuilt with the resolvers asked afresh) and every look. Asks while one is queued
-   * join it; nothing runs once the domain is closing or decommissioning.
+   * (qits-3003), on {@link #mirrorWork}: asked by every {@code Ack} and every look. Asks while one
+   * is queued join it; nothing runs once the domain is closing or decommissioning.
    */
-  private void convergeMirror(boolean force) {
-    if (force) {
-      mirrorForce = true;
-    }
+  private void convergeMirror() {
     if (!mirrorQueued.compareAndSet(false, true)) {
       return;
     }
@@ -817,10 +801,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
           .execute(
               () -> {
                 mirrorQueued.set(false);
-                boolean rebuild = mirrorForce;
-                mirrorForce = false;
                 if (!decommissioning) {
-                  mirror.converge(ack.nodeMirrorOrOff(), rebuild);
+                  mirror.converge(ack.nodeMirrorOrOff());
                 }
               });
     } catch (RejectedExecutionException closed) {
@@ -1488,7 +1470,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       return;
     }
     nodeResolvers.choice();
-    convergeMirror(false);
+    convergeMirror();
     if (!converging.tryLock()) {
       return;
     }

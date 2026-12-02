@@ -6,7 +6,6 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import eu.wohlben.qits.containers.driver.spec.ContainerSpec;
 import eu.wohlben.qits.runner.toolkit.RunnerDocker;
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
 import eu.wohlben.qits.runner.toolkit.TeardownItem;
@@ -17,7 +16,6 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -40,6 +38,7 @@ class NodeMirrorPlaneTest {
   private static final String STATE = "qits-system-runner-mirror-state-r1";
   private static final String NODE_GIT = "qits-system-runner-node-git-r1";
   private static final String WRITER = "qits-system-runner-node-git-write-r1";
+  private static final String PROBER = "qits-system-runner-mirror-probe-r1";
   private static final String LEASE_NET = "qits-system-runner-leases-r1";
   private static final String RUNNER_IMAGE = "registry.example:5000/qits/qits-system-runner:1";
   private static final String IMAGE = "registry.example:5000/qits/qits-mirror-node:2026.1202.1";
@@ -56,8 +55,11 @@ class NodeMirrorPlaneTest {
           "https://events.qits.example.eu",
           "https://projects.qits.example.eu");
 
+  private static final String GATEWAY = "172.30.0.1";
+  private static final String READY = "http://172.30.0.1:47380/ready";
+
   private static final String ROUTING =
-      "[url \"http://qits-node-mirror:8080/git/\"]\n"
+      "[url \"http://172.30.0.1:47380/git/\"]\n"
           + "\tinsteadOf = https://githost.qits.example.eu/git/\n"
           + "[url \"https://githost.qits.example.eu/git/\"]\n"
           + "\tpushInsteadOf = https://githost.qits.example.eu/git/\n";
@@ -65,10 +67,6 @@ class NodeMirrorPlaneTest {
   @TempDir Path dir;
   private FakeDocker docker;
   private RunnerDocker runnerDocker;
-
-  /** The lease's networking pass: what PrivateEdge then NodeTunnel would add. */
-  private UnaryOperator<ContainerSpec> networking =
-      spec -> PrivateEdge.with(spec, List.of("100.96.0.1", "192.168.188.1"), List.of());
 
   private NodeMirrorPlane plane;
 
@@ -78,6 +76,10 @@ class NodeMirrorPlaneTest {
     runnerDocker = new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(10));
     // the writer is a --rm container: answered, so the fake keeps no state of it
     docker.answerFor("run", NodeMirrorPlane.WRITER_ARG0, 0, "", "");
+    // the lease network's inspect: present (ensure) and its gateway, one answer for both
+    docker.answerFor("network-inspect", LEASE_NET, 0, GATEWAY + " \n", "");
+    // the reachability probe from the lease network: reached unless a test says otherwise
+    docker.answerFor("run", READY, 0, "", "");
     plane = plane();
   }
 
@@ -87,7 +89,6 @@ class NodeMirrorPlaneTest {
         TARGET,
         runnerDocker,
         new LeaseNetwork(IDENTITY, TARGET, runnerDocker),
-        spec -> networking.apply(spec),
         () -> Optional.of(RUNNER_IMAGE));
   }
 
@@ -102,28 +103,22 @@ class NodeMirrorPlaneTest {
   // --- on -----------------------------------------------------------------------------------------
 
   @Test
-  void onCreatesTheMirrorOnTheLeaseNetworkWithItsAliasResolversEnvStateAndMemoryCap()
+  void onCreatesTheMirrorOnTheHostNetworkBoundToTheLeaseGatewayWithItsEnvStateAndMemoryCap()
       throws Exception {
     mirrorAbsent();
 
-    plane.converge(ON, true);
+    plane.converge(ON);
 
     List<String> create = docker.calls("create").getFirst();
     // the driver renders the environment sorted by key
-    String stamp = plane.desired(ON).stamp();
+    String stamp = plane.desired(ON, GATEWAY).stamp();
     assertEquals(
         List.of(
             "create",
             "--name",
             MIRROR,
             "--network",
-            LEASE_NET,
-            "--network-alias",
-            "qits-node-mirror",
-            "--dns",
-            "100.96.0.1",
-            "--dns",
-            "192.168.188.1",
+            "host",
             "--label",
             "qits.system.runner.mirror=" + stamp,
             "--memory",
@@ -132,6 +127,8 @@ class NodeMirrorPlaneTest {
             "unless-stopped",
             "-v",
             STATE + ":/var/lib/qits-mirror-node",
+            "-e",
+            "QITS_MIRROR_NODE_BIND_ADDRESS=" + GATEWAY,
             "-e",
             "QITS_MIRROR_NODE_CLIENT_ID=node-mirror-client",
             "-e",
@@ -143,7 +140,7 @@ class NodeMirrorPlaneTest {
             "-e",
             "QITS_MIRROR_NODE_GITHOST_URL=" + GITHOST,
             "-e",
-            "QITS_MIRROR_NODE_PORT=8080",
+            "QITS_MIRROR_NODE_PORT=47380",
             "-e",
             "QITS_MIRROR_NODE_PROJECTS_URL=https://projects.qits.example.eu",
             "-e",
@@ -151,31 +148,37 @@ class NodeMirrorPlaneTest {
             IMAGE),
         FakeDocker.withoutConfig(create));
     assertFalse(create.contains("qits.system.runner=r1"), "never the owner label");
+    assertFalse(create.contains("--dns") || create.contains("--network-alias"), "the host's own");
+    assertTrue(
+        has(
+            List.of(
+                "network",
+                "inspect",
+                "--format",
+                "{{range .IPAM.Config}}{{.Gateway}} {{end}}",
+                LEASE_NET)),
+        "the gateway is read from the lease network: " + docker.calls());
     assertFalse(stamp.contains(SECRET));
     assertTrue(has(List.of("start", MIRROR)), docker.calls()::toString);
     assertEquals(Map.of("qits.system.runner.mirror", "state"), docker.volumes().get(STATE));
   }
 
-  /** qits-2270: a mirror the private edge puts on qits-private joins it before its start. */
   @Test
-  void aMirrorOnTheOverlayJoinsItBetweenItsCreateAndItsStart() throws Exception {
-    networking = spec -> PrivateEdge.with(spec, List.of("10.0.9.2"), List.of("qits-private"));
+  void aLeaseNetworkWithoutAnIpv4GatewayRunsNoMirrorAndRoutesNothing() throws Exception {
     mirrorAbsent();
+    docker.answerFor("network-inspect", LEASE_NET, 0, "fd00::1 \n", "");
 
-    plane.converge(ON, true);
+    plane.converge(ON);
 
-    List<List<String>> calls = docker.calls().stream().map(FakeDocker::withoutConfig).toList();
-    int create = indexOf(calls, c -> c.getFirst().equals("create"));
-    int join = indexOf(calls, c -> c.equals(List.of("network", "connect", "qits-private", MIRROR)));
-    int start = indexOf(calls, c -> c.equals(List.of("start", MIRROR)));
-    assertTrue(create >= 0 && create < join && join < start, calls::toString);
+    assertTrue(docker.calls("create").isEmpty(), docker.calls()::toString);
+    assertEquals("", plane.written());
   }
 
   @Test
   void aRunningMirrorOfTheConfiguredStampIsLeftAlone() throws Exception {
-    mirrorIs(plane.desired(ON).stamp(), "running", "starting");
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "starting");
 
-    plane.converge(ON, true);
+    plane.converge(ON);
 
     assertTrue(docker.calls("create").isEmpty(), docker.calls()::toString);
     assertTrue(docker.calls("rm").isEmpty());
@@ -187,7 +190,7 @@ class NodeMirrorPlaneTest {
     docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
     mirrorIs("0123456789abcdef", "running", "healthy");
 
-    plane.converge(ON, true);
+    plane.converge(ON);
 
     assertTrue(has(List.of("stop", "-t", "10", MIRROR)), docker.calls()::toString);
     assertTrue(has(List.of("rm", "-f", MIRROR)), docker.calls()::toString);
@@ -196,8 +199,8 @@ class NodeMirrorPlaneTest {
   }
 
   @Test
-  void theStampMovesWithTheImageTheSecretAndTheResolversAndNeverCarriesTheSecret() {
-    String stamp = plane.desired(ON).stamp();
+  void theStampMovesWithTheImageTheSecretAndTheGatewayAndNeverCarriesTheSecret() {
+    String stamp = plane.desired(ON, GATEWAY).stamp();
     NodeMirror bumped =
         NodeMirror.on(
             IMAGE.replace("2026.1202.1", "2026.1203.1"),
@@ -216,20 +219,18 @@ class NodeMirrorPlaneTest {
             GITHOST,
             ON.eventsUrl(),
             ON.projectsUrl());
-    assertNotEquals(stamp, plane.desired(bumped).stamp());
-    assertNotEquals(stamp, plane.desired(rotated).stamp());
-    networking = spec -> PrivateEdge.with(spec, List.of("10.0.9.2"), List.of("qits-private"));
-    assertNotEquals(stamp, plane.desired(ON).stamp());
-    networking = spec -> PrivateEdge.with(spec, List.of("100.96.0.1", "192.168.188.1"), List.of());
-    assertEquals(stamp, plane.desired(ON).stamp(), "the same inputs, the same stamp");
+    assertNotEquals(stamp, plane.desired(bumped, GATEWAY).stamp());
+    assertNotEquals(stamp, plane.desired(rotated, GATEWAY).stamp());
+    assertNotEquals(stamp, plane.desired(ON, "172.31.0.1").stamp(), "a moved gateway");
+    assertEquals(stamp, plane.desired(ON, GATEWAY).stamp(), "the same inputs, the same stamp");
   }
 
   @Test
   void aForeignContainerUnderTheMirrorsNameIsLeftAlone() throws Exception {
     mirrorIs("<no value>", "running", "");
 
-    plane.converge(ON, true);
-    plane.converge(NodeMirror.OFF, false);
+    plane.converge(ON);
+    plane.converge(NodeMirror.OFF);
 
     assertTrue(docker.calls("create").isEmpty(), docker.calls()::toString);
     assertTrue(docker.calls("rm").isEmpty());
@@ -241,12 +242,12 @@ class NodeMirrorPlaneTest {
   @Test
   void offStopsAndRemovesTheMirrorKeepsTheStateVolumeAndEmptiesTheRouting() throws Exception {
     docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
-    mirrorIs(plane.desired(ON).stamp(), "running", "healthy");
-    plane.converge(ON, true);
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    plane.converge(ON);
     assertEquals(ROUTING, plane.written());
 
-    mirrorIs(plane.desired(ON).stamp(), "running", "healthy");
-    plane.converge(NodeMirror.OFF, true);
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    plane.converge(NodeMirror.OFF);
 
     assertTrue(has(List.of("stop", "-t", "10", MIRROR)), docker.calls()::toString);
     assertTrue(has(List.of("rm", "-f", MIRROR)), docker.calls()::toString);
@@ -259,7 +260,7 @@ class NodeMirrorPlaneTest {
   void anAckWithoutTheKeyIsOffAndAnAbsentMirrorCostsOneInspect() throws Exception {
     mirrorAbsent();
 
-    plane.converge(null, true);
+    plane.converge(null);
 
     assertTrue(docker.calls("create").isEmpty());
     assertTrue(docker.calls("rm").isEmpty());
@@ -271,9 +272,9 @@ class NodeMirrorPlaneTest {
 
   @Test
   void aHealthyMirrorRoutesTheLeasesGitReadsThroughItAndPushesToGithost() throws Exception {
-    mirrorIs(plane.desired(ON).stamp(), "running", "healthy");
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
 
-    plane.converge(ON, true);
+    plane.converge(ON);
 
     assertEquals(ROUTING, plane.written());
     assertEquals(ROUTING, lastWritten());
@@ -303,7 +304,7 @@ class NodeMirrorPlaneTest {
 
   @Test
   void anUnhealthyStartingOrStoppedMirrorLeavesTheRoutingEmpty() throws Exception {
-    String stamp = plane.desired(ON).stamp();
+    String stamp = plane.desired(ON, GATEWAY).stamp();
     for (String[] state :
         List.of(
             new String[] {"running", "starting"},
@@ -311,7 +312,7 @@ class NodeMirrorPlaneTest {
             new String[] {"running", ""},
             new String[] {"restarting", "healthy"})) {
       mirrorIs(stamp, state[0], state[1]);
-      plane.converge(ON, false);
+      plane.converge(ON);
       assertEquals("", plane.written(), String.join("/", state));
     }
     assertEquals(1, writes().size(), "written once, then only when it would change");
@@ -319,33 +320,104 @@ class NodeMirrorPlaneTest {
 
   @Test
   void aMirrorThatTurnsUnhealthySendsTheLeasesBackToGithostAtTheNextLook() throws Exception {
-    String stamp = plane.desired(ON).stamp();
+    String stamp = plane.desired(ON, GATEWAY).stamp();
     mirrorIs(stamp, "running", "healthy");
-    plane.converge(ON, true);
+    plane.converge(ON);
     assertEquals(ROUTING, lastWritten());
 
-    plane.converge(ON, false);
+    plane.converge(ON);
     assertEquals(1, writes().size(), "unchanged: not written again");
 
+    assertEquals(1, probes().size(), "reached once for this stamp and gateway");
+
     mirrorIs(stamp, "running", "unhealthy");
-    plane.converge(ON, false);
+    plane.converge(ON);
     assertEquals("", lastWritten());
     assertEquals(2, writes().size());
 
     mirrorIs(stamp, "running", "healthy");
-    plane.converge(ON, false);
+    plane.converge(ON);
     assertEquals(ROUTING, lastWritten());
     assertEquals(3, writes().size());
+    assertEquals(2, probes().size(), "probed again after it was unhealthy");
+  }
+
+  // --- the reachability probe (contract amendment 1) ----------------------------------------------
+
+  @Test
+  void theProbeIsAWgetOfReadyFromTheLeaseNetworkInTheRunnersOwnImage() throws Exception {
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+
+    plane.converge(ON);
+
+    assertEquals(
+        List.of(
+            "run",
+            "--rm",
+            "--name",
+            PROBER,
+            "--network",
+            LEASE_NET,
+            "--entrypoint",
+            "wget",
+            RUNNER_IMAGE,
+            "-q",
+            "-O",
+            "/dev/null",
+            "-T",
+            "5",
+            READY),
+        FakeDocker.withoutConfig(probes().getFirst()));
+  }
+
+  @Test
+  void aHealthyMirrorTheLeaseNetworkCannotReachRoutesNothingAndIsReportedUnreachable()
+      throws Exception {
+    String stamp = plane.desired(ON, GATEWAY).stamp();
+    mirrorIs(stamp, "running", "healthy");
+    docker.answerFor("run", READY, 1, "", "wget: download timed out");
+
+    plane.converge(ON);
+    assertEquals("", plane.written());
+    assertEquals("unreachable", TargetHealthChecks.nodeMirror(plane, ON).data().get("routing"));
+
+    plane.converge(ON);
+    assertEquals(2, probes().size(), "a failed probe is asked again at the next look");
+
+    docker.answerFor("run", READY, 0, "", "");
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written());
+    assertEquals("mirror", TargetHealthChecks.nodeMirror(plane, ON).data().get("routing"));
+  }
+
+  @Test
+  void aReplacedMirrorIsProbedAgainBeforeItIsRouted() throws Exception {
+    String stamp = plane.desired(ON, GATEWAY).stamp();
+    mirrorIs(stamp, "running", "healthy");
+    plane.converge(ON);
+    assertEquals(1, probes().size());
+
+    // the gateway moved: a new stamp, the mirror replaced, routing withdrawn until reached again
+    docker.answerFor("network-inspect", LEASE_NET, 0, "172.31.0.1 \n", "");
+    plane.converge(ON);
+    assertEquals(1, docker.calls("create").size(), docker.calls()::toString);
+    assertEquals("", plane.written(), "the old stamp is not the configured one");
+
+    mirrorIs(plane.desired(ON, "172.31.0.1").stamp(), "running", "healthy");
+    docker.answerFor("run", "http://172.31.0.1:47380/ready", 0, "", "");
+    plane.converge(ON);
+    assertEquals(1, probesOf("http://172.31.0.1:47380/ready"), "the new gateway, probed");
+    assertTrue(plane.written().contains("http://172.31.0.1:47380/git/"), plane.written());
   }
 
   @Test
   void aRestartedRunnerWritesTheRoutingOnceEvenWhenItIsUnchanged() throws Exception {
     mirrorAbsent();
-    plane.converge(NodeMirror.OFF, true);
-    plane.converge(NodeMirror.OFF, false);
+    plane.converge(NodeMirror.OFF);
+    plane.converge(NodeMirror.OFF);
     assertEquals(1, writes().size());
 
-    plane().converge(NodeMirror.OFF, true);
+    plane().converge(NodeMirror.OFF);
     assertEquals(2, writes().size(), "a new process does not know what is in the file");
   }
 
@@ -353,11 +425,11 @@ class NodeMirrorPlaneTest {
   void aWriteThatFailsIsTriedAgainAtTheNextLook() throws Exception {
     mirrorAbsent();
     docker.answerFor("run", NodeMirrorPlane.WRITER_ARG0, 1, "", "Error: boom");
-    plane.converge(NodeMirror.OFF, true);
+    plane.converge(NodeMirror.OFF);
     assertNull(plane.written());
 
     docker.answerFor("run", NodeMirrorPlane.WRITER_ARG0, 0, "", "");
-    plane.converge(NodeMirror.OFF, false);
+    plane.converge(NodeMirror.OFF);
     assertEquals("", plane.written());
   }
 
@@ -372,16 +444,16 @@ class NodeMirrorPlaneTest {
             "https://githost.qits.example.eu/git\"]\n[core]\n\tsshCommand = evil",
             ON.eventsUrl(),
             ON.projectsUrl());
-    mirrorIs(plane.desired(ON).stamp(), "running", "healthy");
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
 
-    plane.converge(hostile, true);
+    plane.converge(hostile);
 
     assertTrue(docker.calls("create").isEmpty());
     assertEquals("", plane.written());
     assertTrue(NodeMirrorPlane.refusal(ON).isEmpty());
     assertTrue(NodeMirrorPlane.refusal(hostile).isPresent());
     assertEquals(
-        ROUTING, NodeMirrorPlane.routing(GITHOST + "/"), "a trailing slash is not doubled");
+        ROUTING, NodeMirrorPlane.routing(GATEWAY, GITHOST + "/"), "a trailing slash is not doubled");
   }
 
   // --- names and reporting ------------------------------------------------------------------------
@@ -394,7 +466,8 @@ class NodeMirrorPlaneTest {
     assertEquals(
         List.of(
             new TeardownItem(TeardownItem.Type.CONTAINER, MIRROR),
-            new TeardownItem(TeardownItem.Type.CONTAINER, WRITER)),
+            new TeardownItem(TeardownItem.Type.CONTAINER, WRITER),
+            new TeardownItem(TeardownItem.Type.CONTAINER, PROBER)),
         plane.teardownContainers());
     assertEquals(
         List.of(
@@ -411,14 +484,14 @@ class NodeMirrorPlaneTest {
     assertEquals("absent", absent.data().get("state"));
     assertEquals(false, absent.data().get("option"));
 
-    mirrorIs(plane.desired(ON).stamp(), "running", "unhealthy");
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "unhealthy");
     var unhealthy = TargetHealthChecks.nodeMirror(plane, ON);
     assertTrue(unhealthy.ok(), "a mirror that is down never quarantines the target");
     assertEquals("unhealthy", unhealthy.data().get("state"));
     assertEquals("unwritten", unhealthy.data().get("routing"));
 
-    mirrorIs(plane.desired(ON).stamp(), "running", "healthy");
-    plane.converge(ON, true);
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    plane.converge(ON);
     var healthy = TargetHealthChecks.nodeMirror(plane, ON);
     assertEquals("healthy", healthy.data().get("state"));
     assertEquals("mirror", healthy.data().get("routing"));
@@ -431,6 +504,14 @@ class NodeMirrorPlaneTest {
     return docker.calls("run").stream()
         .filter(c -> c.contains(NodeMirrorPlane.WRITER_ARG0))
         .toList();
+  }
+
+  private List<List<String>> probes() {
+    return docker.calls("run").stream().filter(c -> c.contains("wget")).toList();
+  }
+
+  private long probesOf(String url) {
+    return probes().stream().filter(c -> c.contains(url)).count();
   }
 
   private String lastWritten() {

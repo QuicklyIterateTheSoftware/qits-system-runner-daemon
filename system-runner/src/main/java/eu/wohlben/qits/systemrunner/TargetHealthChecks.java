@@ -52,11 +52,12 @@ import org.jboss.logging.Logger;
  *       an operator can see the node tunnel resolver (100.96.0.1) is in effect. An unreadable file
  *       answers an empty list.
  *   <li>{@code nodeMirror} (qits-3003, registered by the domain) — the node mirror's state, one
- *       inspect; {@code data: {option, container, state, health, stamp, configuredStamp,
+ *       inspect; {@code data: {option, container, state, health, stamp, configuredStamp, gateway,
  *       routing}}, {@code state} one of {@code absent}, {@code starting}, {@code healthy}, {@code
  *       unhealthy} ({@code unknown}/{@code foreign} when docker cannot say or the name is taken),
  *       {@code routing} what the git routing file was last written as: {@code mirror}, {@code
- *       githost} or {@code unwritten}. Read-only, and <b>always ok</b>: a mirror that is down sends
+ *       githost}, {@code unreachable} (healthy, but the probe from the lease network failed) or
+ *       {@code unwritten}. Read-only, and <b>always ok</b>: a mirror that is down sends
  *       the leases back to githost, which is no reason to quarantine the target.
  * </ol>
  *

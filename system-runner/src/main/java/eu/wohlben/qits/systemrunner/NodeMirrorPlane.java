@@ -2,6 +2,7 @@ package eu.wohlben.qits.systemrunner;
 
 import eu.wohlben.qits.containers.driver.docker.DockerArgv;
 import eu.wohlben.qits.containers.driver.docker.HostRunArgv;
+import eu.wohlben.qits.containers.driver.docker.SwarmArgv;
 import eu.wohlben.qits.containers.driver.spec.ContainerSpec;
 import eu.wohlben.qits.containers.driver.spec.HostRunSpec;
 import eu.wohlben.qits.containers.driver.spec.LabelNamespace;
@@ -21,7 +22,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
-import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 import org.jboss.logging.Logger;
 
@@ -34,17 +34,20 @@ import org.jboss.logging.Logger;
  * <ul>
  *   <li>container {@code qits-system-runner-mirror-<id8>}, {@code --restart unless-stopped}, under
  *       {@value #MEMORY_BYTES} bytes of memory, its image the {@code Ack}'s;
- *   <li>on the lease network ({@link LeaseNetwork}) with the network alias {@value #ALIAS}, and the
- *       resolvers a lease gets — the same {@link PrivateEdge} then {@link NodeTunnel} pass a lease
- *       is created through, so it joins {@code qits-private} where the private edge is visible, and
- *       it is created, joined and only then started (qits-2270);
+ *   <li>{@code --network host}, listening only on the lease network's gateway address ({@code
+ *       QITS_MIRROR_NODE_BIND_ADDRESS}, read from {@code docker network inspect}) at port {@value
+ *       #PORT}. Not on the lease network itself: that bridge has {@code enable_icc=false}
+ *       (qits-2269), which drops traffic between two containers on it, while a container reaching
+ *       its own bridge's gateway is traffic to the host. So no alias and no {@code --dns}: the
+ *       mirror resolves with the host's resolver, and nothing off the node can reach it unless the
+ *       node routes to that bridge;
  *   <li>state volume {@code qits-system-runner-mirror-state-<id8>} at {@value #DATA_DIR}, which
  *       outlives every replacement and the option going off — only the decommission removes it;
  *   <li>ownership is the stamp label {@code qits.system.runner.mirror}, never the owner label,
  *       which the toolkit's reconcile removes every non-lease container by. The stamp hashes the
  *       image, the environment — the client secret only as its own SHA-256, so the label never
- *       carries it — the network, the alias, the resolvers, the extra networks, the memory cap and
- *       the state volume: a change to any replaces the container. A container under the name
+ *       carries it, the bind address and the port with it — the network, the memory cap and the
+ *       state volume: a change to any, a moved gateway included, replaces the container. A container under the name
  *       without the label is somebody else's and is left alone.
  * </ul>
  *
@@ -54,9 +57,12 @@ import org.jboss.logging.Logger;
  * <p><b>The routing file</b> is {@code gitconfig} in the node volume {@code
  * qits-system-runner-node-git-<id8>}, which every WORKSPACE, DESK and AGENT lease mounts at {@code
  * /run/qits-node} ({@link SlotPolicy}) and the workspace image's {@code /etc/qits-gitconfig}
- * includes. It holds {@link #routing(String)} — reads through the mirror, pushes to githost — only
- * while the option is on <b>and</b> the mirror container's own health check says {@code healthy};
- * otherwise it is empty, so a mirror that dies or is not ready yet sends every fetch back to
+ * includes. It holds {@link #routing(String, String)} — reads through {@code
+ * http://<gateway>:47380/git/}, pushes to githost — only while the option is on, the mirror
+ * container's own health check says {@code healthy} <b>and</b> a probe from the lease network
+ * reached it ({@link #reachable}: a {@code docker run --rm --network <lease network>} of the
+ * runner's own image, busybox {@code wget} of {@code /ready}, kept per stamp and gateway and asked
+ * again after the mirror was unhealthy or replaced); otherwise it is empty, so a mirror that dies or is not ready yet sends every fetch back to
  * githost within one look. It is written only when what it should hold differs from what this
  * process last wrote (and once after the start), by one short {@code docker run --rm} of the
  * runner's own image ({@link #ownImage}), never a long-running helper: a temp file, {@code chmod
@@ -86,11 +92,20 @@ final class NodeMirrorPlane {
   /** The stamp label's suffix: {@code qits.system.runner.mirror}. */
   static final String STAMP_LABEL_SUFFIX = "mirror";
 
-  /** The name every lease on the lease network reaches the mirror by. */
-  static final String ALIAS = "qits-node-mirror";
+  /** The reachability probe's purpose: a {@code --rm} container on the lease network. */
+  static final String PROBE = "mirror-probe";
 
-  /** The port the mirror serves on. */
-  static final int PORT = 8080;
+  /** The port the mirror listens on, at the lease network's gateway address. */
+  static final int PORT = 47380;
+
+  /** An IPv4 address, as a gateway must be before it goes into a config file and an argv. */
+  static final Pattern IPV4 =
+      Pattern.compile(
+          "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+              + "(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}");
+
+  /** How long the probe's {@code wget} waits for {@code /ready}, in seconds. */
+  static final int PROBE_TIMEOUT_SECONDS = 5;
 
   /** Where the state volume is mounted, and the mirror's data directory. */
   static final String DATA_DIR = "/var/lib/qits-mirror-node";
@@ -140,6 +155,7 @@ final class NodeMirrorPlane {
   static final String ENV_EVENTS_URL = "QITS_MIRROR_NODE_EVENTS_URL";
   static final String ENV_PROJECTS_URL = "QITS_MIRROR_NODE_PROJECTS_URL";
   static final String ENV_DATA_DIR = "QITS_MIRROR_NODE_DATA_DIR";
+  static final String ENV_BIND_ADDRESS = "QITS_MIRROR_NODE_BIND_ADDRESS";
   static final String ENV_PORT = "QITS_MIRROR_NODE_PORT";
 
   /** The mirror container as docker sees it now. */
@@ -173,24 +189,28 @@ final class NodeMirrorPlane {
     }
   }
 
-  /** The container the configuration asks for, and its stamp. */
-  record Desired(ContainerSpec spec, String stamp) {}
+  /** The container the configuration asks for, the gateway it binds to, and its stamp. */
+  record Desired(ContainerSpec spec, String gateway, String stamp) {}
 
   private final RunnerIdentity identity;
   private final String targetId;
   private final RunnerDocker docker;
   private final LeaseNetwork leaseNetwork;
-  private final UnaryOperator<ContainerSpec> networking;
   private final Supplier<Optional<String>> helperImage;
   private final String container;
   private final String stateVolume;
   private final String nodeGitVolume;
   private final String writer;
+  private final String prober;
 
-  /** The configuration {@link #desired} was last built for, and what it built. */
-  private NodeMirror builtFor;
+  /** What the last convergence of an on configuration built; null when off or not buildable. */
+  private volatile Desired built;
 
-  private Desired built;
+  /** The {@code stamp@gateway} a probe last reached; null until one does, or after unhealthy. */
+  private String reachedFor;
+
+  /** Whether the last probe, since the mirror turned healthy, failed. */
+  private volatile boolean unreachable;
 
   /** What this process last wrote to the routing file; null until the first write. */
   private volatile String written;
@@ -202,9 +222,6 @@ final class NodeMirrorPlane {
   private boolean foreignWarned;
 
   /**
-   * @param networking the pass a lease's spec goes through just before its create: {@code
-   *     nodeTunnel.apply(privateEdge.apply(spec, name), name)} in production, so the mirror gets the
-   *     resolvers (and {@code qits-private}) a lease would
    * @param helperImage the image the routing file's writer runs: the runner's own ({@link
    *     #ownImage}) in production — always on the node, and it has a shell
    */
@@ -213,18 +230,17 @@ final class NodeMirrorPlane {
       String targetId,
       RunnerDocker docker,
       LeaseNetwork leaseNetwork,
-      UnaryOperator<ContainerSpec> networking,
       Supplier<Optional<String>> helperImage) {
     this.identity = identity;
     this.targetId = targetId;
     this.docker = docker;
     this.leaseNetwork = leaseNetwork;
-    this.networking = networking;
     this.helperImage = helperImage;
     this.container = owned(identity.nodeName(targetId, MIRROR));
     this.stateVolume = owned(identity.nodeVolume(targetId, STATE));
     this.nodeGitVolume = nodeGitVolume(identity, targetId);
     this.writer = owned(identity.nodeName(targetId, WRITER));
+    this.prober = owned(identity.nodeName(targetId, PROBE));
   }
 
   /** {@code qits-system-runner-node-git-<id8>}: what {@link TargetVolumes#nodeGit()} names too. */
@@ -272,7 +288,8 @@ final class NodeMirrorPlane {
   List<TeardownItem> teardownContainers() {
     return List.of(
         new TeardownItem(TeardownItem.Type.CONTAINER, container),
-        new TeardownItem(TeardownItem.Type.CONTAINER, writer));
+        new TeardownItem(TeardownItem.Type.CONTAINER, writer),
+        new TeardownItem(TeardownItem.Type.CONTAINER, prober));
   }
 
   /** The state volume and the routing volume, after every container that mounts them. */
@@ -283,14 +300,14 @@ final class NodeMirrorPlane {
   }
 
   /**
-   * Bring the mirror to {@code config} and the routing file after it. {@code force} rebuilds the
-   * desired container — the resolvers asked afresh — as every {@code Ack} does; the look passes
-   * false, and rebuilds only when the configuration moved. Never throws.
+   * Bring the mirror to {@code config} and the routing file after it, the lease network's gateway
+   * read afresh each time (one inspect), so a moved gateway replaces the mirror at the next look.
+   * Never throws.
    */
-  synchronized void converge(NodeMirror config, boolean force) {
+  synchronized void converge(NodeMirror config) {
     NodeMirror wanted = config == null ? NodeMirror.OFF : config;
     try {
-      reconcile(wanted, force);
+      reconcile(wanted);
     } catch (RuntimeException e) {
       LOG.warnf("system-runner could not reconcile its node mirror: %s", e.getMessage());
     }
@@ -303,7 +320,7 @@ final class NodeMirrorPlane {
 
   // --- the mirror ---------------------------------------------------------------------------------
 
-  private void reconcile(NodeMirror config, boolean force) {
+  private void reconcile(NodeMirror config) {
     Optional<String> why = refusal(config);
     if (why.isPresent()) {
       if (!config.equals(refused)) {
@@ -316,17 +333,24 @@ final class NodeMirrorPlane {
     Mirror seen = mirror();
     if (!config.git() || why.isPresent()) {
       built = null;
-      builtFor = null;
       if (seen.presence() == BuildPlane.Presence.PRESENT) {
         LOG.infof("system-runner removes its node mirror %s: the option is off", container);
         remove();
       }
       return;
     }
-    if (force || built == null || !config.equals(builtFor)) {
-      built = desired(config);
-      builtFor = config;
+    Optional<String> network = leaseNetwork.ensure();
+    if (network.isPresent()) {
+      built = null;
+      LOG.warnf("system-runner runs no node mirror: %s", network.get());
+      return;
     }
+    Optional<String> gateway = gateway();
+    if (gateway.isEmpty()) {
+      built = null;
+      return;
+    }
+    built = desired(config, gateway.get());
     switch (seen.presence()) {
       case UNKNOWN -> {
         LOG.warnf("system-runner could not inspect its node mirror %s: %s", container, seen.detail());
@@ -391,25 +415,55 @@ final class NodeMirrorPlane {
     return Optional.empty();
   }
 
-  /** The container {@code config} asks for, through the lease's networking pass, and its stamp. */
-  Desired desired(NodeMirror config) {
+  /**
+   * The lease network's gateway IPv4 address, from one {@code docker network inspect} ({@code
+   * {{range .IPAM.Config}}{{.Gateway}} {{end}}}, the first IPv4 of it); empty, logged, when docker
+   * does not answer or names none.
+   */
+  Optional<String> gateway() {
+    RunnerDocker.Result inspected =
+        docker.run(
+            SwarmArgv.networkInspect(
+                docker.binary(),
+                leaseNetwork.name(),
+                "{{range .IPAM.Config}}{{.Gateway}} {{end}}"));
+    if (!inspected.ok()) {
+      LOG.warnf(
+          "system-runner runs no node mirror: docker did not say %s's gateway: %s",
+          leaseNetwork.name(),
+          inspected.detail());
+      return Optional.empty();
+    }
+    for (String address : inspected.stdout().strip().split("\\s+")) {
+      if (IPV4.matcher(address).matches()) {
+        return Optional.of(address);
+      }
+    }
+    LOG.warnf(
+        "system-runner runs no node mirror: %s names no IPv4 gateway (%s)",
+        leaseNetwork.name(),
+        inspected.stdout().strip());
+    return Optional.empty();
+  }
+
+  /** The container {@code config} asks for, bound to {@code gateway}, and its stamp. */
+  Desired desired(NodeMirror config, String gateway) {
     ContainerSpec.Builder b =
         ContainerSpec.builder(config.image())
             .name(container)
-            .network(leaseNetwork.name())
-            .alias(ALIAS)
+            .network("host")
             .pullPolicy(ContainerSpec.PullPolicy.MISSING)
             .security(
                 new ContainerSpec.SecurityPosture(
                     false, false, String.valueOf(MEMORY_BYTES), null, null, null, null));
-    environment(config).forEach(b::env);
+    environment(config, gateway).forEach(b::env);
     b.shared(stateVolume, DATA_DIR);
-    ContainerSpec spec = networking.apply(b.build());
-    return new Desired(spec, stamp(spec));
+    ContainerSpec spec = b.build();
+    return new Desired(spec, gateway, stamp(spec));
   }
 
   /** The mirror's environment, in a fixed order. */
-  static Map<String, String> environment(NodeMirror config) {
+  static Map<String, String> environment(NodeMirror config, String gateway) {
     Map<String, String> env = new LinkedHashMap<>();
     env.put(ENV_CLIENT_ID, config.clientId());
     env.put(ENV_CLIENT_SECRET, config.clientSecret());
@@ -418,6 +472,7 @@ final class NodeMirrorPlane {
     env.put(ENV_EVENTS_URL, config.eventsUrl());
     env.put(ENV_PROJECTS_URL, config.projectsUrl());
     env.put(ENV_DATA_DIR, DATA_DIR);
+    env.put(ENV_BIND_ADDRESS, gateway);
     env.put(ENV_PORT, String.valueOf(PORT));
     return env;
   }
@@ -439,20 +494,12 @@ final class NodeMirrorPlane {
                     .append(ENV_CLIENT_SECRET.equals(key) ? "sha256:" + sha256(value) : value)
                     .append('\n'));
     material.append("network=").append(spec.network()).append('\n');
-    material.append("aliases=").append(String.join(",", spec.aliases())).append('\n');
-    material.append("dns=").append(String.join(",", spec.dns())).append('\n');
-    material.append("extra=").append(String.join(",", spec.extraNetworks())).append('\n');
     material.append("memory=").append(MEMORY_BYTES).append('\n');
     material.append("state=").append(stateVolume);
     return sha256(material.toString()).substring(0, 16);
   }
 
   private void create(NodeMirror config) {
-    Optional<String> network = leaseNetwork.ensure();
-    if (network.isPresent()) {
-      LOG.warnf("system-runner runs no node mirror: %s", network.get());
-      return;
-    }
     RunnerDocker.Result volume =
         docker.run(
             DockerArgv.volumeCreate(
@@ -503,17 +550,6 @@ final class NodeMirrorPlane {
       discard();
       return;
     }
-    // qits-2270: every network joined before the process starts.
-    for (String extra : spec.extraNetworks()) {
-      RunnerDocker.Result joined =
-          docker.run(DockerArgv.networkConnect(docker.binary(), extra, container));
-      if (!joined.ok() && !String.valueOf(joined.detail()).contains("already exists")) {
-        LOG.warnf(
-            "system-runner could not join its node mirror to %s: %s", extra, joined.detail());
-        discard();
-        return;
-      }
-    }
     RunnerDocker.Result started =
         docker.run(DockerArgv.startByReference(docker.binary(), container));
     if (!started.ok()) {
@@ -522,11 +558,11 @@ final class NodeMirrorPlane {
       return;
     }
     LOG.infof(
-        "system-runner runs its node mirror %s on %s as %s, resolvers %s",
+        "system-runner runs its node mirror %s on the host network at %s:%d, %s's gateway",
         container,
-        spec.network(),
-        ALIAS,
-        spec.dns());
+        built.gateway(),
+        PORT,
+        leaseNetwork.name());
   }
 
   /** A graceful stop, then the removal. True when the container is gone. */
@@ -590,10 +626,10 @@ final class NodeMirrorPlane {
    * pushes to githost. Git prefers {@code pushInsteadOf} over {@code insteadOf} for a push, so the
    * second section keeps every push where it was.
    */
-  static String routing(String githostUrl) {
+  static String routing(String gateway, String githostUrl) {
     String base = trimSlash(githostUrl) + "/";
     return "[url \"http://"
-        + ALIAS
+        + gateway
         + ":"
         + PORT
         + "/git/\"]\n\tinsteadOf = "
@@ -605,12 +641,84 @@ final class NodeMirrorPlane {
         + "\n";
   }
 
-  /** What the routing file should hold now: the routing while the option is on and the mirror healthy. */
+  /**
+   * What the routing file should hold now: the routing while the option is on, the mirror healthy
+   * and reachable from the lease network; else empty.
+   */
   String desiredRouting(NodeMirror config) {
-    if (!config.git() || refusal(config).isPresent()) {
+    Desired now = built;
+    if (!config.git() || refusal(config).isPresent() || now == null) {
+      reachedFor = null;
+      unreachable = false;
       return "";
     }
-    return mirror().healthy() ? routing(config.githostUrl()) : "";
+    Mirror seen = mirror();
+    if (!seen.healthy() || !now.stamp().equals(seen.stamp())) {
+      // asked again once it is healthy: a mirror that was down, or replaced, is probed afresh
+      reachedFor = null;
+      unreachable = false;
+      return "";
+    }
+    return reachable(now) ? routing(now.gateway(), config.githostUrl()) : "";
+  }
+
+  /**
+   * Whether a container on the lease network reaches the mirror's {@code /ready}: one {@code
+   * docker run --rm --network <lease network>} of the runner's own image, busybox {@code wget},
+   * which exits non-zero on anything but a 2xx. A success is kept for this stamp and gateway; a
+   * failure is asked again at the next look and reported as {@code routing: unreachable}.
+   */
+  boolean reachable(Desired now) {
+    String key = now.stamp() + "@" + now.gateway();
+    if (key.equals(reachedFor)) {
+      return true;
+    }
+    Optional<String> image = helperImage.get();
+    if (image.isEmpty()) {
+      LOG.debugf("system-runner cannot probe its node mirror: it has no image of its own");
+      return false;
+    }
+    RunnerDocker.Result probed = docker.run(probeArgv(image.get(), now.gateway()));
+    if (!probed.ok() && String.valueOf(probed.detail()).contains("is already in use")) {
+      docker.run(DockerArgv.rm(docker.binary(), List.of(prober)));
+      probed = docker.run(probeArgv(image.get(), now.gateway()));
+    }
+    if (!probed.ok()) {
+      if (!unreachable) {
+        LOG.warnf(
+            "system-runner's node mirror is healthy but not reachable from %s at %s:%d: %s",
+            leaseNetwork.name(),
+            now.gateway(),
+            PORT,
+            LeaseLauncher.brief(probed.detail()));
+      }
+      unreachable = true;
+      return false;
+    }
+    unreachable = false;
+    reachedFor = key;
+    return true;
+  }
+
+  /**
+   * {@code docker run --rm --name <prober> --network <lease network> --entrypoint wget <image> -q
+   * -O /dev/null -T 5 http://<gateway>:47380/ready}.
+   */
+  List<String> probeArgv(String image, String gateway) {
+    return HostRunArgv.render(
+        docker.binary(),
+        HostRunSpec.removed(image)
+            .name(prober)
+            .network(leaseNetwork.name())
+            .entrypoint("wget")
+            .args(
+                "-q",
+                "-O",
+                "/dev/null",
+                "-T",
+                String.valueOf(PROBE_TIMEOUT_SECONDS),
+                "http://" + gateway + ":" + PORT + "/ready")
+            .build());
   }
 
   private void route(NodeMirror config) {
@@ -655,7 +763,9 @@ final class NodeMirrorPlane {
           "system-runner routes its leases' git to githost%s",
           before == null ? "" : ": the node mirror is off or not healthy");
     } else {
-      LOG.infof("system-runner routes its leases' git reads to the node mirror %s", ALIAS);
+      LOG.infof(
+          "system-runner routes its leases' git reads to the node mirror: %s",
+          content.lines().findFirst().orElse(""));
     }
   }
 
@@ -679,8 +789,9 @@ final class NodeMirrorPlane {
   // --- reporting ----------------------------------------------------------------------------------
 
   /**
-   * The {@code nodeMirror} health check's data — read-only, one inspect: {@code {container,
-   * state, health, stamp, configuredStamp, routing}}. Always ok: the mirror is an optimisation, and
+   * The {@code nodeMirror} health check's data — read-only, one inspect: {@code {option, container,
+   * state, health, stamp, configuredStamp, gateway, routing}}, {@code routing} {@code unreachable}
+   * while the mirror is healthy and the last probe from the lease network failed. Always ok: the mirror is an optimisation, and
    * a failed check would quarantine the target out of the very leases it serves.
    */
   Map<String, Object> report(NodeMirror config) {
@@ -694,10 +805,13 @@ final class NodeMirrorPlane {
     data.put("stamp", seen.stamp());
     Desired last = built;
     data.put("configuredStamp", last == null ? null : last.stamp());
+    data.put("gateway", last == null ? null : last.gateway());
     String routed = written;
     data.put(
         "routing",
-        routed == null ? "unwritten" : routed.isEmpty() ? "githost" : "mirror");
+        routed == null
+            ? "unwritten"
+            : !routed.isEmpty() ? "mirror" : unreachable ? "unreachable" : "githost");
     return data;
   }
 
