@@ -69,7 +69,8 @@ sees a change; probes the agent logins on the credential volume (`loginState`) a
 connection, on request, then every 5 minutes while either is not PRESENT and hourly otherwise; and
 answers a `healthCheck` with the toolkit's `docker`, `nodeInventory` and `session` checks plus
 `login` (reports only — the server decides), `buildkit`, `network` and `resolvers` (see "The build
-plane"). It never asks for work: there is no `reserve`, the server allocates.
+plane") and `nodeMirror` (reports only, see "The node mirror"). It never asks for work: there is no
+`reserve`, the server allocates.
 
 ### Memory and OOM kills
 
@@ -117,6 +118,7 @@ fixed in the runner (`SlotPolicy`, every cell asserted by `SlotPolicyTest`):
 | `/claude-home` | never | credential volume, rw | credential volume, rw | credential volume, rw |
 | `/workspace` | container filesystem | work volume (`ws-<rowId>`) | work volume (`desk-<deskId>`) | work volume (`agent-<agentId>`) |
 | caches | `ci-git` → `/cache/git`, `ci-m2` → `/caches/m2`, `ci-pnpm` → `/caches/pnpm`, `ci-daemon` → `/caches/ci-daemon` | `m2` → `/caches/m2`, `pnpm` → `/caches/pnpm` | as WORKSPACE | as WORKSPACE |
+| `/run/qits-node` | never | the git routing volume (`node-git`), the lease's user can read it and not write it | as WORKSPACE | as WORKSPACE |
 | networks | `bridge` + the build network, + `qits-private` where a resolver edge is visible | the lease network, + `qits-private` where a resolver edge is visible | as WORKSPACE | as WORKSPACE |
 | resolvers | the node's; the preferred resolver edge's VIP first where one is visible, else `100.96.0.1` first where the node tunnel answers — and the builder the CI lease dials gets `100.96.0.1` first too where the node tunnel answers | as CI, without the builder | as WORKSPACE | as WORKSPACE |
 | `BUILDKIT_HOST` | injected | never | never | never |
@@ -428,6 +430,10 @@ the running leases by their label.
 | the build network | bridge `qits-system-runner-build-<id8>` | `qits.system.runner=<id>` |
 | the lease network | bridge `qits-system-runner-leases-<id8>` (`enable_icc=false`), every WORKSPACE, DESK and AGENT lease's at `docker create`; a teardown item, after every container | `qits.system.runner=<id>` |
 | the builder's state | volume `qits-system-runner-buildkitd-state-<id8>` | `qits.system.runner.buildkitd=state` |
+| the node mirror | container `qits-system-runner-mirror-<id8>` (`--restart unless-stopped`, `--memory` 512 MiB), on the lease network as `qits-node-mirror`, while the `Ack`'s `nodeMirror.git` is true | `qits.system.runner.mirror=<stamp>` — **not** the owner label, as the builder |
+| the node mirror's state | volume `qits-system-runner-mirror-state-<id8>` at `/var/lib/qits-mirror-node`, kept when the option goes off | `qits.system.runner.mirror=state` |
+| the git routing volume | `qits-system-runner-node-git-<id8>`, created at the `Ack` with the other node volumes, holding `gitconfig`; every WORKSPACE, DESK and AGENT lease mounts it at `/run/qits-node` | `qits.system.runner=<id>` |
+| the routing file's writer | container `qits-system-runner-node-git-write-<id8>` (`--rm`, `--network none`, the runner's own image) | none — a teardown item |
 
 Never `qits-buildkitd` or `qits-buildkitd-state`: those are qits-containers' platform builder and
 its volume, on the same docker on the platform host. No build-plane name is configurable.
@@ -478,6 +484,72 @@ lists the runner's own `resolv.conf` `nameserver` addresses, in order — the re
 itself, not its builder, uses — so `100.96.0.1` showing there confirms the node tunnel is in effect
 for the runner too.
 
+### The node mirror
+
+`NodeMirrorPlane` (qits-3003). A target whose operator turned `gitMirror` on gets a read-only git
+mirror of the whole estate on its own node, so a workspace clones and fetches from the node rather
+than across the platform link from githost. The mirror itself is qits-mirror-node-daemon's image;
+the runner only runs it and points the leases at it. The `Ack` says what is wanted
+(`nodeMirror`, see "The conversation"), so turning the option on or off needs no reinstall and no
+new install line: qits-system re-sends its `Ack`, and the runner converges at once.
+
+- **On** (`git: true`): the container `qits-system-runner-mirror-<id8>` runs the `Ack`'s image under
+  `--restart unless-stopped` and `--memory` 512 MiB, on the lease network with the network alias
+  `qits-node-mirror`, its state volume at `/var/lib/qits-mirror-node`, and the environment
+  `QITS_MIRROR_NODE_CLIENT_ID`, `_CLIENT_SECRET`, `_TOKEN_URL`, `_GITHOST_URL`, `_EVENTS_URL`,
+  `_PROJECTS_URL`, `_DATA_DIR=/var/lib/qits-mirror-node` and `_PORT=8080`. Its resolvers are a
+  lease's: it goes through the same `PrivateEdge` then `NodeTunnel` pass a lease's spec does, so it
+  joins `qits-private` with the edge's VIP first where one is visible (joined between the create and
+  the start, qits-2270), else gets `100.96.0.1` first where the node tunnel answers. Its image is
+  pulled off the converge lock, on the plane's own thread.
+- **The stamp** `qits.system.runner.mirror` hashes the image, the environment — the client secret
+  only as its own SHA-256, so the label, which any `docker inspect` shows, never carries it — the
+  network, the alias, the resolvers, any extra network, the memory cap and the state volume. A
+  change to any of them replaces the container; the state volume rides across. The look compares
+  against the stamp the last `Ack` configured; the resolvers are asked afresh at every `Ack`.
+- **Off** (`git: false`, or an `Ack` without the key — every server before qits-3003): the container
+  is stopped and removed, and the state volume stays, so turning it on again does not clone the
+  estate again. Only the decommission removes the state volume and the routing volume.
+- A container under the mirror's name without the stamp label is somebody else's and is left
+  alone, on and off.
+- The `Ack`'s `githostUrl` must be an `https` URL of host, port and plain path characters — it goes
+  into a git config file every lease reads — and every other key must be there. One that is not
+  runs no mirror (one WARN per `Ack` that says so) and routes nothing.
+
+**The routing file.** The runner keeps `gitconfig` in the git routing volume, which every
+WORKSPACE, DESK and AGENT lease mounts at `/run/qits-node` and the workspace image's
+`/etc/qits-gitconfig` includes (`[include] path = /run/qits-node/gitconfig`). While the option is on
+**and** the mirror container's own health check says `healthy` (the image's `HEALTHCHECK` probes the
+mirror's `/ready`), it holds
+
+    [url "http://qits-node-mirror:8080/git/"]
+    	insteadOf = https://githost.qits.<domain>/git/
+    [url "https://githost.qits.<domain>/git/"]
+    	pushInsteadOf = https://githost.qits.<domain>/git/
+
+so clones and fetches go to the mirror and pushes stay on githost (git prefers `pushInsteadOf` for a
+push). Otherwise — off, not ready yet, `starting`, `unhealthy`, stopped — the file is empty, so a
+mirror that dies sends every fetch back to githost within one look (15 s). It is checked at every
+`Ack` and every look, and written only when what it should hold differs from what this process last
+wrote, and once after each start (the process cannot know what an earlier one left there). The write
+is one short `docker run --rm` of the runner's own image, `--network none`, the volume at
+`/node-git`: a temp file, `chmod 0644`, a rename, the volume's root `0755` — the lease's user (never
+root) reads the file and cannot write it. A failed write is a WARN and is tried again at the next
+look. Running leases gain the mount at their next recreate: the volume is not in the mounts label,
+so the release that brings it stops no lease.
+
+The known limits:
+
+- **The driver has no read-only mount.** qits-containers-driver's `ContainerSpec` cannot say `:ro`,
+  so the volume is mounted read-write and the file's ownership is what keeps a lease from writing it.
+- **The lease network has `enable_icc=false`** (qits-2269), which drops traffic between two
+  containers on it; the mirror there is reachable by name but not by connection until that is
+  resolved.
+
+Health: `nodeMirror` is always ok and reports only: `data: {option, container, state, health, stamp,
+configuredStamp, routing}`, `state` one of `absent`, `starting`, `healthy`, `unhealthy`, `routing`
+what the file was last written as (`mirror`, `githost`, `unwritten`).
+
 ### Environment
 
 | Variable | Meaning | Default |
@@ -521,7 +593,9 @@ frames are this repository's (`SystemRunnerCodec`).
 
     runner → hello{runnerVersion, capabilityVersion, slots, capabilities{docker, arch, os, labels,
              slots, engineId, hostname, credentialVolume, buildkit}, heldLeases}
-    ack{capabilityVersion, slots, slotImages{ci, workspace, desk, agent?}, probeImage, registryMirrors, adoptedLeases}
+    ack{capabilityVersion, slots, slotImages{ci, workspace, desk, agent?}, probeImage, registryMirrors,
+        nodeMirror?{git, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?, eventsUrl?, projectsUrl?},
+        adoptedLeases}
     estate{leases:[{leaseId, slotType, desired, spec, specHash, workVolume, adopt{container, volume}}], purges:[name],
            warmImages:[image]}
     runner → inventory{leases:[{leaseId, state, specHash, exitCode, detail,
@@ -544,7 +618,11 @@ list of full image references (`registry…/qits/workspace:<version>`, or `…@s
 pulled; absent or null is empty, which is what a server before it sends, so it is not a capability
 bump — both codecs ignore a field they do not know. The `?` fields of an `inventory` (qits-1818) are
 the same kind of addition: written only when not null, so an inventory without them is the document
-it always was, and absent reads as null.
+it always was, and absent reads as null. So is the `Ack`'s `nodeMirror` (qits-3003, no capability
+bump): `{"git": false}` when off, every key when on, and absent from a server before it, which the
+runner reads as off. qits-system builds it with `new SystemRunnerAck(slotImages, probeImage,
+registryMirrors, NodeMirror.on(image, clientId, clientSecret, tokenUrl, githostUrl, eventsUrl,
+projectsUrl))` or `NodeMirror.OFF`; `NodeMirror.toString()` never prints the secret.
 
 ## Layout
 
@@ -554,7 +632,8 @@ it always was, and absent reads as null.
   on `qits-runner-protocol` only.
 - `system-runner/` — the binary: `Main`, `SystemRunnerIdentity`, `SystemRunnerDomain`,
   `SlotPolicy`, `LeaseLauncher`, `LeaseContainers`, `TargetVolumes`, `LegacyAdoption`,
-  `LoginProbe`, `BuildPlane`, `BuildkitSettings`, `TargetHealthChecks`, on `qits-runner-toolkit`.
+  `LoginProbe`, `BuildPlane`, `BuildkitSettings`, `NodeMirrorPlane`, `TargetHealthChecks`, on
+  `qits-runner-toolkit`.
 - `docker/` — the native musl compile and the image (`Dockerfile`), and the toolchain
   (`Dockerfile.musl-builder`, a copy of qits-workspaces-runner-daemon's).
 - `pacts/` — the toolkit's REST calls as this daemon's consumer pacts.
