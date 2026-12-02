@@ -520,7 +520,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.privateEdge = new PrivateEdge(docker, resolvConf);
     this.mirror =
         new NodeMirrorPlane(
-            identity, settings.runnerId(), docker, leaseNetwork, NodeMirrorPlane.ownImage(docker));
+            identity,
+            settings.runnerId(),
+            docker,
+            leaseNetwork,
+            NodeMirrorPlane.ownImage(docker),
+            this::registryPull);
     this.mirrorWork = daemonPool("system-runner-mirror", 1);
     RunnerDocker probeDocker =
         new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE);
@@ -808,6 +813,17 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     } catch (RejectedExecutionException closed) {
       mirrorQueued.set(false);
     }
+  }
+
+  /**
+   * A pull under the current session's registry login, as a lease's image is pulled; refused while
+   * there is no session, since there is no login to pull with then.
+   */
+  private Optional<String> registryPull(String image) {
+    RunnerSession current = session;
+    return current == null
+        ? Optional.of("no session: the registry login comes with the Ack")
+        : current.registry().pull(image);
   }
 
   /** The node mirror's plane (qits-3003). */

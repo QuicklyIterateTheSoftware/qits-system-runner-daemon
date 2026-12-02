@@ -70,6 +70,11 @@ class NodeMirrorPlaneTest {
 
   private NodeMirrorPlane plane;
 
+  /** The images handed to the runner's registry pull, and what it answers. */
+  private final List<String> pulled = new java.util.ArrayList<>();
+
+  private Optional<String> pullAnswer = Optional.empty();
+
   @BeforeEach
   void setUp() throws Exception {
     docker = new FakeDocker(dir);
@@ -89,7 +94,46 @@ class NodeMirrorPlaneTest {
         TARGET,
         runnerDocker,
         new LeaseNetwork(IDENTITY, TARGET, runnerDocker),
-        () -> Optional.of(RUNNER_IMAGE));
+        () -> Optional.of(RUNNER_IMAGE),
+        image -> {
+          pulled.add(image);
+          return pullAnswer;
+        });
+  }
+
+  @Test
+  void anAbsentImageComesThroughTheRunnersRegistryPullNeverAnAnonymousDockerPull()
+      throws Exception {
+    mirrorAbsent();
+    docker.answerFor("image-inspect", IMAGE, 1, "", "Error: No such image: " + IMAGE);
+
+    plane.converge(ON);
+
+    assertEquals(List.of(IMAGE), pulled);
+    assertTrue(docker.calls("pull").isEmpty(), docker.calls()::toString);
+    assertFalse(docker.calls("create").isEmpty(), docker.calls()::toString);
+  }
+
+  @Test
+  void aRefusedPullCreatesNoMirrorAndRoutesToGithost() throws Exception {
+    mirrorAbsent();
+    docker.answerFor("image-inspect", IMAGE, 1, "", "Error: No such image: " + IMAGE);
+    pullAnswer = Optional.of("unauthorized: client credentials required");
+
+    plane.converge(ON);
+
+    assertEquals(List.of(IMAGE), pulled);
+    assertTrue(docker.calls("create").isEmpty(), docker.calls()::toString);
+  }
+
+  @Test
+  void aPresentImageIsNeverPulled() throws Exception {
+    mirrorAbsent();
+    docker.answerFor("image-inspect", IMAGE, 0, "sha256:aaaa\n", "");
+
+    plane.converge(ON);
+
+    assertTrue(pulled.isEmpty(), pulled::toString);
   }
 
   private void mirrorIs(String stamp, String status, String health) throws Exception {

@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.jboss.logging.Logger;
@@ -218,20 +219,28 @@ final class NodeMirrorPlane {
   /** The last configuration refused, so it is warned of once. */
   private NodeMirror refused;
 
+  /** The runner's registry pull: empty on success, else why not. */
+  private final Function<String, Optional<String>> pull;
+
   /** The last foreign container warned of. */
   private boolean foreignWarned;
 
   /**
    * @param helperImage the image the routing file's writer runs: the runner's own ({@link
    *     #ownImage}) in production — always on the node, and it has a shell
+   * @param pull the runner's own registry pull ({@code RunnerSession#registry()}, the one a lease's
+   *     image comes through): empty on success, else docker's words. The mirror's image lives in the
+   *     platform registry, which refuses an anonymous pull (qits-3003 verification)
    */
   NodeMirrorPlane(
       RunnerIdentity identity,
       String targetId,
       RunnerDocker docker,
       LeaseNetwork leaseNetwork,
-      Supplier<Optional<String>> helperImage) {
+      Supplier<Optional<String>> helperImage,
+      Function<String, Optional<String>> pull) {
     this.identity = identity;
+    this.pull = pull;
     this.targetId = targetId;
     this.docker = docker;
     this.leaseNetwork = leaseNetwork;
@@ -511,18 +520,13 @@ final class NodeMirrorPlane {
       LOG.warnf("system-runner could not create %s: %s", stateVolume, volume.detail());
       return;
     }
-    if (!docker
-        .run(DockerArgv.imageInspectFormat(docker.binary(), config.image(), "{{.Id}}"))
-        .ok()) {
-      RunnerDocker.Result pulled =
-          docker.run(DockerArgv.pull(docker.binary(), config.image()), docker.pullDeadline());
-      if (!pulled.ok()) {
-        LOG.warnf(
-            "system-runner could not pull its node mirror's image %s: %s",
-            config.image(),
-            LeaseLauncher.brief(pulled.detail()));
-        return;
-      }
+    Optional<String> notHere = NodeImages.ensure(docker, pull, config.image());
+    if (notHere.isPresent()) {
+      LOG.warnf(
+          "system-runner could not pull its node mirror's image %s: %s",
+          config.image(),
+          LeaseLauncher.brief(notHere.get()));
+      return;
     }
     ContainerSpec spec = built.spec();
     Map<String, String> labels = new LinkedHashMap<>();
