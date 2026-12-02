@@ -41,6 +41,7 @@ import eu.wohlben.qits.systemrunner.protocol.Limits;
 import eu.wohlben.qits.systemrunner.protocol.LoginPresence;
 import eu.wohlben.qits.systemrunner.protocol.LoginState;
 import eu.wohlben.qits.systemrunner.protocol.NodeMemory;
+import eu.wohlben.qits.systemrunner.protocol.NodeMirror;
 import eu.wohlben.qits.systemrunner.protocol.SignIn;
 import eu.wohlben.qits.systemrunner.protocol.SignInProgress;
 import eu.wohlben.qits.systemrunner.protocol.SignInState;
@@ -121,6 +122,7 @@ class EstateReconcileTest {
   private static final String DOT_CLAUDE = "qits-system-runner-dot-claude-r1";
   private static final String M2 = "qits-system-runner-m2-r1";
   private static final String PNPM = "qits-system-runner-pnpm-r1";
+  private static final String NODE_GIT = "qits-system-runner-node-git-r1";
 
   private static final String CI_IMAGE = REGISTRY + "ci-slot@sha256:0123";
   private static final String CI_GIT = "qits-system-runner-ci-git-r1";
@@ -254,6 +256,8 @@ class EstateReconcileTest {
             M2 + ":/caches/m2",
             "-v",
             PNPM + ":/caches/pnpm",
+            "-v",
+            NODE_GIT + ":/run/qits-node",
             "-e",
             "CLAUDE_CONFIG_DIR=/claude-home/.claude",
             "-e",
@@ -279,7 +283,7 @@ class EstateReconcileTest {
     assertEquals(
         Map.of("qits.system.runner", TARGET, "qits.system.runner.work-key", "ws-42"),
         docker.volumes().get(work("ws-42")));
-    for (String node : List.of(DOT_CLAUDE, M2, PNPM)) {
+    for (String node : List.of(DOT_CLAUDE, M2, PNPM, NODE_GIT)) {
       assertEquals(Map.of("qits.system.runner", TARGET), docker.volumes().get(node), node);
     }
     // FakeDocker's inspect answers nothing unscripted, so the periodic look reads the new container
@@ -1193,7 +1197,7 @@ class EstateReconcileTest {
     start();
 
     List<TeardownItem> items = domain.teardown();
-    assertEquals(new TeardownItem(TeardownItem.Type.NETWORK, LEASE_NET), items.getLast());
+    int leaseNet = items.indexOf(new TeardownItem(TeardownItem.Type.NETWORK, LEASE_NET));
     assertEquals(
         List.of(
             new TeardownItem(TeardownItem.Type.CONTAINER, BUILDER),
@@ -1202,9 +1206,64 @@ class EstateReconcileTest {
         items.subList(0, 3),
         "the build plane's, as before");
     assertTrue(
-        items.subList(3, items.size() - 1).stream()
-            .allMatch(i -> i.type() == TeardownItem.Type.CONTAINER),
+        items.subList(3, leaseNet).stream().allMatch(i -> i.type() == TeardownItem.Type.CONTAINER),
         items::toString);
+    assertTrue(
+        items.contains(
+            new TeardownItem(TeardownItem.Type.CONTAINER, "qits-system-runner-mirror-r1")),
+        "the node mirror (qits-3003): " + items);
+    // qits-3003: the mirror's state and the git routing volume go last, after every container
+    assertEquals(
+        List.of(
+            new TeardownItem(TeardownItem.Type.VOLUME, "qits-system-runner-mirror-state-r1"),
+            new TeardownItem(TeardownItem.Type.VOLUME, NODE_GIT)),
+        items.subList(leaseNet + 1, items.size()));
+  }
+
+  /**
+   * qits-3003: the Ack's nodeMirror starts the node mirror on the running runner, and a later Ack
+   * that turns it off removes it — no reinstall, no new argv.
+   */
+  @Test
+  void anAckThatTurnsTheNodeMirrorOnStartsItAndOneThatTurnsItOffRemovesIt() throws Exception {
+    String mirror = "qits-system-runner-mirror-r1";
+    NodeMirror on =
+        NodeMirror.on(
+            REGISTRY + "qits-mirror-node:2026.1202.1",
+            "node-mirror-client",
+            "s3cr3t",
+            "https://idp.qits.example.eu/idp/token",
+            "https://githost.qits.example.eu/git",
+            "https://events.qits.example.eu",
+            "https://projects.qits.example.eu");
+    SystemRunnerAck withMirror =
+        new SystemRunnerAck(ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), on);
+    docker.answerFor("inspect", mirror, 1, "", "Error: No such object: " + mirror);
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, withMirror.extensions()));
+            h.send(new Estate(List.of(), List.of()));
+          }
+        };
+    start();
+
+    awaitTrue(() -> docker.calls("create").stream().anyMatch(c -> c.contains(mirror)));
+    List<String> create =
+        docker.calls("create").stream().filter(c -> c.contains(mirror)).findFirst().orElseThrow();
+    assertTrue(create.contains("qits-node-mirror"), create::toString);
+    assertEquals(LEASE_NET, create.get(create.indexOf("--network") + 1));
+
+    docker.answerFor("inspect", mirror, 0, "stamp|running|starting\n", "");
+    host.send(
+        new Ack(
+            IDENTITY.capabilityVersion(),
+            2,
+            null,
+            new SystemRunnerAck(
+                    ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), NodeMirror.OFF)
+                .extensions()));
+    awaitTrue(() -> has(docker.calls(), List.of("rm", "-f", mirror)));
   }
 
   @Test
@@ -1798,7 +1857,15 @@ class EstateReconcileTest {
     HealthChecked checked = host.await(HealthChecked.class);
     assertEquals("req-1", checked.requestId());
     assertEquals(
-        List.of("docker", "nodeInventory", "login", "session", "buildkit", "network", "resolvers"),
+        List.of(
+            "docker",
+            "nodeInventory",
+            "login",
+            "session",
+            "buildkit",
+            "network",
+            "resolvers",
+            "nodeMirror"),
         checked.checks().stream().map(c -> c.name()).toList());
     assertTrue(checked.checks().get(2).ok(), "login reports, never fails");
     assertEquals(DOT_CLAUDE, checked.checks().get(2).data().get("volume"));

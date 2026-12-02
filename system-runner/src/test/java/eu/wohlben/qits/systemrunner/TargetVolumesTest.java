@@ -34,4 +34,21 @@ class TargetVolumesTest {
     assertEquals(
         HexFormat.of().formatHex(digest, 0, 6), volumes.mountsHash(SlotPolicy.CI, null));
   }
+
+  /**
+   * qits-3003: the git routing volume is the runner's own, in every lease's mounts, and outside the
+   * agent types' mounts hash — a lease running at the upgrade gains it at its next recreate rather
+   * than being stopped for it.
+   */
+  @Test
+  void theGitRoutingVolumeIsInTheMountsAndNotInTheMountsHash() throws Exception {
+    assertEquals("qits-system-runner-node-git-r1", volumes.nodeGit());
+    assertEquals(volumes.nodeGit(), volumes.mounts("w").nodeGit());
+    String before =
+        String.join("\n", "w", volumes.credential(), volumes.m2(), volumes.pnpm());
+    byte[] digest =
+        MessageDigest.getInstance("SHA-256").digest(before.getBytes(StandardCharsets.UTF_8));
+    assertEquals(
+        HexFormat.of().formatHex(digest, 0, 6), volumes.mountsHash(SlotPolicy.WORKSPACE, "w"));
+  }
 }

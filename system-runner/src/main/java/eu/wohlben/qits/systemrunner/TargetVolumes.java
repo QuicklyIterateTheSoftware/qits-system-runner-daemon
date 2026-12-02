@@ -37,7 +37,10 @@ import java.util.Optional;
  *       qits-system-runner-ci-m2-<id8>}, {@code qits-system-runner-ci-pnpm-<id8>}, {@code
  *       qits-system-runner-ci-daemon-<id8>} (the per-version qits-ci-daemon binary qits-ci's lease
  *       bootstrap caches there, qits-1809), always the runner's own, created labelled on the first
- *       CI lease and never mounted into a WORKSPACE, DESK or AGENT lease.
+ *       CI lease and never mounted into a WORKSPACE, DESK or AGENT lease;
+ *   <li>the <b>git routing volume</b> ({@code /run/qits-node} of a WORKSPACE, DESK or AGENT lease,
+ *       qits-3003): {@code qits-system-runner-node-git-<id8>}, always the runner's own, holding the
+ *       {@code gitconfig} {@link NodeMirrorPlane} keeps; never mounted into a CI lease.
  * </ul>
  *
  * <p>The node volumes are labelled with the runner's ownership label alone: they belong to no
@@ -115,10 +118,22 @@ final class TargetVolumes {
     return List.of(ciGit(), ciM2(), ciPnpm(), ciDaemon());
   }
 
+  /**
+   * The node's git routing volume (qits-3003): {@code qits-system-runner-node-git-<id8>}, always
+   * the runner's own, made labelled with the other node volumes and mounted into every WORKSPACE,
+   * DESK and AGENT lease at {@code /run/qits-node} ({@link NodeMirrorPlane}). Not in {@link
+   * #mountsHash}, as {@link #ciDaemon()} is not: a lease running when the runner that brings it
+   * starts would otherwise be stopped and started again only to gain it; it gains it at its next
+   * recreate.
+   */
+  String nodeGit() {
+    return NodeMirrorPlane.nodeGitVolume(identity, targetId);
+  }
+
   /** Every volume a lease of any type may mount, as {@link SlotPolicy.Mounts}. */
   SlotPolicy.Mounts mounts(String workVolume) {
     return new SlotPolicy.Mounts(
-        workVolume, credential(), m2(), pnpm(), ciGit(), ciM2(), ciPnpm(), ciDaemon());
+        workVolume, credential(), m2(), pnpm(), ciGit(), ciM2(), ciPnpm(), ciDaemon(), nodeGit());
   }
 
   /** {@code qits-system-runner-work-<workKey>-<id8>}. */

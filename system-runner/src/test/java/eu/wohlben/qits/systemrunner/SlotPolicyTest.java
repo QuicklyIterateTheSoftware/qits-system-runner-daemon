@@ -154,6 +154,51 @@ class SlotPolicyTest {
     }
   }
 
+  /**
+   * qits-3003: the node's git routing volume at /run/qits-node in every agent type, after the
+   * other mounts — never in CI, and nothing there when the runner names none.
+   */
+  @Test
+  void workspaceDeskAndAgentMountTheGitRoutingVolumeAtRunQitsNodeAndCiNever() {
+    String nodeGit = "qits-system-runner-node-git-1a2b3c4d";
+    SlotPolicy.Mounts withRouting =
+        new SlotPolicy.Mounts(
+            ALL_MOUNTS.workVolume(),
+            ALL_MOUNTS.credential(),
+            ALL_MOUNTS.m2(),
+            ALL_MOUNTS.pnpm(),
+            ALL_MOUNTS.ciGit(),
+            ALL_MOUNTS.ciM2(),
+            ALL_MOUNTS.ciPnpm(),
+            ALL_MOUNTS.ciDaemon(),
+            nodeGit);
+    ContainerSpec.SharedMount routing = new ContainerSpec.SharedMount(nodeGit, "/run/qits-node");
+    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+      SlotPolicy policy = SlotPolicy.of(type);
+      assertTrue(policy.nodeGit, type.name());
+      ContainerSpec c =
+          policy.containerSpec(NAME, spec(imageOf(type), env(), "1000"), withRouting, BUILD, LEASES);
+      assertEquals(routing, c.sharedMounts().getLast(), type + " " + c.sharedMounts());
+      assertEquals(
+          1, c.sharedMounts().stream().filter(m -> m.sharedName().equals(nodeGit)).count());
+
+      ContainerSpec without =
+          policy.containerSpec(NAME, spec(imageOf(type), env(), "1000"), ALL_MOUNTS, BUILD, LEASES);
+      assertTrue(
+          without.sharedMounts().stream()
+              .noneMatch(m -> m.containerPath().equals("/run/qits-node")),
+          "no routing volume named, nothing at /run/qits-node");
+    }
+    assertFalse(SlotPolicy.CI.nodeGit);
+    ContainerSpec ci =
+        SlotPolicy.CI.containerSpec(
+            NAME, spec(CI_IMAGE, Map.of(), "1001"), withRouting, BUILD, LEASES);
+    assertTrue(
+        ci.sharedMounts().stream()
+            .noneMatch(m -> m.sharedName().equals(nodeGit) || m.containerPath().startsWith("/run")),
+        ci.sharedMounts()::toString);
+  }
+
   @Test
   void aWorkspaceOrDeskLeaseNeverMountsACiCacheOrGetsBuildkitHost() {
     for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {

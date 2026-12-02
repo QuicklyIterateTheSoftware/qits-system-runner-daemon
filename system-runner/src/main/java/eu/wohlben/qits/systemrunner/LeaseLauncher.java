@@ -14,6 +14,7 @@ import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
 import eu.wohlben.qits.systemrunner.protocol.LeaseState;
 import eu.wohlben.qits.systemrunner.protocol.SlotImages;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.List;
@@ -412,7 +413,12 @@ final class LeaseLauncher {
         return failed(leaseId, brief(noNetwork.get()));
       }
     }
-    List<String> nodeVolumes = policy.agentVolumes() ? volumes.owned() : volumes.ciCaches();
+    List<String> nodeVolumes =
+        new ArrayList<>(policy.agentVolumes() ? volumes.owned() : volumes.ciCaches());
+    if (policy.nodeGit) {
+      // qits-3003: made here too, labelled, so the -v never makes it unlabelled
+      nodeVolumes.add(volumes.nodeGit());
+    }
     for (String node : nodeVolumes) {
       ContainersDriver.OpResult made = volumes.ensureNode(driver, node, deadline);
       if (!made.ok()) {

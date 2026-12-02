@@ -17,6 +17,7 @@ import eu.wohlben.qits.runner.toolkit.SuccessorNetworking;
 import eu.wohlben.qits.runner.toolkit.TeardownItem;
 import eu.wohlben.qits.runner.toolkit.health.HealthChecks;
 import eu.wohlben.qits.runner.toolkit.health.HealthContext;
+import eu.wohlben.qits.runner.toolkit.health.RunnerHealthCheck;
 import eu.wohlben.qits.runner.toolkit.health.SessionFacts;
 import eu.wohlben.qits.systemrunner.protocol.DesiredState;
 import eu.wohlben.qits.systemrunner.protocol.Docker;
@@ -212,6 +213,18 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /** The network WORKSPACE, DESK and AGENT leases run on (qits-2269). */
   private final LeaseNetwork leaseNetwork;
+
+  /** The node mirror and the git routing file (qits-3003), converged on {@link #mirrorWork}. */
+  private final NodeMirrorPlane mirror;
+
+  /** One thread: the mirror's convergence, which may pull its image, never on the converge lock. */
+  private final ThreadPoolExecutor mirrorWork;
+
+  /** A mirror convergence is queued and has not started: a second ask joins it. */
+  private final AtomicBoolean mirrorQueued = new AtomicBoolean();
+
+  /** The queued convergence rebuilds the mirror's container from the Ack (an Ack asked). */
+  private volatile boolean mirrorForce;
 
   private final HealthChecks healthChecks;
   private final Timing timing;
@@ -508,6 +521,19 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.dockerWork = daemonPool("system-runner-docker", DOCKER_THREADS);
     this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker);
     this.privateEdge = new PrivateEdge(docker, resolvConf);
+    // The mirror gets a lease's networking: the same two passes a lease's spec takes before its
+    // create, so the same resolvers and, where the private edge is visible, qits-private.
+    this.mirror =
+        new NodeMirrorPlane(
+            identity,
+            settings.runnerId(),
+            docker,
+            leaseNetwork,
+            spec ->
+                nodeTunnel.apply(
+                    privateEdge.apply(spec, spec.explicitName()), spec.explicitName()),
+            NodeMirrorPlane.ownImage(docker));
+    this.mirrorWork = daemonPool("system-runner-mirror", 1);
     RunnerDocker probeDocker =
         new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE);
     String egress =
@@ -554,6 +580,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.healthChecks = new HealthChecks(docker.deadline().multipliedBy(3));
     TargetHealthChecks.registerDefaults(
         healthChecks, identity, targetId, () -> lastLogin, () -> buildPlane, resolvConf);
+    healthChecks.register(
+        RunnerHealthCheck.named(
+            "nodeMirror", null, ctx -> TargetHealthChecks.nodeMirror(mirror, ack.nodeMirror())));
     this.timing = timing;
     this.clock = clock;
     ScheduledThreadPoolExecutor pool =
@@ -751,12 +780,15 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       return;
     }
     live = true;
-    for (String node : volumes.owned()) {
+    List<String> nodeVolumes = new ArrayList<>(volumes.owned());
+    nodeVolumes.add(volumes.nodeGit());
+    for (String node : nodeVolumes) {
       ContainersDriver.OpResult made = volumes.ensureNode(session.driver(), node, docker.deadline());
       if (!made.ok()) {
         LOG.warnf("system-runner could not create %s: %s", node, made.detail());
       }
     }
+    convergeMirror(true);
     sendInventory(session, true);
     startTick();
     scheduleProbe(Duration.ZERO);
@@ -765,6 +797,40 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     if (estateThisSession) {
       reconvergeSoon();
     }
+  }
+
+  /**
+   * The node mirror and the routing file brought to the latest {@code Ack}'s {@code nodeMirror}
+   * (qits-3003), on {@link #mirrorWork}: asked by every {@code Ack} ({@code force}, so the mirror's
+   * container is rebuilt with the resolvers asked afresh) and every look. Asks while one is queued
+   * join it; nothing runs once the domain is closing or decommissioning.
+   */
+  private void convergeMirror(boolean force) {
+    if (force) {
+      mirrorForce = true;
+    }
+    if (!mirrorQueued.compareAndSet(false, true)) {
+      return;
+    }
+    try {
+      unlessClosing(mirrorWork)
+          .execute(
+              () -> {
+                mirrorQueued.set(false);
+                boolean rebuild = mirrorForce;
+                mirrorForce = false;
+                if (!decommissioning) {
+                  mirror.converge(ack.nodeMirrorOrOff(), rebuild);
+                }
+              });
+    } catch (RejectedExecutionException closed) {
+      mirrorQueued.set(false);
+    }
+  }
+
+  /** The node mirror's plane (qits-3003). */
+  NodeMirrorPlane nodeMirror() {
+    return mirror;
   }
 
   /** The suite's seam: {@code hook} runs first in every {@link #onAck} (qits-2475). */
@@ -862,6 +928,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     warmWork.shutdownNow();
     reconvergeWork.shutdownNow();
     dockerWork.shutdownNow();
+    mirrorWork.shutdownNow();
     List<LeaseContainers.Seen> seen;
     try {
       seen = containers.list();
@@ -884,7 +951,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * The build plane's builder, network and state volume, in that order — named, because none of
    * them carries the owner label the helper removes by — then the first-run keys' container, the
    * claude credential's ({@link ClaudeHandOver}) and each harness's sign-in container, which carry
-   * none either, then the lease network (qits-2269), after every container named here. The CI caches do carry it, and go with the labelled volumes.
+   * none either, then the node mirror and its routing file's writer (qits-3003), then the lease
+   * network (qits-2269), after every container named here, and last the mirror's state volume and
+   * the git routing volume. The CI caches do carry it, and go with the labelled volumes.
    */
   @Override
   public List<TeardownItem> teardown() {
@@ -894,7 +963,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     for (String harness : SignIns.HARNESSES) {
       items.add(new TeardownItem(TeardownItem.Type.CONTAINER, names.signIn(harness)));
     }
+    items.addAll(mirror.teardownContainers());
     items.add(leaseNetwork.teardown());
+    items.addAll(mirror.teardownVolumes());
     return List.copyOf(items);
   }
 
@@ -971,7 +1042,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       }
     }
     List<ExecutorService> pools =
-        List.of(timer, pullWork, warmWork, reconvergeWork, dockerWork, signInWork);
+        List.of(timer, pullWork, warmWork, reconvergeWork, dockerWork, signInWork, mirrorWork);
     pools.forEach(ExecutorService::shutdown);
     long deadline = System.nanoTime() + docker.deadline().toNanos();
     try {
@@ -1417,6 +1488,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       return;
     }
     nodeResolvers.choice();
+    convergeMirror(false);
     if (!converging.tryLock()) {
       return;
     }

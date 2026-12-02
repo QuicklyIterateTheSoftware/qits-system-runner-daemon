@@ -28,6 +28,7 @@ import java.util.Set;
  *   work volume       none                            ws-<rowId>               desk-<deskId>         agent-<agentId>
  *   caches            ci-git, ci-m2, ci-pnpm,         m2, pnpm                 m2, pnpm              m2, pnpm
  *                     ci-daemon
+ *   /run/qits-node    never                           node-git volume          node-git volume       node-git volume
  *   networks          bridge + the build network      the lease network        the lease network     the lease network
  *                     + qits-private (*)              + qits-private (*)       + qits-private (*)    + qits-private (*)
  *   BUILDKIT_HOST     injected                        never                    never                 never
@@ -98,6 +99,7 @@ enum SlotPolicy {
       true,
       true,
       false,
+      false,
       RunNetwork.BRIDGE,
       null),
   WORKSPACE(
@@ -112,6 +114,7 @@ enum SlotPolicy {
       false,
       true,
       false,
+      true,
       RunNetwork.LEASE,
       "ws-"),
   DESK(
@@ -124,6 +127,7 @@ enum SlotPolicy {
       false,
       false,
       false,
+      true,
       true,
       true,
       RunNetwork.LEASE,
@@ -144,6 +148,7 @@ enum SlotPolicy {
       false,
       true,
       true,
+      true,
       RunNetwork.LEASE,
       "agent-");
 
@@ -155,6 +160,12 @@ enum SlotPolicy {
 
   /** Where the work volume lands. */
   static final String WORKSPACE_TARGET = "/workspace";
+
+  /**
+   * Where the node's git routing volume lands (qits-3003): {@code gitconfig} there is what the
+   * workspace image's {@code /etc/qits-gitconfig} includes ({@link NodeMirrorPlane}).
+   */
+  static final String NODE_GIT_TARGET = "/run/qits-node";
 
   /** Docker's default network: the one a CI lease runs on. */
   static final String NETWORK = "bridge";
@@ -198,7 +209,9 @@ enum SlotPolicy {
    * The volumes a lease of a type that has them mounts, as the runner named them: the work volume,
    * the credential volume and the agent caches for WORKSPACE, DESK and AGENT, the CI caches for CI.
    * A type never mounts the others' — CI never the credential volume, the agent caches or a work
-   * volume, and WORKSPACE, DESK and AGENT never a CI cache — whatever this record carries.
+   * volume, and WORKSPACE, DESK and AGENT never a CI cache — whatever this record carries. {@code
+   * nodeGit} (qits-3003) is the node's git routing volume, which WORKSPACE, DESK and AGENT mount at
+   * {@value #NODE_GIT_TARGET} and CI never; null mounts nothing there.
    */
   record Mounts(
       String workVolume,
@@ -208,11 +221,25 @@ enum SlotPolicy {
       String ciGit,
       String ciM2,
       String ciPnpm,
-      String ciDaemon) {
+      String ciDaemon,
+      String nodeGit) {
 
     /** The agent types' volumes alone. */
     Mounts(String workVolume, String credential, String m2, String pnpm) {
-      this(workVolume, credential, m2, pnpm, null, null, null, null);
+      this(workVolume, credential, m2, pnpm, null, null, null, null, null);
+    }
+
+    /** Every volume but the routing volume, as before qits-3003. */
+    Mounts(
+        String workVolume,
+        String credential,
+        String m2,
+        String pnpm,
+        String ciGit,
+        String ciM2,
+        String ciPnpm,
+        String ciDaemon) {
+      this(workVolume, credential, m2, pnpm, ciGit, ciM2, ciPnpm, ciDaemon, null);
     }
   }
 
@@ -245,6 +272,7 @@ enum SlotPolicy {
   final boolean noNewPrivileges;
   final boolean init;
   final boolean restartUnlessStopped;
+  final boolean nodeGit;
   final RunNetwork runNetwork;
   final String workKeyPrefix;
 
@@ -260,6 +288,7 @@ enum SlotPolicy {
       boolean noNewPrivileges,
       boolean init,
       boolean restartUnlessStopped,
+      boolean nodeGit,
       RunNetwork runNetwork,
       String workKeyPrefix) {
     this.type = type;
@@ -273,6 +302,7 @@ enum SlotPolicy {
     this.noNewPrivileges = noNewPrivileges;
     this.init = init;
     this.restartUnlessStopped = restartUnlessStopped;
+    this.nodeGit = nodeGit;
     this.runNetwork = runNetwork;
     this.workKeyPrefix = workKeyPrefix;
   }
@@ -407,6 +437,12 @@ enum SlotPolicy {
             case CI_DAEMON -> mounts.ciDaemon();
           },
           cache.target);
+    }
+    if (nodeGit && mounts.nodeGit() != null) {
+      // qits-3003: the node's git routing. The driver's ContainerSpec has no read-only mount; the
+      // volume's root and its one file are root's (0755, 0644) and a lease never runs as root, so
+      // the lease's user reads it and cannot write it.
+      b.shared(mounts.nodeGit(), NODE_GIT_TARGET);
     }
     return b.build();
   }

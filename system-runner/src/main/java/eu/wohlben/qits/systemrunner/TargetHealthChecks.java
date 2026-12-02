@@ -5,6 +5,7 @@ import eu.wohlben.qits.runner.toolkit.health.DefaultHealthChecks;
 import eu.wohlben.qits.runner.toolkit.health.HealthChecks;
 import eu.wohlben.qits.runner.toolkit.health.RunnerHealthCheck;
 import eu.wohlben.qits.systemrunner.protocol.LoginState;
+import eu.wohlben.qits.systemrunner.protocol.NodeMirror;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerBinary;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -50,6 +51,13 @@ import org.jboss.logging.Logger;
  *       <b>always ok</b>: it reports what this runner itself (not its builder) resolves through, so
  *       an operator can see the node tunnel resolver (100.96.0.1) is in effect. An unreadable file
  *       answers an empty list.
+ *   <li>{@code nodeMirror} (qits-3003, registered by the domain) — the node mirror's state, one
+ *       inspect; {@code data: {option, container, state, health, stamp, configuredStamp,
+ *       routing}}, {@code state} one of {@code absent}, {@code starting}, {@code healthy}, {@code
+ *       unhealthy} ({@code unknown}/{@code foreign} when docker cannot say or the name is taken),
+ *       {@code routing} what the git routing file was last written as: {@code mirror}, {@code
+ *       githost} or {@code unwritten}. Read-only, and <b>always ok</b>: a mirror that is down sends
+ *       the leases back to githost, which is no reason to quarantine the target.
  * </ol>
  *
  * <p>The first two of the last three are qits-ci-runner-daemon's {@code BuildkitCheck} and {@code
@@ -164,6 +172,21 @@ final class TargetHealthChecks {
                 data);
       }
     };
+  }
+
+  /** (qits-3003) The node mirror's state and the routing file's; always ok. */
+  static RunnerHealthCheck.Result nodeMirror(NodeMirrorPlane plane, NodeMirror config) {
+    Map<String, Object> data = plane.report(config);
+    return RunnerHealthCheck.Result.ok(
+        "node mirror "
+            + (Boolean.TRUE.equals(data.get("option")) ? "on" : "off")
+            + ", "
+            + data.get("container")
+            + " "
+            + data.get("state")
+            + ", git routed to "
+            + data.get("routing"),
+        data);
   }
 
   static RunnerHealthCheck.Result login(LoginState last) {
