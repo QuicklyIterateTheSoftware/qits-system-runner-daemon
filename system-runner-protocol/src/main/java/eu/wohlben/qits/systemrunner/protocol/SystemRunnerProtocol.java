@@ -17,7 +17,9 @@ import java.util.Set;
  *
  * <pre>
  *   Hello{heldLeases, capabilities{…, slots, engineId, hostname, credentialVolume, buildkit}}
- *     → Ack{slots, adoptedLeases, slotImages{ci, workspace, desk}, probeImage, registryMirrors}
+ *     → Ack{slots, adoptedLeases, slotImages{ci, workspace, desk}, probeImage, registryMirrors,
+ *         nodeMirror?{git, image, clientId, clientSecret, tokenUrl, githostUrl, eventsUrl,
+ *         projectsUrl}}
  *   Estate{leases[{leaseId, slotType, desired, spec, specHash, workVolume, adopt}], purges[],
  *       warmImages[]}
  *     ← Inventory{leases[{leaseId, state, specHash, exitCode, detail,
@@ -232,6 +234,16 @@ public final class SystemRunnerProtocol {
     public static final String AGENT = "agent";
     public static final String PROBE_IMAGE = "probeImage";
     public static final String REGISTRY_MIRRORS = "registryMirrors";
+    // the Ack extension, qits-3003: the node mirror, absent from a host before it (read as off);
+    // its image is IMAGE above
+    public static final String NODE_MIRROR = "nodeMirror";
+    public static final String GIT = "git";
+    public static final String CLIENT_ID = "clientId";
+    public static final String CLIENT_SECRET = "clientSecret";
+    public static final String TOKEN_URL = "tokenUrl";
+    public static final String GITHOST_URL = "githostUrl";
+    public static final String EVENTS_URL = "eventsUrl";
+    public static final String PROJECTS_URL = "projectsUrl";
 
     private Field() {}
   }

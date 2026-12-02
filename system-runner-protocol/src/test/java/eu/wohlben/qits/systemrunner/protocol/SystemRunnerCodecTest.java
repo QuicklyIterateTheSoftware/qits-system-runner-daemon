@@ -1,8 +1,10 @@
 package eu.wohlben.qits.systemrunner.protocol;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.wohlben.qits.runner.protocol.Ack;
 import eu.wohlben.qits.runner.protocol.Hello;
@@ -311,6 +313,69 @@ class SystemRunnerCodecTest {
     assertNull(decoded.agent());
     assertNull(decoded.of(SlotType.AGENT), "no agent prefix: every AGENT lease is refused");
     assertNull(SlotImages.NONE.of(SlotType.AGENT));
+  }
+
+  // --- the node mirror (qits-3003) ---------------------------------------------------------------
+
+  private static final NodeMirror MIRROR_ON =
+      NodeMirror.on(
+          "registry.qits.example.eu/qits/qits-mirror-node:2026.1202.1",
+          "node-mirror-client",
+          "s3cr3t-value",
+          "https://idp.qits.example.eu/idp/token",
+          "https://githost.qits.example.eu/git",
+          "https://events.qits.example.eu",
+          "https://projects.qits.example.eu");
+
+  @Test
+  void anOnNodeMirrorRoundTripsThroughTheAckAndIsSpelledLastWithEveryKey() {
+    SystemRunnerAck ext = new SystemRunnerAck(SlotImages.NONE, null, null, MIRROR_ON);
+    Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), ext.extensions()));
+
+    assertEquals(ext, SystemRunnerAck.of((Ack) CODEC.decode(ackWire)));
+    assertEquals(
+        "{\"type\":\"ack\",\"capabilityVersion\":1,\"slots\":4,\"slotImages\":{\"ci\":null,"
+            + "\"workspace\":null,\"desk\":null},\"probeImage\":null,\"registryMirrors\":null,"
+            + "\"nodeMirror\":{\"git\":true,"
+            + "\"image\":\"registry.qits.example.eu/qits/qits-mirror-node:2026.1202.1\","
+            + "\"clientId\":\"node-mirror-client\",\"clientSecret\":\"s3cr3t-value\","
+            + "\"tokenUrl\":\"https://idp.qits.example.eu/idp/token\","
+            + "\"githostUrl\":\"https://githost.qits.example.eu/git\","
+            + "\"eventsUrl\":\"https://events.qits.example.eu\","
+            + "\"projectsUrl\":\"https://projects.qits.example.eu\"},\"adoptedLeases\":[]}",
+        Json.write(ackWire));
+  }
+
+  @Test
+  void anOffNodeMirrorIsGitFalseAloneAndAnAckWithoutTheKeyReadsAsOff() {
+    SystemRunnerAck off = new SystemRunnerAck(SlotImages.NONE, null, null, NodeMirror.OFF);
+    Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), off.extensions()));
+    assertEquals(Map.of("git", false), ackWire.get("nodeMirror"));
+    assertEquals(NodeMirror.OFF, SystemRunnerAck.of((Ack) CODEC.decode(ackWire)).nodeMirror());
+
+    // A host before qits-3003: no key at all, so null, which the runner reads as off.
+    SystemRunnerAck old = SystemRunnerAck.of(new Ack(1, 4));
+    assertNull(old.nodeMirror());
+    assertEquals(NodeMirror.OFF, old.nodeMirrorOrOff());
+    assertFalse(
+        new SystemRunnerAck(SlotImages.NONE, null, null).extensions().containsKey("nodeMirror"),
+        "the three-argument Ack is spelled as before");
+
+    // git false wins over whatever else the object holds; git absent is off too.
+    Map<String, Object> stray = new LinkedHashMap<>(MIRROR_ON.toWire());
+    stray.put("git", false);
+    assertEquals(NodeMirror.OFF, NodeMirror.of(stray));
+    assertEquals(NodeMirror.OFF, NodeMirror.of(Map.of("image", "x")));
+    assertThrows(IllegalArgumentException.class, () -> NodeMirror.of(Map.of("git", "true")));
+  }
+
+  @Test
+  void aNodeMirrorNeverPrintsItsClientSecret() {
+    String printed = MIRROR_ON.toString() + new SystemRunnerAck(null, null, null, MIRROR_ON);
+    assertFalse(printed.contains("s3cr3t-value"), printed);
+    assertTrue(printed.contains("clientSecret=***"), printed);
+    assertTrue(printed.contains("node-mirror-client"), printed);
+    assertTrue(NodeMirror.OFF.toString().contains("clientSecret=null"));
   }
 
   @Test
