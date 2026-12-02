@@ -430,10 +430,11 @@ the running leases by their label.
 | the build network | bridge `qits-system-runner-build-<id8>` | `qits.system.runner=<id>` |
 | the lease network | bridge `qits-system-runner-leases-<id8>` (`enable_icc=false`), every WORKSPACE, DESK and AGENT lease's at `docker create`; a teardown item, after every container | `qits.system.runner=<id>` |
 | the builder's state | volume `qits-system-runner-buildkitd-state-<id8>` | `qits.system.runner.buildkitd=state` |
-| the node mirror | container `qits-system-runner-mirror-<id8>` (`--restart unless-stopped`, `--memory` 512 MiB), on the lease network as `qits-node-mirror`, while the `Ack`'s `nodeMirror.git` is true | `qits.system.runner.mirror=<stamp>` — **not** the owner label, as the builder |
+| the node mirror | container `qits-system-runner-mirror-<id8>` (`--network host`, listening on the lease network's gateway at port 47380, `--restart unless-stopped`, `--memory` 512 MiB), while the `Ack`'s `nodeMirror.git` is true | `qits.system.runner.mirror=<stamp>` — **not** the owner label, as the builder |
 | the node mirror's state | volume `qits-system-runner-mirror-state-<id8>` at `/var/lib/qits-mirror-node`, kept when the option goes off | `qits.system.runner.mirror=state` |
 | the git routing volume | `qits-system-runner-node-git-<id8>`, created at the `Ack` with the other node volumes, holding `gitconfig`; every WORKSPACE, DESK and AGENT lease mounts it at `/run/qits-node` | `qits.system.runner=<id>` |
 | the routing file's writer | container `qits-system-runner-node-git-write-<id8>` (`--rm`, `--network none`, the runner's own image) | none — a teardown item |
+| the mirror's reachability probe | container `qits-system-runner-mirror-probe-<id8>` (`--rm`, on the lease network, the runner's own image, `wget`) | none — a teardown item |
 
 Never `qits-buildkitd` or `qits-buildkitd-state`: those are qits-containers' platform builder and
 its volume, on the same docker on the platform host. No build-plane name is configurable.
@@ -494,19 +495,21 @@ the runner only runs it and points the leases at it. The `Ack` says what is want
 new install line: qits-system re-sends its `Ack`, and the runner converges at once.
 
 - **On** (`git: true`): the container `qits-system-runner-mirror-<id8>` runs the `Ack`'s image under
-  `--restart unless-stopped` and `--memory` 512 MiB, on the lease network with the network alias
-  `qits-node-mirror`, its state volume at `/var/lib/qits-mirror-node`, and the environment
-  `QITS_MIRROR_NODE_CLIENT_ID`, `_CLIENT_SECRET`, `_TOKEN_URL`, `_GITHOST_URL`, `_EVENTS_URL`,
-  `_PROJECTS_URL`, `_DATA_DIR=/var/lib/qits-mirror-node` and `_PORT=8080`. Its resolvers are a
-  lease's: it goes through the same `PrivateEdge` then `NodeTunnel` pass a lease's spec does, so it
-  joins `qits-private` with the edge's VIP first where one is visible (joined between the create and
-  the start, qits-2270), else gets `100.96.0.1` first where the node tunnel answers. Its image is
-  pulled off the converge lock, on the plane's own thread.
+  `--restart unless-stopped` and `--memory` 512 MiB, with `--network host`, its state volume at
+  `/var/lib/qits-mirror-node`, and the environment `QITS_MIRROR_NODE_CLIENT_ID`, `_CLIENT_SECRET`,
+  `_TOKEN_URL`, `_GITHOST_URL`, `_EVENTS_URL`, `_PROJECTS_URL`, `_DATA_DIR=/var/lib/qits-mirror-node`,
+  `_BIND_ADDRESS=<gateway>` and `_PORT=47380`: it listens only on the lease network's gateway
+  address. **Not on the lease network itself**: that bridge has `enable_icc=false` (qits-2269), which
+  drops traffic between two containers on it, while a lease reaching its own bridge's gateway is
+  traffic to the host, which it allows. The gateway is the first IPv4 of `docker network inspect
+  --format '{{range .IPAM.Config}}{{.Gateway}} {{end}}' qits-system-runner-leases-<id8>`, read at
+  every `Ack` and every look (the network made first when absent); none, no mirror. On the host
+  network it has no alias and no `--dns`: it resolves with the host's resolver. Its image is pulled
+  off the converge lock, on the plane's own thread.
 - **The stamp** `qits.system.runner.mirror` hashes the image, the environment — the client secret
-  only as its own SHA-256, so the label, which any `docker inspect` shows, never carries it — the
-  network, the alias, the resolvers, any extra network, the memory cap and the state volume. A
-  change to any of them replaces the container; the state volume rides across. The look compares
-  against the stamp the last `Ack` configured; the resolvers are asked afresh at every `Ack`.
+  only as its own SHA-256, so the label, which any `docker inspect` shows, never carries it; the
+  bind address and port with it — the network, the memory cap and the state volume. A change to any
+  of them, a moved gateway included, replaces the container; the state volume rides across.
 - **Off** (`git: false`, or an `Ack` without the key — every server before qits-3003): the container
   is stopped and removed, and the state volume stays, so turning it on again does not clone the
   estate again. Only the decommission removes the state volume and the routing volume.
@@ -518,17 +521,23 @@ new install line: qits-system re-sends its `Ack`, and the runner converges at on
 
 **The routing file.** The runner keeps `gitconfig` in the git routing volume, which every
 WORKSPACE, DESK and AGENT lease mounts at `/run/qits-node` and the workspace image's
-`/etc/qits-gitconfig` includes (`[include] path = /run/qits-node/gitconfig`). While the option is on
-**and** the mirror container's own health check says `healthy` (the image's `HEALTHCHECK` probes the
-mirror's `/ready`), it holds
+`/etc/qits-gitconfig` includes (`[include] path = /run/qits-node/gitconfig`). While the option is on,
+the mirror container's own health check says `healthy` (the image's `HEALTHCHECK` probes the
+mirror's `/ready`) **and** a probe from the lease network reached it, it holds
 
-    [url "http://qits-node-mirror:8080/git/"]
+    [url "http://<gateway>:47380/git/"]
     	insteadOf = https://githost.qits.<domain>/git/
     [url "https://githost.qits.<domain>/git/"]
     	pushInsteadOf = https://githost.qits.<domain>/git/
 
 so clones and fetches go to the mirror and pushes stay on githost (git prefers `pushInsteadOf` for a
-push). Otherwise — off, not ready yet, `starting`, `unhealthy`, stopped — the file is empty, so a
+push). The probe is one `docker run --rm --network qits-system-runner-leases-<id8> --entrypoint wget`
+of the runner's own image (busybox, `-q -O /dev/null -T 5 http://<gateway>:47380/ready`, non-zero on
+anything but a 2xx): it proves what the container's own health check cannot, that a lease gets
+through to the host address — a host firewall could stop it. A success is kept per stamp and
+gateway; a failure is asked again at the next look, and the mirror is probed afresh after it was
+unhealthy or replaced. Otherwise — off, not ready yet, `starting`, `unhealthy`, stopped, not
+reachable — the file is empty, so a
 mirror that dies sends every fetch back to githost within one look (15 s). It is checked at every
 `Ack` and every look, and written only when what it should hold differs from what this process last
 wrote, and once after each start (the process cannot know what an earlier one left there). The write
@@ -542,13 +551,11 @@ The known limits:
 
 - **The driver has no read-only mount.** qits-containers-driver's `ContainerSpec` cannot say `:ro`,
   so the volume is mounted read-write and the file's ownership is what keeps a lease from writing it.
-- **The lease network has `enable_icc=false`** (qits-2269), which drops traffic between two
-  containers on it; the mirror there is reachable by name but not by connection until that is
-  resolved.
 
 Health: `nodeMirror` is always ok and reports only: `data: {option, container, state, health, stamp,
-configuredStamp, routing}`, `state` one of `absent`, `starting`, `healthy`, `unhealthy`, `routing`
-what the file was last written as (`mirror`, `githost`, `unwritten`).
+configuredStamp, gateway, routing}`, `state` one of `absent`, `starting`, `healthy`, `unhealthy`,
+`routing` what the file was last written as (`mirror`, `githost`, `unwritten`), or `unreachable`
+while the mirror is healthy and the last probe from the lease network failed.
 
 ### Environment
 
