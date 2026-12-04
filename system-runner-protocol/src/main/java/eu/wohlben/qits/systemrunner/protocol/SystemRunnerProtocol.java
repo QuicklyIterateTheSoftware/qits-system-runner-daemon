@@ -244,6 +244,10 @@ public final class SystemRunnerProtocol {
     public static final String GITHOST_URL = "githostUrl";
     public static final String EVENTS_URL = "eventsUrl";
     public static final String PROJECTS_URL = "projectsUrl";
+    /** qits-3145, sent only while {@code githost-go-ci-reads} is on (removed with qits-3168). */
+    public static final String UPSTREAM_URL = "upstreamUrl";
+    /** qits-3145, sent only while {@code githost-go-writes} is on (removed with qits-3168). */
+    public static final String PUSH_URL = "pushUrl";
 
     private Field() {}
   }

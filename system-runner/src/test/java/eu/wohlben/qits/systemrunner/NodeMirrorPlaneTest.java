@@ -269,6 +269,62 @@ class NodeMirrorPlaneTest {
     assertEquals(stamp, plane.desired(ON, GATEWAY).stamp(), "the same inputs, the same stamp");
   }
 
+  // --- the githost toggles (qits-3145, removed with qits-3168) ----------------------------------
+
+  private static final String GO = "https://githost-go.qits.example.eu/git";
+
+  @Test
+  void withoutTheToggleKeysTheEnvTheStampAndTheRoutingAreAsBefore() {
+    NodeMirror unset = ON.withGithost(null, null);
+    assertEquals(plane.desired(ON, GATEWAY).stamp(), plane.desired(unset, GATEWAY).stamp());
+    assertEquals(GITHOST, NodeMirrorPlane.environment(unset, GATEWAY).get("QITS_MIRROR_NODE_GITHOST_URL"));
+    assertEquals(ROUTING, NodeMirrorPlane.routing(GATEWAY, unset));
+    assertEquals(ROUTING, NodeMirrorPlane.routing(GATEWAY, GITHOST));
+  }
+
+  @Test
+  void ciReadsOnMakesTheGoGithostTheUpstreamAndReadsBothBasesThroughTheMirror() {
+    NodeMirror reads = ON.withGithost(GO, null);
+    assertEquals(GO, NodeMirrorPlane.environment(reads, GATEWAY).get("QITS_MIRROR_NODE_GITHOST_URL"));
+    assertNotEquals(plane.desired(ON, GATEWAY).stamp(), plane.desired(reads, GATEWAY).stamp());
+    assertEquals(
+        "[url \"http://172.30.0.1:47380/git/\"]\n"
+            + "\tinsteadOf = https://githost.qits.example.eu/git/\n"
+            + "\tinsteadOf = https://githost-go.qits.example.eu/git/\n"
+            + "[url \"https://githost.qits.example.eu/git/\"]\n"
+            + "\tpushInsteadOf = https://githost.qits.example.eu/git/\n"
+            + "\tpushInsteadOf = https://githost-go.qits.example.eu/git/\n",
+        NodeMirrorPlane.routing(GATEWAY, reads));
+  }
+
+  @Test
+  void writesOnSendsPushesToTheGoGithost() {
+    NodeMirror writes = ON.withGithost(null, GO);
+    assertEquals(plane.desired(ON, GATEWAY).stamp(), plane.desired(writes, GATEWAY).stamp());
+    assertEquals(
+        "[url \"http://172.30.0.1:47380/git/\"]\n"
+            + "\tinsteadOf = https://githost.qits.example.eu/git/\n"
+            + "[url \"https://githost-go.qits.example.eu/git/\"]\n"
+            + "\tpushInsteadOf = https://githost.qits.example.eu/git/\n",
+        NodeMirrorPlane.routing(GATEWAY, writes));
+    assertEquals(
+        "[url \"http://172.30.0.1:47380/git/\"]\n"
+            + "\tinsteadOf = https://githost.qits.example.eu/git/\n"
+            + "\tinsteadOf = https://githost-go.qits.example.eu/git/\n"
+            + "[url \"https://githost-go.qits.example.eu/git/\"]\n"
+            + "\tpushInsteadOf = https://githost.qits.example.eu/git/\n"
+            + "\tpushInsteadOf = https://githost-go.qits.example.eu/git/\n",
+        NodeMirrorPlane.routing(GATEWAY, ON.withGithost(GO, GO)));
+  }
+
+  @Test
+  void aToggleUrlThatCouldBreakOutOfTheConfigIsRefused() {
+    String evil = "https://githost-go.qits.example.eu/git\"]\n[core]\n\tsshCommand = evil";
+    assertTrue(NodeMirrorPlane.refusal(ON.withGithost(evil, null)).isPresent());
+    assertTrue(NodeMirrorPlane.refusal(ON.withGithost(null, evil)).isPresent());
+    assertTrue(NodeMirrorPlane.refusal(ON.withGithost(GO, GO)).isEmpty());
+  }
+
   @Test
   void aForeignContainerUnderTheMirrorsNameIsLeftAlone() throws Exception {
     mirrorIs("<no value>", "running", "");

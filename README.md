@@ -531,7 +531,12 @@ mirror's `/ready`) **and** a probe from the lease network reached it, it holds
     	pushInsteadOf = https://githost.qits.<domain>/git/
 
 so clones and fetches go to the mirror and pushes stay on githost (git prefers `pushInsteadOf` for a
-push). The probe is one `docker run --rm --network qits-system-runner-leases-<id8> --entrypoint wget`
+push). **The githost toggles** (qits-3145, removed with qits-3168): an `Ack` whose `nodeMirror` names
+`upstreamUrl` (qits-system sends it while `githost-go-ci-reads` is on) makes that base the mirror's
+upstream (`QITS_MIRROR_NODE_GITHOST_URL`, so the container is replaced) and adds a second `insteadOf`
+for it, so CI slots that clone the Go githost read through the mirror too; `pushUrl` (sent while
+`githost-go-writes` is on) becomes the `pushInsteadOf` section's base, for both read bases. Without
+the two keys, the container and the file are as above. The probe is one `docker run --rm --network qits-system-runner-leases-<id8> --entrypoint wget`
 of the runner's own image (busybox, `-q -O /dev/null -T 5 http://<gateway>:47380/ready`, non-zero on
 anything but a 2xx): it proves what the container's own health check cannot, that a lease gets
 through to the host address — a host firewall could stop it. A success is kept per stamp and
@@ -601,7 +606,7 @@ frames are this repository's (`SystemRunnerCodec`).
     runner → hello{runnerVersion, capabilityVersion, slots, capabilities{docker, arch, os, labels,
              slots, engineId, hostname, credentialVolume, buildkit}, heldLeases}
     ack{capabilityVersion, slots, slotImages{ci, workspace, desk, agent?}, probeImage, registryMirrors,
-        nodeMirror?{git, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?, eventsUrl?, projectsUrl?},
+        nodeMirror?{git, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?, eventsUrl?, projectsUrl?, upstreamUrl?, pushUrl?},
         adoptedLeases}
     estate{leases:[{leaseId, slotType, desired, spec, specHash, workVolume, adopt{container, volume}}], purges:[name],
            warmImages:[image]}

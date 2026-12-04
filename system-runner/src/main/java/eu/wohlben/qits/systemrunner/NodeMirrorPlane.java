@@ -421,6 +421,20 @@ final class NodeMirrorPlane {
           "the Ack's nodeMirror.githostUrl is not an https URL of plain characters: "
               + config.githostUrl());
     }
+    // qits-3145 (removed with qits-3168): optional, but held to the same shape when sent
+    for (Map.Entry<String, String> optional :
+        List.of(
+            Map.entry("upstreamUrl", String.valueOf(config.upstreamUrl())),
+            Map.entry("pushUrl", String.valueOf(config.pushUrl())))) {
+      if (!optional.getValue().equals("null")
+          && !GITHOST_URL.matcher(optional.getValue()).matches()) {
+        return Optional.of(
+            "the Ack's nodeMirror."
+                + optional.getKey()
+                + " is not an https URL of plain characters: "
+                + optional.getValue());
+      }
+    }
     return Optional.empty();
   }
 
@@ -477,7 +491,9 @@ final class NodeMirrorPlane {
     env.put(ENV_CLIENT_ID, config.clientId());
     env.put(ENV_CLIENT_SECRET, config.clientSecret());
     env.put(ENV_TOKEN_URL, config.tokenUrl());
-    env.put(ENV_GITHOST_URL, trimSlash(config.githostUrl()));
+    // the upstream follows githost-go-ci-reads (qits-3145, removed with qits-3168): without
+    // upstreamUrl it is githostUrl, so the env, and the stamp with it, are as before
+    env.put(ENV_GITHOST_URL, trimSlash(config.upstreamOrGithost()));
     env.put(ENV_EVENTS_URL, config.eventsUrl());
     env.put(ENV_PROJECTS_URL, config.projectsUrl());
     env.put(ENV_DATA_DIR, DATA_DIR);
@@ -631,18 +647,37 @@ final class NodeMirrorPlane {
    * second section keeps every push where it was.
    */
   static String routing(String gateway, String githostUrl) {
-    String base = trimSlash(githostUrl) + "/";
-    return "[url \"http://"
-        + gateway
-        + ":"
-        + PORT
-        + "/git/\"]\n\tinsteadOf = "
-        + base
-        + "\n[url \""
-        + base
-        + "\"]\n\tpushInsteadOf = "
-        + base
-        + "\n";
+    return routing(gateway, List.of(githostUrl), githostUrl);
+  }
+
+  /**
+   * The routing file for {@code config} (qits-3145): reads of {@code githostUrl} and, when the Ack
+   * names one, of {@code upstreamUrl} (the Go githost while {@code githost-go-ci-reads} is on)
+   * through the mirror; pushes of each to {@code pushUrl}, else {@code githostUrl}. Without the two
+   * keys it is {@link #routing(String, String)} byte for byte. Remove with the toggles (qits-3168).
+   */
+  static String routing(String gateway, NodeMirror config) {
+    List<String> reads = new java.util.ArrayList<>();
+    reads.add(config.githostUrl());
+    if (config.upstreamUrl() != null
+        && !trimSlash(config.upstreamUrl()).equals(trimSlash(config.githostUrl()))) {
+      reads.add(config.upstreamUrl());
+    }
+    return routing(gateway, reads, config.pushOrGithost());
+  }
+
+  /** Reads of each of {@code reads} through the mirror, pushes of each to {@code push}. */
+  static String routing(String gateway, List<String> reads, String push) {
+    StringBuilder file =
+        new StringBuilder("[url \"http://").append(gateway).append(':').append(PORT).append("/git/\"]\n");
+    for (String read : reads) {
+      file.append("\tinsteadOf = ").append(trimSlash(read)).append("/\n");
+    }
+    file.append("[url \"").append(trimSlash(push)).append("/\"]\n");
+    for (String read : reads) {
+      file.append("\tpushInsteadOf = ").append(trimSlash(read)).append("/\n");
+    }
+    return file.toString();
   }
 
   /**
@@ -663,7 +698,7 @@ final class NodeMirrorPlane {
       unreachable = false;
       return "";
     }
-    return reachable(now) ? routing(now.gateway(), config.githostUrl()) : "";
+    return reachable(now) ? routing(now.gateway(), config) : "";
   }
 
   /**
