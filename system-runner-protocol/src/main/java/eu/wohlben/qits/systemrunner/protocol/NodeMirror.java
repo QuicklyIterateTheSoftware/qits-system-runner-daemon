@@ -38,8 +38,8 @@ import java.util.Map;
  * @param upstreamUrl the git base the mirror reads from instead of {@code githostUrl}, which leases
  *     then also read through the mirror (qits-3145: the Go githost while {@code
  *     githost-go-ci-reads} is on); null = {@code githostUrl}, as before
- * @param pushUrl the git base pushes go to (qits-3145: the Go githost while {@code
- *     githost-go-writes} is on); null = {@code githostUrl}, as before
+ * @param pushUrl the git base pushes went to (qits-3145). Still parsed for compatibility, but
+ *     ignored since qits-3220: the runner never redirects pushes, and qits-system no longer sends it
  */
 public record NodeMirror(
     boolean git,

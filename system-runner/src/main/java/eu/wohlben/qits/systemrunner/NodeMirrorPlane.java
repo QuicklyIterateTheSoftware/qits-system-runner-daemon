@@ -59,7 +59,7 @@ import org.jboss.logging.Logger;
  * qits-system-runner-node-git-<id8>}, which every WORKSPACE, DESK and AGENT lease mounts at {@code
  * /run/qits-node} ({@link SlotPolicy}) and the workspace image's {@code /etc/qits-gitconfig}
  * includes. It holds {@link #routing(String, String)} — reads through {@code
- * http://<gateway>:47380/git/}, pushes to githost — only while the option is on, the mirror
+ * http://<gateway>:47380/git/}, pushes where the container points them (qits-3220) — only while the option is on, the mirror
  * container's own health check says {@code healthy} <b>and</b> a probe from the lease network
  * reached it ({@link #reachable}: a {@code docker run --rm --network <lease network>} of the
  * runner's own image, busybox {@code wget} of {@code /ready}, kept per stamp and gateway and asked
@@ -421,7 +421,8 @@ final class NodeMirrorPlane {
           "the Ack's nodeMirror.githostUrl is not an https URL of plain characters: "
               + config.githostUrl());
     }
-    // qits-3145 (removed with qits-3168): optional, but held to the same shape when sent
+    // qits-3145 (removed with qits-3168): optional, but held to the same shape when sent;
+    // pushUrl is still parsed for compatibility but ignored since qits-3220
     for (Map.Entry<String, String> optional :
         List.of(
             Map.entry("upstreamUrl", String.valueOf(config.upstreamUrl())),
@@ -643,18 +644,17 @@ final class NodeMirrorPlane {
 
   /**
    * The routing file's content for a githost git base: fetches and clones through the mirror,
-   * pushes to githost. Git prefers {@code pushInsteadOf} over {@code insteadOf} for a push, so the
-   * second section keeps every push where it was.
+   * pushes where the container points them ({@link #routing(String, List)}).
    */
   static String routing(String gateway, String githostUrl) {
-    return routing(gateway, List.of(githostUrl), githostUrl);
+    return routing(gateway, List.of(githostUrl));
   }
 
   /**
    * The routing file for {@code config} (qits-3145): reads of {@code githostUrl} and, when the Ack
    * names one, of {@code upstreamUrl} (the Go githost while {@code githost-go-ci-reads} is on)
-   * through the mirror; pushes of each to {@code pushUrl}, else {@code githostUrl}. Without the two
-   * keys it is {@link #routing(String, String)} byte for byte. Remove with the toggles (qits-3168).
+   * through the mirror. The Ack's {@code pushUrl} is ignored since qits-3220: the node never picks
+   * a push target. Remove with the toggles (qits-3168).
    */
   static String routing(String gateway, NodeMirror config) {
     List<String> reads = new java.util.ArrayList<>();
@@ -663,21 +663,37 @@ final class NodeMirrorPlane {
         && !trimSlash(config.upstreamUrl()).equals(trimSlash(config.githostUrl()))) {
       reads.add(config.upstreamUrl());
     }
-    return routing(gateway, reads, config.pushOrGithost());
+    return routing(gateway, reads);
   }
 
-  /** Reads of each of {@code reads} through the mirror, pushes of each to {@code push}. */
-  static String routing(String gateway, List<String> reads, String push) {
+  /**
+   * Reads of each of {@code reads} through the mirror; pushes never redirected (qits-3220).
+   *
+   * <p>Git applies {@code insteadOf} to pushes too, so without a push rule a push would go to the
+   * read-only mirror. Each read base's scheme and host root therefore gets an identity {@code
+   * pushInsteadOf}: a push keeps the URL it has. The root is shorter than the {@code <base>/git/}
+   * push rules containers set themselves (qits-workspace-daemon's {@code -c
+   * url.<push>/.pushInsteadOf=<clone>/}, qits-projects-daemon's {@code GIT_CONFIG_*}), and git
+   * takes the longest matching prefix, so a container's own rule wins, while a container without
+   * one pushes to its origin.
+   */
+  static String routing(String gateway, List<String> reads) {
     StringBuilder file =
         new StringBuilder("[url \"http://").append(gateway).append(':').append(PORT).append("/git/\"]\n");
     for (String read : reads) {
       file.append("\tinsteadOf = ").append(trimSlash(read)).append("/\n");
     }
-    file.append("[url \"").append(trimSlash(push)).append("/\"]\n");
-    for (String read : reads) {
-      file.append("\tpushInsteadOf = ").append(trimSlash(read)).append("/\n");
+    for (String root : reads.stream().map(NodeMirrorPlane::root).distinct().toList()) {
+      file.append("[url \"").append(root).append("\"]\n");
+      file.append("\tpushInsteadOf = ").append(root).append("\n");
     }
     return file.toString();
+  }
+
+  /** {@code https://host[:port]/} of a git base. */
+  static String root(String base) {
+    java.net.URI uri = java.net.URI.create(trimSlash(base));
+    return uri.getScheme() + "://" + uri.getRawAuthority() + "/";
   }
 
   /**
