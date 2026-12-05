@@ -531,16 +531,10 @@ mirror's `/ready`) **and** a probe from the lease network reached it, it holds
     	pushInsteadOf = https://githost.qits.<domain>/
 
 so clones and fetches go to the mirror, and the runner never redirects a push (qits-3220). Git
-applies `insteadOf` to pushes too, so each read base's host root gets an identity `pushInsteadOf`: a
-push keeps its URL. That root is shorter than the `<base>/git/` push rules containers set
-themselves (qits-workspace-daemon, qits-projects-daemon), and git takes the longest matching prefix,
-so a container's own rule wins and a container without one pushes to its origin. **The githost
-toggles** (qits-3145, removed with qits-3168): an `Ack` whose `nodeMirror` names `upstreamUrl`
-(qits-system sends it while `githost-go-ci-reads` is on) makes that base the mirror's upstream
-(`QITS_MIRROR_NODE_GITHOST_URL`, so the container is replaced) and adds a second `insteadOf` and a
-second identity `pushInsteadOf` for it, so CI slots that clone the Go githost read through the
-mirror too. `pushUrl` is still parsed but ignored since qits-3220. Without
-`upstreamUrl`, the container and the file are as above. The probe is one `docker run --rm --network qits-system-runner-leases-<id8> --entrypoint wget`
+applies `insteadOf` to pushes too, so the base's host root gets an identity `pushInsteadOf`: a
+push keeps its URL. That root is shorter than any `<base>/git/` push rule a container sets itself,
+and git takes the longest matching prefix, so a container's own rule wins and a container without
+one pushes to its origin. The probe is one `docker run --rm --network qits-system-runner-leases-<id8> --entrypoint wget`
 of the runner's own image (busybox, `-q -O /dev/null -T 5 http://<gateway>:47380/ready`, non-zero on
 anything but a 2xx): it proves what the container's own health check cannot, that a lease gets
 through to the host address — a host firewall could stop it. A success is kept per stamp and
@@ -610,7 +604,7 @@ frames are this repository's (`SystemRunnerCodec`).
     runner → hello{runnerVersion, capabilityVersion, slots, capabilities{docker, arch, os, labels,
              slots, engineId, hostname, credentialVolume, buildkit}, heldLeases}
     ack{capabilityVersion, slots, slotImages{ci, workspace, desk, agent?}, probeImage, registryMirrors,
-        nodeMirror?{git, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?, eventsUrl?, projectsUrl?, upstreamUrl?, pushUrl?},
+        nodeMirror?{git, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?, eventsUrl?, projectsUrl?},
         adoptedLeases}
     estate{leases:[{leaseId, slotType, desired, spec, specHash, workVolume, adopt{container, volume}}], purges:[name],
            warmImages:[image]}

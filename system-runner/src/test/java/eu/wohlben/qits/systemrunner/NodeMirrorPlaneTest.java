@@ -270,45 +270,6 @@ class NodeMirrorPlaneTest {
     assertEquals(stamp, plane.desired(ON, GATEWAY).stamp(), "the same inputs, the same stamp");
   }
 
-  // --- the githost toggles (qits-3145, removed with qits-3168) ----------------------------------
-
-  private static final String GO = "https://githost-go.qits.example.eu/git";
-
-  @Test
-  void withoutTheToggleKeysTheEnvTheStampAndTheRoutingAreAsBefore() {
-    NodeMirror unset = ON.withGithost(null, null);
-    assertEquals(plane.desired(ON, GATEWAY).stamp(), plane.desired(unset, GATEWAY).stamp());
-    assertEquals(GITHOST, NodeMirrorPlane.environment(unset, GATEWAY).get("QITS_MIRROR_NODE_GITHOST_URL"));
-    assertEquals(ROUTING, NodeMirrorPlane.routing(GATEWAY, unset));
-    assertEquals(ROUTING, NodeMirrorPlane.routing(GATEWAY, GITHOST));
-  }
-
-  private static final String ROUTING_BOTH =
-      "[url \"http://172.30.0.1:47380/git/\"]\n"
-          + "\tinsteadOf = https://githost.qits.example.eu/git/\n"
-          + "\tinsteadOf = https://githost-go.qits.example.eu/git/\n"
-          + "[url \"https://githost.qits.example.eu/\"]\n"
-          + "\tpushInsteadOf = https://githost.qits.example.eu/\n"
-          + "[url \"https://githost-go.qits.example.eu/\"]\n"
-          + "\tpushInsteadOf = https://githost-go.qits.example.eu/\n";
-
-  @Test
-  void ciReadsOnMakesTheGoGithostTheUpstreamAndReadsBothBasesThroughTheMirror() {
-    NodeMirror reads = ON.withGithost(GO, null);
-    assertEquals(GO, NodeMirrorPlane.environment(reads, GATEWAY).get("QITS_MIRROR_NODE_GITHOST_URL"));
-    assertNotEquals(plane.desired(ON, GATEWAY).stamp(), plane.desired(reads, GATEWAY).stamp());
-    assertEquals(ROUTING_BOTH, NodeMirrorPlane.routing(GATEWAY, reads));
-  }
-
-  @Test
-  void theAcksPushUrlIsIgnored() {
-    // qits-3220: the node never picks a push target, whatever an older qits-system still sends
-    NodeMirror writes = ON.withGithost(null, GO);
-    assertEquals(plane.desired(ON, GATEWAY).stamp(), plane.desired(writes, GATEWAY).stamp());
-    assertEquals(ROUTING, NodeMirrorPlane.routing(GATEWAY, writes));
-    assertEquals(ROUTING_BOTH, NodeMirrorPlane.routing(GATEWAY, ON.withGithost(GO, GO)));
-  }
-
   // --- the routing file against real git (qits-3220) ---------------------------------------------
 
   /** A repository whose global and system config is only {@code routing}, origin {@code origin}. */
@@ -348,34 +309,36 @@ class NodeMirrorPlaneTest {
   @Test
   void withRealGitAPlainPushLandsOnTheGithostNotTheMirror() throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(gitInstalled(), "git is not installed");
-    Path repo = gitRepo(ROUTING_BOTH, GITHOST + "/qits/repo");
+    Path repo = gitRepo(ROUTING, GITHOST + "/qits/repo");
     Path config = dir.resolve("routing-gitconfig");
     assertEquals(
         GITHOST + "/qits/repo",
         git(repo, Map.of(), config, "remote", "get-url", "--push", "origin"));
   }
 
+  private static final String ELSEWHERE = "https://push.example.eu/git";
+
   @Test
   void withRealGitAContainersOwnPushRuleWins() throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(gitInstalled(), "git is not installed");
-    Path repo = gitRepo(ROUTING_BOTH, GITHOST + "/qits/repo");
+    Path repo = gitRepo(ROUTING, GITHOST + "/qits/repo");
     Path config = dir.resolve("routing-gitconfig");
-    // what qits-projects-daemon sets: a later config scope, the Go base for pushes of githost's
+    // a later config scope that sends githost's pushes elsewhere
     Map<String, String> rule =
         Map.of(
             "GIT_CONFIG_COUNT", "1",
-            "GIT_CONFIG_KEY_0", "url." + GO + "/.pushInsteadOf",
+            "GIT_CONFIG_KEY_0", "url." + ELSEWHERE + "/.pushInsteadOf",
             "GIT_CONFIG_VALUE_0", GITHOST + "/");
-    assertEquals(GO + "/qits/repo", git(repo, rule, config, "remote", "get-url", "--push", "origin"));
-    // and qits-workspace-daemon's -c form
+    assertEquals(ELSEWHERE + "/qits/repo", git(repo, rule, config, "remote", "get-url", "--push", "origin"));
+    // and the -c form
     assertEquals(
-        GO + "/qits/repo",
+        ELSEWHERE + "/qits/repo",
         git(
             repo,
             Map.of(),
             config,
             "-c",
-            "url." + GO + "/.pushInsteadOf=" + GITHOST + "/",
+            "url." + ELSEWHERE + "/.pushInsteadOf=" + GITHOST + "/",
             "remote",
             "get-url",
             "--push",
@@ -385,25 +348,11 @@ class NodeMirrorPlaneTest {
   @Test
   void withRealGitReadsStillGoThroughTheMirror() throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(gitInstalled(), "git is not installed");
-    Path repo = gitRepo(ROUTING_BOTH, GITHOST + "/qits/repo");
+    Path repo = gitRepo(ROUTING, GITHOST + "/qits/repo");
     Path config = dir.resolve("routing-gitconfig");
     assertEquals(
         "http://172.30.0.1:47380/git/qits/repo",
         git(repo, Map.of(), config, "remote", "get-url", "origin"));
-    git(repo, Map.of(), config, "remote", "set-url", "origin", GO + "/qits/repo");
-    assertEquals(
-        "http://172.30.0.1:47380/git/qits/repo",
-        git(repo, Map.of(), config, "remote", "get-url", "origin"));
-    assertEquals(
-        GO + "/qits/repo", git(repo, Map.of(), config, "remote", "get-url", "--push", "origin"));
-  }
-
-  @Test
-  void aToggleUrlThatCouldBreakOutOfTheConfigIsRefused() {
-    String evil = "https://githost-go.qits.example.eu/git\"]\n[core]\n\tsshCommand = evil";
-    assertTrue(NodeMirrorPlane.refusal(ON.withGithost(evil, null)).isPresent());
-    assertTrue(NodeMirrorPlane.refusal(ON.withGithost(null, evil)).isPresent());
-    assertTrue(NodeMirrorPlane.refusal(ON.withGithost(GO, GO)).isEmpty());
   }
 
   @Test

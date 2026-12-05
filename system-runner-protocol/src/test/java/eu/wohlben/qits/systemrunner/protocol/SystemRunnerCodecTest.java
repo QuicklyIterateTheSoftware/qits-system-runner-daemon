@@ -347,26 +347,6 @@ class SystemRunnerCodecTest {
   }
 
   @Test
-  void theGithostToggleKeysRoundTripOnlyWhenSet() {
-    NodeMirror toggled =
-        MIRROR_ON.withGithost(
-            "https://githost-go.qits.example.eu/git", "https://githost-go.qits.example.eu/git");
-    SystemRunnerAck ext = new SystemRunnerAck(SlotImages.NONE, null, null, toggled);
-    Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), ext.extensions()));
-    assertEquals(ext, SystemRunnerAck.of((Ack) CODEC.decode(ackWire)));
-    Map<?, ?> mirror = (Map<?, ?>) ackWire.get("nodeMirror");
-    assertEquals("https://githost-go.qits.example.eu/git", mirror.get("upstreamUrl"));
-    assertEquals("https://githost-go.qits.example.eu/git", mirror.get("pushUrl"));
-
-    // unset: the object is the one before qits-3145, key for key
-    assertEquals(MIRROR_ON, MIRROR_ON.withGithost(null, null));
-    assertEquals(MIRROR_ON.toWire(), MIRROR_ON.withGithost(null, null).toWire());
-    assertEquals("https://githost.qits.example.eu/git", MIRROR_ON.upstreamOrGithost());
-    assertEquals("https://githost.qits.example.eu/git", MIRROR_ON.pushOrGithost());
-    assertEquals(NodeMirror.OFF, NodeMirror.OFF.withGithost("https://x.example.eu/git", null));
-  }
-
-  @Test
   void anOffNodeMirrorIsGitFalseAloneAndAnAckWithoutTheKeyReadsAsOff() {
     SystemRunnerAck off = new SystemRunnerAck(SlotImages.NONE, null, null, NodeMirror.OFF);
     Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), off.extensions()));
