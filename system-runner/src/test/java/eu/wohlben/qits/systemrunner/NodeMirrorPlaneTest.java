@@ -61,8 +61,16 @@ class NodeMirrorPlaneTest {
           "https://projects.qits.example.eu");
 
   private static final String GATEWAY = "172.30.0.1";
-  /** The git routing's probe: the git part's own readiness, never {@code /ready} (qits-3004). */
-  private static final String READY = "http://172.30.0.1:47380/ready/git";
+
+  /**
+   * A git-only mirror's ({@link #ON}) routing probe: plain {@code /ready}, byte-identical to
+   * before qits-3004 (so a mirror image that predates it still routes git once the runner
+   * upgrades ahead of the image's own pin).
+   */
+  private static final String READY = "http://172.30.0.1:47380/ready";
+
+  /** The git part's own readiness, asked instead of {@value #READY} only while artifacts is also on. */
+  private static final String READY_GIT = "http://172.30.0.1:47380/ready/git";
 
   private static final String ROUTING =
       "[url \"http://172.30.0.1:47380/git/\"]\n"
@@ -92,6 +100,7 @@ class NodeMirrorPlaneTest {
     docker.answerFor("network-inspect", LEASE_NET, 0, GATEWAY + " \n", "");
     // the reachability probe from the lease network: reached unless a test says otherwise
     docker.answerFor("run", READY, 0, "", "");
+    docker.answerFor("run", READY_GIT, 0, "", "");
     plane = plane();
   }
 
@@ -642,6 +651,30 @@ class NodeMirrorPlaneTest {
         FakeDocker.withoutConfig(probes().getFirst()));
   }
 
+  /**
+   * qits-3004 rollout compatibility: a git-only mirror's probe stays {@code /ready} — the question
+   * before qits-3004 ever added {@code /ready/git} — so a mirror image that predates it, which
+   * would 403 on {@code /ready/git}, still routes git once the runner rolls out ahead of the
+   * image's own pin. Turning artifacts on moves the probe to {@code /ready/git}, which a mirror new
+   * enough to serve artifacts also understands.
+   */
+  @Test
+  void aGitOnlyMirrorProbesPlainReadyNeverReadyGit() throws Exception {
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    plane.converge(ON);
+    assertEquals(1, probesOf(READY), "artifacts off: the plain, pre-qits-3004 question");
+    assertEquals(0, probesOf(READY_GIT));
+    assertEquals(ROUTING, plane.written());
+
+    // artifacts turned on too (BOTH): a new stamp replaces the mirror and the git probe moves to
+    // its own question, since artifacts implies an image new enough to understand it.
+    mirrorIs(plane.desired(BOTH, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
+    plane.converge(BOTH);
+    assertEquals(1, probesOf(READY_GIT), "artifacts on: the git part's own question");
+    assertEquals(ROUTING, plane.written());
+  }
+
   @Test
   void aHealthyMirrorTheLeaseNetworkCannotReachRoutesNothingAndIsReportedUnreachable()
       throws Exception {
@@ -676,9 +709,9 @@ class NodeMirrorPlaneTest {
     assertEquals("", plane.written(), "the old stamp is not the configured one");
 
     mirrorIs(plane.desired(ON, "172.31.0.1").stamp(), "running", "healthy");
-    docker.answerFor("run", "http://172.31.0.1:47380/ready/git", 0, "", "");
+    docker.answerFor("run", "http://172.31.0.1:47380/ready", 0, "", "");
     plane.converge(ON);
-    assertEquals(1, probesOf("http://172.31.0.1:47380/ready/git"), "the new gateway, probed");
+    assertEquals(1, probesOf("http://172.31.0.1:47380/ready"), "the new gateway, probed");
     assertTrue(plane.written().contains("http://172.31.0.1:47380/git/"), plane.written());
   }
 
@@ -815,13 +848,13 @@ class NodeMirrorPlaneTest {
       "QITS_NODE_MAVEN_REPOSITORY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven\n"
           + "QITS_NODE_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/mirror/mirror/maven/central\n"
           + "QITS_NODE_NPM_REGISTRY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npm/\n"
-          + "QITS_NODE_NPM_PROXY_URL=http://172.30.0.1:47380/artifacts/mirror/npm/npmjs/\n"
-          + "QITS_NODE_GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,"
-          + "http://172.30.0.1:47380/artifacts/mirror/mirror/go/golang,off\n";
+          + "QITS_NODE_NPM_PROXY_URL=http://172.30.0.1:47380/artifacts/mirror/npm/npmjs/\n";
 
   @Test
-  void theArtifactsFileNamesTheFiveNodeUrlsAtTheLeaseGateway() {
+  void theArtifactsFileNamesTheFourNodeUrlsAtTheLeaseGatewayNeverGoproxy() {
     assertEquals(ARTIFACTS_ENV, NodeMirrorPlane.artifactsEnv(GATEWAY));
+    assertFalse(ARTIFACTS_ENV.contains("GOPROXY"), "Go is not routed through the node mirror");
+    assertFalse(NodeMirrorPlane.ARTIFACTS_VARIABLES.contains("GOPROXY"));
     assertTrue(NodeMirrorPlane.ARTIFACTS_WRITE_SCRIPT.contains("chmod 0644 /node-git/artifacts.env.tmp"));
     assertTrue(
         NodeMirrorPlane.ARTIFACTS_WRITE_SCRIPT.contains(
@@ -925,7 +958,7 @@ class NodeMirrorPlaneTest {
             .map(c -> c.get(c.indexOf("--network") + 1))
             .toList();
     assertEquals(List.of(LEASE_NET, "bridge", BUILD_NET), networks);
-    assertEquals(1, probesOf(READY), "git asked for its own part");
+    assertEquals(1, probesOf(READY_GIT), "git asked for its own part: artifacts is also on");
 
     Map<?, ?> artifacts =
         (Map<?, ?>) TargetHealthChecks.nodeMirror(plane, BOTH).data().get("artifacts");

@@ -557,7 +557,10 @@ WORKSPACE, DESK and AGENT lease mounts at `/run/qits-node` and the workspace ima
 `/etc/qits-gitconfig` includes (`[include] path = /run/qits-node/gitconfig`). While git is on,
 the mirror container's own health check says `healthy` (the image's `HEALTHCHECK` probes the
 mirror's `/ready`, every part that is on) **and** a probe from the lease network reached its git
-part (`/ready/git`, so an artifacts-only mirror never routes git), it holds
+part — `/ready/git` while artifacts is also on, so a broken artifacts part never withdraws a
+healthy git one; plain `/ready` while artifacts is off (qits-3004), byte-identical to before it,
+so a mirror image that predates qits-3004 — which answers `/ready/git` with a 403 — still routes a
+git-only node when the runner rolls out ahead of the image's own pin — it holds
 
     [url "http://<gateway>:47380/git/"]
     	insteadOf = https://githost.qits.<domain>/git/
@@ -569,8 +572,8 @@ applies `insteadOf` to pushes too, so the base's host root gets an identity `pus
 push keeps its URL. That root is shorter than any `<base>/git/` push rule a container sets itself,
 and git takes the longest matching prefix, so a container's own rule wins and a container without
 one pushes to its origin. The probe is one `docker run --rm --network qits-system-runner-leases-<id8> --entrypoint wget`
-of the runner's own image (busybox, `-q -O /dev/null -T 5 http://<gateway>:47380/ready/git`, non-zero on
-anything but a 2xx): it proves what the container's own health check cannot, that a lease gets
+of the runner's own image (busybox, `-q -O /dev/null -T 5 http://<gateway>:47380/ready/git` or
+`.../ready`, non-zero on anything but a 2xx): it proves what the container's own health check cannot, that a lease gets
 through to the host address — a host firewall could stop it. A success is kept per stamp and
 gateway; a failure is asked again at the next look, and the mirror is probed afresh after it was
 unhealthy or replaced. Otherwise — off, not ready yet, `starting`, `unhealthy`, stopped, not
@@ -592,16 +595,18 @@ is `healthy` and a probe from the lease network reached `/ready/artifacts`, it h
     QITS_NODE_MAVEN_CENTRAL_URL=http://<gateway>:47380/artifacts/mirror/mirror/maven/central
     QITS_NODE_NPM_REGISTRY_URL=http://<gateway>:47380/artifacts/registry/artifacts/npm/npm/
     QITS_NODE_NPM_PROXY_URL=http://<gateway>:47380/artifacts/mirror/npm/npmjs/
-    QITS_NODE_GOPROXY=http://<gateway>:47380/artifacts/registry/artifacts/go/go,http://<gateway>:47380/artifacts/mirror/mirror/go/golang,off
 
 which the workspace profile, npm shim and jdtls wrapper read on every invocation; otherwise it is
-empty, and they keep the platform URLs. **CI leases** mount neither file and are not on the lease
+empty, and they keep the platform URLs. Never `GOPROXY`: qits-ci's `goModuleOriginCheck` accepts
+only `https`, `direct` and `off` entries, so the node's plain `http://<gateway>:47380` value would
+fail every composed Go step — Go is simply not routed through the node mirror, and a `GOPROXY` a
+spec carries passes through unchanged. **CI leases** mount neither file and are not on the lease
 network: they are created on `bridge` and join the build network, which is buildkitd's only network
 (an image build's `RUN` shares buildkitd's network namespace, `networkMode = "host"` in its toml).
 So while `artifacts.env` is written and the same `/ready/artifacts` probe also passed from `bridge`
 and from the build network, a CI lease **created** then gets the node's values in place of its
-spec's `QITS_MAVEN_REPOSITORY_URL`, `QITS_MAVEN_CENTRAL_URL`, `QITS_NPM_REGISTRY_URL`,
-`QITS_NPM_PROXY_URL` and `GOPROXY` (only those the spec sets; never part of the spec-hash or mounts
+spec's `QITS_MAVEN_REPOSITORY_URL`, `QITS_MAVEN_CENTRAL_URL`, `QITS_NPM_REGISTRY_URL` and
+`QITS_NPM_PROXY_URL` (only those the spec sets; never part of the spec-hash or mounts
 label). A running CI lease keeps the URLs it was created with: a mirror that dies mid-run fails that
 run's cache misses, and the next lease is created with the platform's. The first CI lease on a node
 whose build network does not exist yet is created with the platform's URLs (the probe from the build
