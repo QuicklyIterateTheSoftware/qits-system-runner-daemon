@@ -1213,10 +1213,12 @@ class EstateReconcileTest {
         items.contains(
             new TeardownItem(TeardownItem.Type.CONTAINER, "qits-system-runner-mirror-r1")),
         "the node mirror (qits-3003): " + items);
-    // qits-3003: the mirror's state and the git routing volume go last, after every container
+    // qits-3003: the mirror's state, the image cache (qits-3005) and the git routing volume go
+    // last, after every container
     assertEquals(
         List.of(
             new TeardownItem(TeardownItem.Type.VOLUME, "qits-system-runner-mirror-state-r1"),
+            new TeardownItem(TeardownItem.Type.VOLUME, "qits-system-runner-mirror-images-r1"),
             new TeardownItem(TeardownItem.Type.VOLUME, NODE_GIT)),
         items.subList(leaseNet + 1, items.size()));
   }
@@ -1266,6 +1268,70 @@ class EstateReconcileTest {
                     ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), NodeMirror.OFF)
                 .extensions()));
     awaitTrue(() -> has(docker.calls(), List.of("rm", "-f", mirror)));
+  }
+
+  /**
+   * qits-3005: an {@code Ack} that turns the image option on starts the mirror bound to the build
+   * network's gateway, and once that gateway is read the builder's toml lists the node cache before
+   * the platform mirror — no forced builder restart, only a moved stamp. An {@code Ack} that turns
+   * it off drops the cache from the toml at once.
+   */
+  @Test
+  void anAckThatTurnsImagesOnPutsTheNodeCacheFirstInTheBuildersTomlAndOffDropsIt()
+      throws Exception {
+    String mirror = "qits-system-runner-mirror-r1";
+    NodeMirror images =
+        NodeMirror.on(
+            false,
+            true,
+            REGISTRY + "qits-mirror-node:2026.1206.1",
+            "node-mirror-client",
+            "s3cr3t",
+            "https://idp.qits.example.eu/idp/token",
+            null,
+            null,
+            null,
+            "https://registry.qits.example.eu",
+            "https://mirror.qits.example.eu");
+    Map<String, String> mirrors = Map.of("docker.io", "mirror.qits.example.eu/hub");
+    SystemRunnerAck withImages =
+        new SystemRunnerAck(ACK.slotImages(), ACK.probeImage(), mirrors, images);
+    docker.answerFor("inspect", mirror, 1, "", "Error: No such object: " + mirror);
+    docker.answerFor("network-inspect", BUILD_NET, 0, "172.31.0.1 \n", "");
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, withImages.extensions()));
+            h.send(new Estate(List.of(), List.of()));
+          }
+        };
+    start();
+
+    awaitTrue(() -> docker.calls("create").stream().anyMatch(c -> c.contains(mirror)));
+    List<String> create =
+        docker.calls("create").stream().filter(c -> c.contains(mirror)).findFirst().orElseThrow();
+    assertTrue(create.contains("QITS_MIRROR_NODE_IMAGES_BIND_ADDRESS=172.31.0.1"), create::toString);
+    awaitTrue(
+        () ->
+            domain
+                .buildPlane()
+                .toml()
+                .contains(
+                    "mirrors = [\"172.31.0.1:47381/m/hub\", \"mirror.qits.example.eu/hub\"]"));
+    assertTrue(domain.buildPlane().toml().contains("[registry.\"172.31.0.1:47381\"]\n  http = true"));
+    assertTrue(
+        docker.calls().stream().noneMatch(c -> c.contains(BUILDER)),
+        "no builder is started or restarted for it: " + docker.calls());
+
+    host.send(
+        new Ack(
+            IDENTITY.capabilityVersion(),
+            2,
+            null,
+            new SystemRunnerAck(ACK.slotImages(), ACK.probeImage(), mirrors, NodeMirror.OFF)
+                .extensions()));
+    awaitTrue(() -> !domain.buildPlane().toml().contains("47381"));
+    assertTrue(domain.buildPlane().toml().contains("mirrors = [\"mirror.qits.example.eu/hub\"]"));
   }
 
   /**

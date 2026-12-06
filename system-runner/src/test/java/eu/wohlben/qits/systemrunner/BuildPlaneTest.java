@@ -358,6 +358,138 @@ class BuildPlaneTest {
         "an empty map keeps the environment's mirrors");
   }
 
+  // --- the node's image cache (qits-3005) --------------------------------------------------------
+
+  private static final BuildPlane.NodeCache CACHE =
+      BuildPlane.NodeCache.of(
+          "172.31.0.1", "https://registry.qits.example.eu", "https://mirror.qits.example.eu/");
+
+  /** The Ack's registryMirrors as qits-system sends them (TargetAddresses.registryMirrors). */
+  private static Map<String, String> platformMirrors() {
+    Map<String, String> ack = new LinkedHashMap<>();
+    ack.put("docker.io", "mirror.qits.example.eu/hub");
+    ack.put("quay.io", "mirror.qits.example.eu/quay");
+    ack.put("registry.access.redhat.com", "mirror.qits.example.eu/redhat");
+    return ack;
+  }
+
+  private static BuildPlane base(List<String> http, List<String> envMirrors) {
+    return new BuildPlane(
+        IDENTITY,
+        TARGET,
+        new RunnerDocker(IDENTITY, "docker", Duration.ofSeconds(1)),
+        new BuildkitSettings(
+            "moby/buildkit:v0.33.0",
+            1,
+            BuildkitSettings.DEFAULT_CONCURRENT_BUILDS,
+            http,
+            envMirrors),
+        1);
+  }
+
+  @Test
+  void theNodeCacheIsDerivedFromTheAcksUrlsWithTheSchemeAndPathStripped() {
+    assertEquals(
+        new BuildPlane.NodeCache("172.31.0.1", "registry.qits.example.eu", "mirror.qits.example.eu"),
+        CACHE);
+    assertEquals("172.31.0.1:47381", CACHE.address());
+    assertNull(BuildPlane.NodeCache.of(null, "https://r.example", "https://m.example"));
+    assertNull(BuildPlane.NodeCache.of("fd00::1", "https://r.example", "https://m.example"));
+    assertNull(BuildPlane.NodeCache.of("172.31.0.1", null, "https://bad\"host"), "no host at all");
+    assertEquals("r.example:5000", BuildPlane.NodeCache.host("https://r.example:5000/v2"));
+  }
+
+  @Test
+  void withTheNodeCacheTheTomlListsItBeforeEveryCurrentMirrorAndAsAnHttpRegistry() {
+    BuildPlane plane =
+        base(List.of(), List.of()).withRegistryMirrors(platformMirrors()).withNodeCache(CACHE);
+    String toml = plane.toml();
+
+    assertTrue(
+        toml.contains(
+            "[registry.\"docker.io\"]\n"
+                + "  mirrors = [\"172.31.0.1:47381/m/hub\", \"mirror.qits.example.eu/hub\"]\n"),
+        toml);
+    assertTrue(
+        toml.contains(
+            "[registry.\"quay.io\"]\n"
+                + "  mirrors = [\"172.31.0.1:47381/m/quay\", \"mirror.qits.example.eu/quay\"]\n"),
+        toml);
+    assertTrue(
+        toml.contains(
+            "[registry.\"registry.access.redhat.com\"]\n"
+                + "  mirrors = [\"172.31.0.1:47381/m/redhat\","
+                + " \"mirror.qits.example.eu/redhat\"]\n"),
+        toml);
+    assertTrue(
+        toml.contains(
+            "[registry.\"registry.qits.example.eu\"]\n  mirrors = [\"172.31.0.1:47381/r\"]\n"),
+        toml);
+    assertTrue(
+        toml.contains(
+            "[registry.\"mirror.qits.example.eu\"]\n  mirrors = [\"172.31.0.1:47381/m\"]\n"),
+        toml);
+    assertTrue(toml.contains("[registry.\"172.31.0.1:47381\"]\n  http = true\n"), toml);
+    assertFalse(
+        toml.contains("[registry.\"registry.qits.example.eu\"]\n  mirrors = [\"172.31.0.1:47381/r\"]\n  http"),
+        "the platform hosts stay https");
+  }
+
+  @Test
+  void theNodeCacheGoesBeforeAnEnvironmentsMirrorAndKeepsTheEnvironmentsHttpRegistries() {
+    BuildPlane plane =
+        base(
+                List.of("registry.lan:5000"),
+                List.of(
+                    "registry.qits.example.eu=registry.lan:5000/proxy",
+                    "ghcr.io=registry.lan:5000/ghcr"))
+            .withRegistryMirrors(Map.of())
+            .withNodeCache(CACHE);
+    String toml = plane.toml();
+
+    assertTrue(
+        toml.contains(
+            "[registry.\"registry.qits.example.eu\"]\n"
+                + "  mirrors = [\"172.31.0.1:47381/r\", \"registry.lan:5000/proxy\"]\n"),
+        toml);
+    assertTrue(
+        toml.contains("[registry.\"ghcr.io\"]\n  mirrors = [\"registry.lan:5000/ghcr\"]\n"),
+        "a host the cache cannot serve is left as it was: " + toml);
+    assertTrue(toml.contains("[registry.\"registry.lan:5000\"]\n  http = true\n"), toml);
+    assertTrue(toml.contains("[registry.\"172.31.0.1:47381\"]\n  http = true\n"), toml);
+  }
+
+  @Test
+  void withoutTheNodeCacheTheTomlAndStampAreExactlyTodays() {
+    BuildPlane merged = base(List.of(), List.of()).withRegistryMirrors(platformMirrors());
+    BuildPlane cached = merged.withNodeCache(CACHE);
+
+    assertEquals(merged.toml(), merged.withNodeCache(null).toml());
+    assertEquals(merged.configuredStamp(), cached.withNodeCache(null).configuredStamp());
+    assertFalse(merged.toml().contains("47381"), merged.toml());
+    assertNotEquals(merged.configuredStamp(), cached.configuredStamp(), "the cache moves the stamp");
+    assertTrue(cached.withNodeCache(CACHE) == cached, "the same cache is the same plane");
+    assertEquals(
+        cached.toml(),
+        cached.withNodeCache(CACHE).withNodeCache(CACHE).toml(),
+        "asking twice never stacks a second entry");
+    assertEquals(
+        1,
+        cached.toml().split("172\\.31\\.0\\.1:47381/m/hub", -1).length - 1,
+        cached.toml());
+  }
+
+  @Test
+  void theNodeCacheRidesAcrossTheSlotsAndAFreshMirrorMerge() {
+    BuildPlane base = base(List.of(), List.of());
+    BuildPlane cached = base.withRegistryMirrors(platformMirrors()).withNodeCache(CACHE);
+
+    assertEquals(CACHE, cached.withSlots(6).nodeCache());
+    assertTrue(cached.withSlots(6).toml().contains("172.31.0.1:47381/m/hub"));
+    assertNull(
+        base.withRegistryMirrors(platformMirrors()).nodeCache(), "the environment's plane has none");
+  }
+
   @Test
   void unsetParallelismRendersTheRunnersSlotTotal() {
     BuildPlane withSlots =
