@@ -208,8 +208,14 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** Keeps the node's {@code qits-node-tunnel} at the served one (qits-2385). */
   private final NodeTunnelUpdate nodeTunnelUpdate;
 
-  /** The build plane with the latest {@code Ack}'s registry mirrors merged in. */
+  /**
+   * The build plane with the latest {@code Ack}'s registry mirrors merged in, and the node's image
+   * cache while there is one (qits-3005).
+   */
   private volatile BuildPlane buildPlane;
+
+  /** Guards every write of {@link #buildPlane}: an {@code Ack}'s and a mirror convergence's. */
+  private final Object planLock = new Object();
 
   /** The network WORKSPACE, DESK and AGENT leases run on (qits-2269). */
   private final LeaseNetwork leaseNetwork;
@@ -527,7 +533,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             NodeMirrorPlane.ownImage(docker),
             this::registryPull,
             settings.stateDir(),
-            basePlane.names().network());
+            basePlane.names().network(),
+            basePlane::ensureNetwork);
     this.mirrorWork = daemonPool("system-runner-mirror", 1);
     RunnerDocker probeDocker =
         new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE);
@@ -769,7 +776,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     if (ack.slots() > 0) {
       planSlots = ack.slots();
     }
-    buildPlane = basePlane.withRegistryMirrors(this.ack.registryMirrors()).withSlots(planSlots);
+    replan();
     connectedSince = clock.instant();
     ackSlots = ack.slots();
     if (decommissioning) {
@@ -796,6 +803,41 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   }
 
   /**
+   * The build plane for the latest {@code Ack}: <b>always from the environment's plane</b> — its
+   * registry mirrors, its slot total, then the node's image cache (qits-3005) while {@code
+   * nodeMirror.images} is on and the mirror plane has read the build network's gateway. An {@code
+   * Ack} that turns images off drops the cache at once, since the option is read from the {@code Ack}
+   * itself; one that turns it on finds no gateway read yet, and the convergence it queues adds the
+   * cache ({@link #recache}). A changed cache only moves the toml and the stamp, and the builder is
+   * replaced under {@link BuildPlane#ensure}'s idle-only deferral (qits-2503), as any registry change
+   * is.
+   */
+  private void replan() {
+    synchronized (planLock) {
+      SystemRunnerAck current = ack;
+      buildPlane =
+          basePlane
+              .withRegistryMirrors(current.registryMirrors())
+              .withSlots(planSlots)
+              .withNodeCache(mirror.nodeCache(current.nodeMirrorOrOff()));
+    }
+  }
+
+  /**
+   * The current plane with the node cache the mirror plane names now, after each mirror
+   * convergence. {@link BuildPlane#withNodeCache} replaces the cache rather than stacking one, and
+   * answers the same plane when it did not change — so a look, which converges the mirror every
+   * time, keeps the plane and its once-only deferral log ({@link BuildPlane#ensure}) instead of
+   * minting a new one. Under the same lock as {@link #replan}, so an {@code Ack}'s fresh merge is
+   * never overwritten by a stale plane.
+   */
+  private void recache() {
+    synchronized (planLock) {
+      buildPlane = buildPlane.withNodeCache(mirror.nodeCache(ack.nodeMirrorOrOff()));
+    }
+  }
+
+  /**
    * The node mirror and the routing file brought to the latest {@code Ack}'s {@code nodeMirror}
    * (qits-3003), after any reset its {@code nodeMirrorResets} asks for (qits-3021), on {@link
    * #mirrorWork}: asked by every {@code Ack} and every look. Asks while one is queued join it;
@@ -812,6 +854,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
                 mirrorQueued.set(false);
                 if (!decommissioning) {
                   mirror.converge(ack.nodeMirrorOrOff(), ack.nodeMirrorResets());
+                  recache();
                 }
               });
     } catch (RejectedExecutionException closed) {

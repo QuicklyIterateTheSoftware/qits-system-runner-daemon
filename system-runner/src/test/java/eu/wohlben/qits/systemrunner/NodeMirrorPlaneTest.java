@@ -40,6 +40,7 @@ class NodeMirrorPlaneTest {
   private static final String STATE = "qits-system-runner-mirror-state-r1";
   private static final String NODE_GIT = "qits-system-runner-node-git-r1";
   private static final String ARTIFACTS_VOLUME = "qits-system-runner-mirror-artifacts-r1";
+  private static final String IMAGES_VOL = "qits-system-runner-mirror-images-r1";
   private static final String BUILD_NET = "qits-system-runner-build-r1";
   private static final String WRITER = "qits-system-runner-node-git-write-r1";
   private static final String PROBER = "qits-system-runner-mirror-probe-r1";
@@ -438,7 +439,7 @@ class NodeMirrorPlaneTest {
     assertEquals("{\"git\":1}\n", Files.readString(resetsFile()));
     assertEquals(RESET_1, plane.applied());
     assertEquals(
-        Map.of("git", 1L, "artifacts", 0L),
+        Map.of("git", 1L, "artifacts", 0L, "images", 0L),
         TargetHealthChecks.nodeMirror(plane, NodeMirror.OFF).data().get("resets"));
 
     int calls = docker.calls().size();
@@ -777,6 +778,7 @@ class NodeMirrorPlaneTest {
         List.of(
             new TeardownItem(TeardownItem.Type.VOLUME, STATE),
             new TeardownItem(TeardownItem.Type.VOLUME, ARTIFACTS_VOLUME),
+            new TeardownItem(TeardownItem.Type.VOLUME, IMAGES_VOL),
             new TeardownItem(TeardownItem.Type.VOLUME, NODE_GIT)),
         plane.teardownVolumes());
   }
@@ -812,6 +814,7 @@ class NodeMirrorPlaneTest {
       new NodeMirror(
           true,
           true,
+          false,
           IMAGE,
           ON.clientId(),
           SECRET,
@@ -820,12 +823,14 @@ class NodeMirrorPlaneTest {
           ON.eventsUrl(),
           ON.projectsUrl(),
           REGISTRY_URL,
-          MIRROR_URL);
+          MIRROR_URL,
+          null);
 
   private static final NodeMirror ARTIFACTS_ONLY =
       new NodeMirror(
           false,
           true,
+          false,
           IMAGE,
           ON.clientId(),
           SECRET,
@@ -834,7 +839,8 @@ class NodeMirrorPlaneTest {
           null,
           null,
           REGISTRY_URL,
-          MIRROR_URL);
+          MIRROR_URL,
+          null);
 
   private static final String READY_ARTIFACTS = "http://172.30.0.1:47380/ready/artifacts";
 
@@ -1053,12 +1059,12 @@ class NodeMirrorPlaneTest {
     assertNotEquals(plane.desired(ARTIFACTS_ONLY, GATEWAY).stamp(), both);
     NodeMirror otherRegistry =
         new NodeMirror(
-            true, true, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), GITHOST, ON.eventsUrl(),
-            ON.projectsUrl(), "https://registry.qits.example.org", MIRROR_URL);
+            true, true, false, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), GITHOST, ON.eventsUrl(),
+            ON.projectsUrl(), "https://registry.qits.example.org", MIRROR_URL, null);
     NodeMirror otherMirror =
         new NodeMirror(
-            true, true, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), GITHOST, ON.eventsUrl(),
-            ON.projectsUrl(), REGISTRY_URL, "https://mirror.qits.example.org");
+            true, true, false, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), GITHOST, ON.eventsUrl(),
+            ON.projectsUrl(), REGISTRY_URL, "https://mirror.qits.example.org", null);
     assertNotEquals(both, plane.desired(otherRegistry, GATEWAY).stamp());
     assertNotEquals(both, plane.desired(otherMirror, GATEWAY).stamp());
     assertEquals(both, plane.desired(BOTH, GATEWAY).stamp());
@@ -1068,12 +1074,12 @@ class NodeMirrorPlaneTest {
   void anArtifactsOptionWithoutPlainHttpsBasesIsRefused() {
     NodeMirror noRegistry =
         new NodeMirror(
-            true, true, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), GITHOST, ON.eventsUrl(),
-            ON.projectsUrl(), null, MIRROR_URL);
+            true, true, false, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), GITHOST, ON.eventsUrl(),
+            ON.projectsUrl(), null, MIRROR_URL, null);
     NodeMirror hostile =
         new NodeMirror(
-            false, true, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), null, null, null,
-            REGISTRY_URL, "https://mirror.qits.example.eu\nX=1");
+            false, true, false, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), null, null, null,
+            REGISTRY_URL, "https://mirror.qits.example.eu\nX=1", null);
     assertTrue(NodeMirrorPlane.refusal(noRegistry).isPresent());
     assertTrue(NodeMirrorPlane.refusal(hostile).isPresent());
     assertTrue(NodeMirrorPlane.refusal(BOTH).isEmpty());
@@ -1119,7 +1125,7 @@ class NodeMirrorPlaneTest {
     assertEquals("", plane.writtenArtifacts(), "the platform until the fresh mirror is ready");
     assertEquals(Map.of(), plane.ciArtifacts());
     assertEquals(
-        Map.of("git", 0L, "artifacts", 1L),
+        Map.of("git", 0L, "artifacts", 1L, "images", 0L),
         TargetHealthChecks.nodeMirror(plane, BOTH).data().get("resets"));
 
     int again = docker.calls().size();
@@ -1157,6 +1163,353 @@ class NodeMirrorPlaneTest {
 
     assertEquals(NodeMirrorResets.NONE, plane.applied());
     assertFalse(Files.exists(resetsFile()));
+  }
+
+  // --- the image part (qits-3005) ----------------------------------------------------------------
+
+  private static final String BUILD_GW = "172.31.0.1";
+  private static final String IMAGE_MIRROR_URL = "https://mirror.qits.example.eu";
+
+  private static final NodeMirror IMAGES_ONLY =
+      new NodeMirror(
+          false,
+          false,
+          true,
+          IMAGE,
+          ON.clientId(),
+          SECRET,
+          ON.tokenUrl(),
+          null,
+          null,
+          null,
+          REGISTRY_URL,
+          null,
+          IMAGE_MIRROR_URL);
+
+  private static final NodeMirror GIT_AND_IMAGES =
+      new NodeMirror(
+          true,
+          false,
+          true,
+          IMAGE,
+          ON.clientId(),
+          SECRET,
+          ON.tokenUrl(),
+          GITHOST,
+          ON.eventsUrl(),
+          ON.projectsUrl(),
+          REGISTRY_URL,
+          null,
+          IMAGE_MIRROR_URL);
+
+  /** How often an images plane asked for the build network, and what that ensure answers. */
+  private int buildNetworkEnsures;
+
+  private Optional<String> buildNetworkAnswer = Optional.empty();
+
+  /** {@link #plane()} with a counting build-network ensure, and the build network's gateway. */
+  private NodeMirrorPlane imagesPlane() throws Exception {
+    docker.answerFor("network-inspect", BUILD_NET, 0, BUILD_GW + " \n", "");
+    return new NodeMirrorPlane(
+        IDENTITY,
+        TARGET,
+        runnerDocker,
+        new LeaseNetwork(IDENTITY, TARGET, runnerDocker),
+        () -> Optional.of(RUNNER_IMAGE),
+        image -> {
+          pulled.add(image);
+          return pullAnswer;
+        },
+        dir.resolve("runner-state"),
+        BUILD_NET,
+        () -> {
+          buildNetworkEnsures++;
+          return buildNetworkAnswer.isPresent()
+              ? buildNetworkAnswer
+              : new BuildPlane(IDENTITY, TARGET, runnerDocker, BuildkitSettings.DEFAULTS, 1)
+                  .ensureNetwork();
+        });
+  }
+
+  private List<String> mirrorCreate() {
+    return FakeDocker.withoutConfig(
+        docker.calls("create").stream().filter(c -> c.contains(MIRROR)).findFirst().orElseThrow());
+  }
+
+  private boolean volumeRemoved(String volume) {
+    return has(List.of("volume", "rm", volume));
+  }
+
+  @Test
+  void anImagesOnlyMirrorBindsTheBuildGatewayMountsTheImageCacheAndRoutesNothing()
+      throws Exception {
+    NodeMirrorPlane plane = imagesPlane();
+    mirrorAbsent();
+
+    plane.converge(IMAGES_ONLY);
+
+    List<String> create = mirrorCreate();
+    assertEquals("host", create.get(create.indexOf("--network") + 1), "still the host network");
+    assertTrue(create.contains(IMAGES_VOL + ":/var/lib/qits-mirror-node-images"), create::toString);
+    assertFalse(create.contains(STATE + ":/var/lib/qits-mirror-node"), "no git state");
+    assertFalse(
+        create.contains(ARTIFACTS_VOLUME + ":/var/lib/qits-mirror-node-artifacts"),
+        "no artifacts cache");
+    for (String env :
+        List.of(
+            "QITS_MIRROR_NODE_GIT=false",
+            "QITS_MIRROR_NODE_IMAGES=true",
+            "QITS_MIRROR_NODE_REGISTRY_URL=" + REGISTRY_URL,
+            "QITS_MIRROR_NODE_IMAGE_MIRROR_URL=" + IMAGE_MIRROR_URL,
+            "QITS_MIRROR_NODE_IMAGES_BIND_ADDRESS=" + BUILD_GW,
+            "QITS_MIRROR_NODE_IMAGES_PORT=47381",
+            "QITS_MIRROR_NODE_IMAGES_DIR=/var/lib/qits-mirror-node-images")) {
+      assertTrue(create.contains(env), env + " in " + create);
+    }
+    assertFalse(
+        create.stream()
+            .anyMatch(
+                a -> a.startsWith("QITS_MIRROR_NODE_GITHOST_URL=")
+                    || a.startsWith("QITS_MIRROR_NODE_ARTIFACTS")
+                    || a.startsWith("QITS_MIRROR_NODE_MIRROR_URL=")),
+        "neither git's nor artifacts' keys: " + create);
+    assertEquals(1, buildNetworkEnsures, "the build network is ensured before its gateway is read");
+    assertTrue(
+        has(
+            List.of(
+                "network",
+                "inspect",
+                "--format",
+                "{{range .IPAM.Config}}{{.Gateway}} {{end}}",
+                BUILD_NET)),
+        docker.calls()::toString);
+    assertEquals(Map.of("qits.system.runner.mirror", "images"), docker.volumes().get(IMAGES_VOL));
+    assertFalse(docker.volumes().containsKey(STATE));
+
+    // healthy: neither routing file names the mirror, and nothing is probed for them
+    mirrorIs(plane.desired(IMAGES_ONLY, GATEWAY, BUILD_GW).stamp(), "running", "healthy");
+    plane.converge(IMAGES_ONLY);
+    assertEquals("", plane.written(), "an images-only mirror routes no git");
+    assertEquals("", plane.writtenArtifacts(), "nor artifacts");
+    assertEquals(Map.of(), plane.ciArtifacts());
+    assertTrue(probes().isEmpty(), docker.calls()::toString);
+    assertEquals(
+        new BuildPlane.NodeCache(BUILD_GW, "registry.qits.example.eu", "mirror.qits.example.eu"),
+        plane.nodeCache(IMAGES_ONLY));
+  }
+
+  @Test
+  void gitAndImagesRunOneContainerWithBothVolumesAndTheGitRouting() throws Exception {
+    NodeMirrorPlane plane = imagesPlane();
+    mirrorAbsent();
+
+    plane.converge(GIT_AND_IMAGES);
+
+    List<String> create = mirrorCreate();
+    assertTrue(create.contains(STATE + ":/var/lib/qits-mirror-node"), create::toString);
+    assertTrue(create.contains(IMAGES_VOL + ":/var/lib/qits-mirror-node-images"), create::toString);
+    for (String env :
+        List.of(
+            "QITS_MIRROR_NODE_GIT=true",
+            "QITS_MIRROR_NODE_IMAGES=true",
+            "QITS_MIRROR_NODE_BIND_ADDRESS=" + GATEWAY,
+            "QITS_MIRROR_NODE_PORT=47380",
+            "QITS_MIRROR_NODE_GITHOST_URL=" + GITHOST,
+            "QITS_MIRROR_NODE_IMAGES_BIND_ADDRESS=" + BUILD_GW,
+            "QITS_MIRROR_NODE_IMAGES_PORT=47381")) {
+      assertTrue(create.contains(env), env + " in " + create);
+    }
+    assertEquals(1, docker.calls("create").size(), "one container serves both");
+
+    mirrorIs(plane.desired(GIT_AND_IMAGES, GATEWAY, BUILD_GW).stamp(), "running", "healthy");
+    plane.converge(GIT_AND_IMAGES);
+    assertEquals(ROUTING, plane.written(), "git still routes through it");
+    assertTrue(plane.nodeCache(GIT_AND_IMAGES) != null);
+  }
+
+  @Test
+  void allOffRemovesTheContainerAndKeepsEveryVolume() throws Exception {
+    NodeMirrorPlane plane = imagesPlane();
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    docker.volume(IMAGES_VOL, Map.of("qits.system.runner.mirror", "images"));
+    mirrorIs(plane.desired(GIT_AND_IMAGES, GATEWAY, BUILD_GW).stamp(), "running", "healthy");
+
+    plane.converge(NodeMirror.OFF);
+
+    assertTrue(has(List.of("rm", "-f", MIRROR)), docker.calls()::toString);
+    assertTrue(docker.volumes().containsKey(STATE));
+    assertTrue(docker.volumes().containsKey(IMAGES_VOL));
+    assertTrue(docker.calls("create").isEmpty());
+    assertNull(plane.nodeCache(NodeMirror.OFF));
+    assertNull(plane.nodeCache(GIT_AND_IMAGES), "nothing built while off");
+  }
+
+  @Test
+  void withoutImagesTheMirrorNeverAsksForTheBuildNetworkAndTheBuilderGetsNoCache()
+      throws Exception {
+    NodeMirrorPlane plane = imagesPlane();
+    assertEquals(plane.desired(ON, GATEWAY).stamp(), plane.desired(ON, GATEWAY, null).stamp());
+    mirrorAbsent();
+
+    plane.converge(ON);
+
+    assertEquals(0, buildNetworkEnsures);
+    assertFalse(mirrorCreate().stream().anyMatch(a -> a.startsWith("QITS_MIRROR_NODE_IMAGES")));
+    assertFalse(docker.volumes().containsKey(IMAGES_VOL));
+    assertNull(plane.nodeCache(ON), "no image cache for the builder while images is off");
+    assertNull(plane.nodeCache(BOTH), "nor for artifacts");
+  }
+
+  @Test
+  void theStampMovesWhenImagesTogglesAndWithTheBuildGatewayAndTheImageMirror() {
+    String gitOnly = plane.desired(ON, GATEWAY).stamp();
+    String both = plane.desired(GIT_AND_IMAGES, GATEWAY, BUILD_GW).stamp();
+    assertNotEquals(gitOnly, both, "turning images on replaces the mirror");
+    assertNotEquals(both, plane.desired(IMAGES_ONLY, GATEWAY, BUILD_GW).stamp(), "git off");
+    assertNotEquals(
+        both, plane.desired(GIT_AND_IMAGES, GATEWAY, "172.31.9.1").stamp(), "a moved gateway");
+    NodeMirror otherMirror =
+        new NodeMirror(
+            true, false, true, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), GITHOST,
+            ON.eventsUrl(), ON.projectsUrl(), REGISTRY_URL, null, "https://mirror.qits.example.org");
+    assertNotEquals(both, plane.desired(otherMirror, GATEWAY, BUILD_GW).stamp());
+    assertFalse(both.contains(SECRET));
+  }
+
+  @Test
+  void aBuildNetworkThatCannotBeMadeRunsNoMirror() throws Exception {
+    NodeMirrorPlane plane = imagesPlane();
+    mirrorAbsent();
+    buildNetworkAnswer = Optional.of("could not create the build network " + BUILD_NET + ": boom");
+
+    plane.converge(IMAGES_ONLY);
+
+    assertTrue(docker.calls("create").isEmpty(), docker.calls()::toString);
+    assertNull(plane.nodeCache(IMAGES_ONLY));
+  }
+
+  @Test
+  void anImagesResetRemovesOnlyTheImageCacheAndRecordsItsGeneration() throws Exception {
+    NodeMirrorPlane plane = imagesPlane();
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    docker.volume(ARTIFACTS_VOLUME, Map.of("qits.system.runner.mirror", "artifacts"));
+    docker.volume(IMAGES_VOL, Map.of("qits.system.runner.mirror", "images"));
+    docker.volume(NODE_GIT, Map.of("qits.system.runner", TARGET));
+    mirrorIs(plane.desired(GIT_AND_IMAGES, GATEWAY, BUILD_GW).stamp(), "running", "healthy");
+    plane.converge(GIT_AND_IMAGES);
+    assertEquals(ROUTING, plane.written());
+    // gone stale, as in the git reset above: the fake answers one inspect for every look, so the
+    // reconcile after the reset replaces what it finds
+    mirrorIs("0123456789abcdef", "running", "healthy");
+    int before = docker.calls().size();
+
+    plane.converge(GIT_AND_IMAGES, new NodeMirrorResets(0, 0, 1));
+
+    List<List<String>> calls =
+        docker.calls().subList(before, docker.calls().size()).stream()
+            .map(FakeDocker::withoutConfig)
+            .toList();
+    assertTrue(calls.contains(List.of("rm", "-f", MIRROR)), calls::toString);
+    assertTrue(calls.contains(List.of("volume", "rm", IMAGES_VOL)), calls::toString);
+    assertFalse(calls.contains(List.of("volume", "rm", STATE)), "the git state stays: " + calls);
+    assertFalse(calls.contains(List.of("volume", "rm", ARTIFACTS_VOLUME)), "and artifacts'");
+    assertEquals("", plane.written(), "git goes back to githost while the mirror is replaced");
+    assertTrue(docker.volumes().containsKey(IMAGES_VOL), "a fresh, empty image cache");
+    assertTrue(calls.stream().anyMatch(c -> c.getFirst().equals("create")), "started again: on");
+    assertEquals(new NodeMirrorResets(0, 0, 1), plane.applied());
+    assertEquals("{\"git\":0,\"images\":1}\n", Files.readString(resetsFile()));
+    assertEquals(
+        Map.of("git", 0L, "artifacts", 0L, "images", 1L),
+        TargetHealthChecks.nodeMirror(plane, GIT_AND_IMAGES).data().get("resets"));
+  }
+
+  @Test
+  void aGitOrArtifactsResetNeverRemovesTheImageCacheAndKeepsItsGeneration() throws Exception {
+    NodeMirrorPlane plane = imagesPlane();
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    docker.volume(IMAGES_VOL, Map.of("qits.system.runner.mirror", "images"));
+    mirrorAbsent();
+    plane.converge(NodeMirror.OFF, new NodeMirrorResets(0, 0, 4));
+    assertTrue(volumeRemoved(IMAGES_VOL));
+    docker.volume(IMAGES_VOL, Map.of("qits.system.runner.mirror", "images"));
+    int before = docker.calls().size();
+
+    plane.converge(NodeMirror.OFF, new NodeMirrorResets(1, 2, 4));
+
+    List<List<String>> calls =
+        docker.calls().subList(before, docker.calls().size()).stream()
+            .map(FakeDocker::withoutConfig)
+            .toList();
+    assertTrue(calls.contains(List.of("volume", "rm", STATE)), calls::toString);
+    assertTrue(calls.contains(List.of("volume", "rm", ARTIFACTS_VOLUME)), calls::toString);
+    assertFalse(calls.contains(List.of("volume", "rm", IMAGES_VOL)), "the image cache stays");
+    assertTrue(docker.volumes().containsKey(IMAGES_VOL));
+    assertEquals(new NodeMirrorResets(1, 2, 4), plane.applied(), "images' generation is kept");
+    assertEquals(
+        "{\"git\":1,\"artifacts\":2,\"images\":4}\n", Files.readString(resetsFile()));
+  }
+
+  @Test
+  void anOldRecordReadsImagesAsZero() throws Exception {
+    Files.createDirectories(resetsFile().getParent());
+    Files.writeString(resetsFile(), "{\"git\":3,\"artifacts\":1}\n");
+    mirrorAbsent();
+    NodeMirrorPlane restarted = imagesPlane();
+    assertEquals(new NodeMirrorResets(3, 1, 0), restarted.applied());
+
+    restarted.converge(NodeMirror.OFF, new NodeMirrorResets(3, 1, 1));
+
+    assertFalse(volumeRemoved(STATE), "git generation 3 was applied already");
+    assertFalse(volumeRemoved(ARTIFACTS_VOLUME), "artifacts generation 1 too");
+    assertTrue(volumeRemoved(IMAGES_VOL), docker.calls()::toString);
+    assertEquals(
+        "{\"git\":3,\"artifacts\":1,\"images\":1}\n", Files.readString(resetsFile()));
+  }
+
+  @Test
+  void theHealthCheckReportsTheImagePart() throws Exception {
+    NodeMirrorPlane plane = imagesPlane();
+    mirrorAbsent();
+    plane.converge(IMAGES_ONLY);
+
+    var report = TargetHealthChecks.nodeMirror(plane, IMAGES_ONLY);
+
+    assertTrue(report.ok());
+    @SuppressWarnings("unchecked")
+    Map<String, Object> images = (Map<String, Object>) report.data().get("images");
+    assertEquals(true, images.get("on"));
+    assertEquals(false, images.get("ready"), "absent is not ready");
+    assertEquals(BUILD_GW, images.get("buildGateway"));
+    assertEquals(IMAGES_VOL, images.get("volume"));
+    assertEquals(true, images.get("builder"), "the builder pulls through it");
+    assertEquals(Map.of("git", 0L, "artifacts", 0L, "images", 0L), report.data().get("resets"));
+    assertTrue(report.detail().contains("images not ready"), report.detail());
+    assertFalse(String.valueOf(report.data()).contains(SECRET));
+
+    mirrorIs(plane.desired(IMAGES_ONLY, GATEWAY, BUILD_GW).stamp(), "running", "healthy");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> healthy =
+        (Map<String, Object>) TargetHealthChecks.nodeMirror(plane, IMAGES_ONLY).data().get("images");
+    assertEquals(true, healthy.get("ready"));
+    assertEquals(
+        false,
+        ((Map<?, ?>) TargetHealthChecks.nodeMirror(plane, ON).data().get("images")).get("on"));
+  }
+
+  @Test
+  void anImagesOptionWithoutPlainHttpsBasesIsRefusedAndNeedsNoGitUrls() {
+    assertTrue(NodeMirrorPlane.refusal(IMAGES_ONLY).isEmpty(), "git urls are git's alone");
+    assertTrue(NodeMirrorPlane.refusal(GIT_AND_IMAGES).isEmpty());
+    NodeMirror noImageMirror =
+        new NodeMirror(
+            false, false, true, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), null, null, null,
+            REGISTRY_URL, MIRROR_URL, null);
+    assertTrue(NodeMirrorPlane.refusal(noImageMirror).isPresent(), "mirrorUrl is artifacts'");
+    NodeMirror hostile =
+        new NodeMirror(
+            false, false, true, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), null, null, null,
+            REGISTRY_URL, null, "https://mirror\"x");
+    assertTrue(NodeMirrorPlane.refusal(hostile).isPresent());
   }
 
   // --- helpers ------------------------------------------------------------------------------------

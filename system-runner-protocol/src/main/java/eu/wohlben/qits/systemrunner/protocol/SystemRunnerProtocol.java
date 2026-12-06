@@ -18,8 +18,9 @@ import java.util.Set;
  * <pre>
  *   Hello{heldLeases, capabilities{…, slots, engineId, hostname, credentialVolume, buildkit}}
  *     → Ack{slots, adoptedLeases, slotImages{ci, workspace, desk}, probeImage, registryMirrors,
- *         nodeMirror?{git, artifacts?, image, clientId, clientSecret, tokenUrl, githostUrl,
- *         eventsUrl, projectsUrl, registryUrl?, mirrorUrl?}, nodeMirrorResets?{git, artifacts?}}
+ *         nodeMirror?{git, artifacts?, images?, image, clientId, clientSecret, tokenUrl,
+ *         githostUrl, eventsUrl, projectsUrl, registryUrl?, mirrorUrl?, imageMirrorUrl?},
+ *         nodeMirrorResets?{git, artifacts?, images?}}
  *   Estate{leases[{leaseId, slotType, desired, spec, specHash, workVolume, adopt}], purges[],
  *       warmImages[]}
  *     ← Inventory{leases[{leaseId, state, specHash, exitCode, detail,
@@ -249,6 +250,11 @@ public final class SystemRunnerProtocol {
     public static final String ARTIFACTS = "artifacts";
     public static final String REGISTRY_URL = "registryUrl";
     public static final String MIRROR_URL = "mirrorUrl";
+    // qits-3005: the node mirror's image part, each key left out while false or null like
+    // ARTIFACTS; it shares REGISTRY_URL with the artifacts part, and images is also
+    // nodeMirrorResets' images key
+    public static final String IMAGES = "images";
+    public static final String IMAGE_MIRROR_URL = "imageMirrorUrl";
     // the Ack extension, qits-3021: each node mirror option's reset generation, absent while none
     // was ever asked; its git key is GIT above
     public static final String NODE_MIRROR_RESETS = "nodeMirrorResets";

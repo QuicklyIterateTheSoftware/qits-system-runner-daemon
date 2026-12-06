@@ -130,6 +130,7 @@ class EstateReconcileTest {
   private static final String CI_M2 = "qits-system-runner-ci-m2-r1";
   private static final String CI_PNPM = "qits-system-runner-ci-pnpm-r1";
   private static final String CI_DAEMON = "qits-system-runner-ci-daemon-r1";
+  private static final String CI_GOMOD = "qits-system-runner-ci-gomod-r1";
   private static final String BUILDER = "qits-system-runner-buildkitd-r1";
   private static final String BUILD_NET = "qits-system-runner-build-r1";
   private static final String LEASE_NET = "qits-system-runner-leases-r1";
@@ -641,11 +642,15 @@ class EstateReconcileTest {
     assertTrue(run.contains(CI_M2 + ":/caches/m2"), run::toString);
     assertTrue(run.contains(CI_PNPM + ":/caches/pnpm"), run::toString);
     assertTrue(run.contains(CI_DAEMON + ":/caches/ci-daemon"), run::toString);
+    assertTrue(run.contains(CI_GOMOD + ":/caches/go/pkg/mod"), run::toString);
+    assertTrue(
+        run.stream().noneMatch(e -> e.endsWith(":/caches/go") || e.endsWith(":/caches/go/build")),
+        "GOCACHE stays per run (qits-3297): " + run);
     for (String never : List.of(DOT_CLAUDE, M2, PNPM, "/claude-home", "/workspace")) {
       assertTrue(run.stream().noneMatch(e -> e.contains(never)), never + " in " + run);
     }
     assertFalse(run.contains("CLAUDE_CONFIG_DIR=/claude-home/.claude"));
-    for (String cache : List.of(CI_GIT, CI_M2, CI_PNPM, CI_DAEMON)) {
+    for (String cache : List.of(CI_GIT, CI_M2, CI_PNPM, CI_DAEMON, CI_GOMOD)) {
       assertEquals(Map.of("qits.system.runner", TARGET), docker.volumes().get(cache), cache);
     }
     List<List<String>> calls = docker.calls();
@@ -1218,6 +1223,7 @@ class EstateReconcileTest {
         List.of(
             new TeardownItem(TeardownItem.Type.VOLUME, "qits-system-runner-mirror-state-r1"),
             new TeardownItem(TeardownItem.Type.VOLUME, "qits-system-runner-mirror-artifacts-r1"),
+            new TeardownItem(TeardownItem.Type.VOLUME, "qits-system-runner-mirror-images-r1"),
             new TeardownItem(TeardownItem.Type.VOLUME, NODE_GIT)),
         items.subList(leaseNet + 1, items.size()));
   }
@@ -1267,6 +1273,73 @@ class EstateReconcileTest {
                     ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), NodeMirror.OFF)
                 .extensions()));
     awaitTrue(() -> has(docker.calls(), List.of("rm", "-f", mirror)));
+  }
+
+  /**
+   * qits-3005: an {@code Ack} that turns the image option on starts the mirror bound to the build
+   * network's gateway, and once that gateway is read the builder's toml lists the node cache before
+   * the platform mirror — no forced builder restart, only a moved stamp. An {@code Ack} that turns
+   * it off drops the cache from the toml at once.
+   */
+  @Test
+  void anAckThatTurnsImagesOnPutsTheNodeCacheFirstInTheBuildersTomlAndOffDropsIt()
+      throws Exception {
+    String mirror = "qits-system-runner-mirror-r1";
+    NodeMirror images =
+        new NodeMirror(
+            false,
+            false,
+            true,
+            REGISTRY + "qits-mirror-node:2026.1206.1",
+            "node-mirror-client",
+            "s3cr3t",
+            "https://idp.qits.example.eu/idp/token",
+            null,
+            null,
+            null,
+            "https://registry.qits.example.eu",
+            null,
+            "https://mirror.qits.example.eu");
+    Map<String, String> mirrors = Map.of("docker.io", "mirror.qits.example.eu/hub");
+    SystemRunnerAck withImages =
+        new SystemRunnerAck(ACK.slotImages(), ACK.probeImage(), mirrors, images);
+    docker.answerFor("inspect", mirror, 1, "", "Error: No such object: " + mirror);
+    docker.answerFor("network-inspect", LEASE_NET, 0, "172.30.0.1 \n", "");
+    docker.answerFor("network-inspect", BUILD_NET, 0, "172.31.0.1 \n", "");
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, withImages.extensions()));
+            h.send(new Estate(List.of(), List.of()));
+          }
+        };
+    start();
+
+    awaitTrue(() -> docker.calls("create").stream().anyMatch(c -> c.contains(mirror)));
+    List<String> create =
+        docker.calls("create").stream().filter(c -> c.contains(mirror)).findFirst().orElseThrow();
+    assertTrue(create.contains("QITS_MIRROR_NODE_IMAGES_BIND_ADDRESS=172.31.0.1"), create::toString);
+    awaitTrue(
+        () ->
+            domain
+                .buildPlane()
+                .toml()
+                .contains(
+                    "mirrors = [\"172.31.0.1:47381/m/hub\", \"mirror.qits.example.eu/hub\"]"));
+    assertTrue(domain.buildPlane().toml().contains("[registry.\"172.31.0.1:47381\"]\n  http = true"));
+    assertTrue(
+        docker.calls().stream().noneMatch(c -> c.contains(BUILDER)),
+        "no builder is started or restarted for it: " + docker.calls());
+
+    host.send(
+        new Ack(
+            IDENTITY.capabilityVersion(),
+            2,
+            null,
+            new SystemRunnerAck(ACK.slotImages(), ACK.probeImage(), mirrors, NodeMirror.OFF)
+                .extensions()));
+    awaitTrue(() -> !domain.buildPlane().toml().contains("47381"));
+    assertTrue(domain.buildPlane().toml().contains("mirrors = [\"mirror.qits.example.eu/hub\"]"));
   }
 
   /**

@@ -7,19 +7,21 @@ import java.util.Map;
 
 /**
  * The node mirror the host wants on this target (qits-3003, qits-3004): the {@code Ack}'s {@code
- * nodeMirror} object ({@link SystemRunnerAck#nodeMirror()}). It has two options, {@code git} (the
- * node's git mirror, qits-3003) and {@code artifacts} (its artifacts cache, qits-3004), served by
- * one container. Both off is {@code {"git": false}} ({@link #OFF}); either on names the mirror's
- * image, the idp client it was commissioned ({@code node-mirror}, {@code qits:agent}) and the
- * platform addresses it reads from:
+ * nodeMirror} object ({@link SystemRunnerAck#nodeMirror()}). It has three options, {@code git}
+ * (the node's git mirror, qits-3003), {@code artifacts} (its artifacts cache, qits-3004) and {@code
+ * images} (its container image cache for the node's builder, qits-3005), served by one container.
+ * All off is {@code {"git": false}} ({@link #OFF}); any on names the mirror's image, the idp client
+ * it was commissioned ({@code node-mirror}, {@code qits:agent}) and the platform addresses it reads
+ * from:
  *
  * <pre>
- *   {"git": true, "artifacts": true,
+ *   {"git": true, "artifacts": true, "images": true,
  *    "image": "registry.qits.&lt;d&gt;/qits/qits-mirror-node:&lt;version&gt;",
  *    "clientId": "…", "clientSecret": "…", "tokenUrl": "https://idp.qits.&lt;d&gt;/idp/token",
  *    "githostUrl": "https://githost.qits.&lt;d&gt;/git", "eventsUrl": "https://events.qits.&lt;d&gt;",
  *    "projectsUrl": "https://projects.qits.&lt;d&gt;",
- *    "registryUrl": "https://registry.qits.&lt;d&gt;", "mirrorUrl": "https://mirror.qits.&lt;d&gt;"}
+ *    "registryUrl": "https://registry.qits.&lt;d&gt;", "mirrorUrl": "https://mirror.qits.&lt;d&gt;",
+ *    "imageMirrorUrl": "https://mirror.qits.&lt;d&gt;"}
  * </pre>
  *
  * <p>Strictly additive (qits-3004): {@code artifacts}, {@code registryUrl} and {@code mirrorUrl}
@@ -28,12 +30,19 @@ import java.util.Map;
  * {"git": false, "artifacts": true, …}}: a runner before qits-3004 reads {@code git: false} and
  * runs nothing, which is what it did before.
  *
- * <p>Both off carries nothing else, and a decoded off is always {@link #OFF}, whatever else the
+ * <p>{@code images} and {@code imageMirrorUrl} (qits-3005) are additive the same way: left out
+ * while false or null, an absent {@code images} read as false, an images-only object {@code {"git":
+ * false, "images": true, …}} with the git addresses possibly absent. {@code registryUrl} is shared:
+ * the host sends it while artifacts or images is on.
+ *
+ * <p>All off carries nothing else, and a decoded off is always {@link #OFF}, whatever else the
  * object held. {@link #toString()} never prints the client secret: a record's own would, and an
  * {@code Ack} is the kind of thing that ends up in a log line.
  *
  * @param git whether the mirror serves git and workspaces fetch from it
  * @param artifacts whether the mirror caches artifacts and the node's leases resolve through it
+ * @param images whether the mirror caches container images and the node's builder pulls through it
+ *     (qits-3005)
  * @param image the mirror's full image reference; null when off
  * @param clientId the commissioned client's id; null when off
  * @param clientSecret its secret; null when off
@@ -42,14 +51,17 @@ import java.util.Map;
  *     null when off
  * @param eventsUrl qits-events' public url; null when off
  * @param projectsUrl qits-projects' public url; null when off
- * @param registryUrl qits-artifacts' public registry base, {@code https://registry.qits.<d>};
- *     null when unknown or off
+ * @param registryUrl qits-artifacts' public registry base, {@code https://registry.qits.<d>},
+ *     shared by the artifacts and image parts; null when unknown or both are off
  * @param mirrorUrl qits-mirror's public base, {@code https://mirror.qits.<d>}; null when unknown
  *     or off
+ * @param imageMirrorUrl qits-mirror's public base for the image part (qits-3005), {@code
+ *     https://mirror.qits.<d>}; null when unknown or images is off
  */
 public record NodeMirror(
     boolean git,
     boolean artifacts,
+    boolean images,
     String image,
     String clientId,
     String clientSecret,
@@ -58,13 +70,15 @@ public record NodeMirror(
     String eventsUrl,
     String projectsUrl,
     String registryUrl,
-    String mirrorUrl) {
+    String mirrorUrl,
+    String imageMirrorUrl) {
 
   /** Off: {@code {"git": false}}. What an {@code Ack} without the key means too. */
   public static final NodeMirror OFF =
-      new NodeMirror(false, false, null, null, null, null, null, null, null, null, null);
+      new NodeMirror(
+          false, false, false, null, null, null, null, null, null, null, null, null, null);
 
-  /** The git option alone, as before qits-3004: no artifacts, no registry or mirror URL. */
+  /** Git alone, as before qits-3004: no artifacts, no images, no registry or mirror url. */
   public NodeMirror(
       boolean git,
       String image,
@@ -77,6 +91,7 @@ public record NodeMirror(
     this(
         git,
         false,
+        false,
         image,
         clientId,
         clientSecret,
@@ -84,6 +99,7 @@ public record NodeMirror(
         githostUrl,
         eventsUrl,
         projectsUrl,
+        null,
         null,
         null);
   }
@@ -101,14 +117,15 @@ public record NodeMirror(
         true, image, clientId, clientSecret, tokenUrl, githostUrl, eventsUrl, projectsUrl);
   }
 
-  /** Whether the mirror runs at all: either option on. */
+  /** Whether the mirror runs at all: any option on. */
   public boolean any() {
-    return git || artifacts;
+    return git || artifacts || images;
   }
 
   /**
    * The wire object: {@code {"git": false}} when both options are off, else every key in the order
-   * above — {@code artifacts}, {@code registryUrl} and {@code mirrorUrl} only when true or set.
+   * above — {@code artifacts}, {@code images}, {@code registryUrl}, {@code mirrorUrl} and {@code
+   * imageMirrorUrl} only when true or set.
    */
   public Map<String, Object> toWire() {
     Map<String, Object> map = new LinkedHashMap<>();
@@ -118,6 +135,9 @@ public record NodeMirror(
     }
     if (artifacts) {
       map.put(Field.ARTIFACTS, true);
+    }
+    if (images) {
+      map.put(Field.IMAGES, true);
     }
     map.put(Field.IMAGE, image);
     map.put(Field.CLIENT_ID, clientId);
@@ -132,25 +152,30 @@ public record NodeMirror(
     if (mirrorUrl != null) {
       map.put(Field.MIRROR_URL, mirrorUrl);
     }
+    if (imageMirrorUrl != null) {
+      map.put(Field.IMAGE_MIRROR_URL, imageMirrorUrl);
+    }
     return map;
   }
 
   /**
-   * The object read back; {@link #OFF} when {@code git} and {@code artifacts} are both false or
-   * absent.
+   * The object read back; {@link #OFF} when {@code git}, {@code artifacts} and {@code images} are
+   * all false or absent.
    *
-   * @throws IllegalArgumentException when {@code git}, {@code artifacts} or a string key holds the
-   *     wrong shape
+   * @throws IllegalArgumentException when {@code git}, {@code artifacts}, {@code images} or a
+   *     string key holds the wrong shape
    */
   public static NodeMirror of(Map<String, Object> wire) {
     boolean git = flag(wire, Field.GIT);
     boolean artifacts = flag(wire, Field.ARTIFACTS);
-    if (!git && !artifacts) {
+    boolean images = flag(wire, Field.IMAGES);
+    if (!git && !artifacts && !images) {
       return OFF;
     }
     return new NodeMirror(
         git,
         artifacts,
+        images,
         WireMaps.str(wire, Field.IMAGE),
         WireMaps.str(wire, Field.CLIENT_ID),
         WireMaps.str(wire, Field.CLIENT_SECRET),
@@ -159,7 +184,8 @@ public record NodeMirror(
         WireMaps.str(wire, Field.EVENTS_URL),
         WireMaps.str(wire, Field.PROJECTS_URL),
         WireMaps.str(wire, Field.REGISTRY_URL),
-        WireMaps.str(wire, Field.MIRROR_URL));
+        WireMaps.str(wire, Field.MIRROR_URL),
+        WireMaps.str(wire, Field.IMAGE_MIRROR_URL));
   }
 
   private static boolean flag(Map<String, Object> wire, String key) {
@@ -178,6 +204,8 @@ public record NodeMirror(
         + git
         + ", artifacts="
         + artifacts
+        + ", images="
+        + images
         + ", image="
         + image
         + ", clientId="
@@ -196,6 +224,8 @@ public record NodeMirror(
         + registryUrl
         + ", mirrorUrl="
         + mirrorUrl
+        + ", imageMirrorUrl="
+        + imageMirrorUrl
         + "]";
   }
 }

@@ -102,6 +102,17 @@ import org.jboss.logging.Logger;
  * above, a {@code docker update} that touches neither the container nor its builds; the stamp label
  * cannot be updated, so the builder stays stale and is still replaced at the next gap.
  *
+ * <p><b>Through the node's image cache first</b> (qits-3005): while the {@code Ack}'s {@code
+ * nodeMirror.images} is on and the node mirror has read the build network's gateway, the domain
+ * hands the plane a {@link NodeCache} ({@link #withNodeCache}) and the toml lists the cache before
+ * every mirror the host already had — {@code registry.qits.<d>} through {@code <gw>:47381/r}, each
+ * {@code mirror.qits.<d>/<slug>} mirror after {@code <gw>:47381/m/<slug>}, {@code mirror.qits.<d>}
+ * through {@code <gw>:47381/m}, and {@code <gw>:47381} as an http registry. Not health-gated:
+ * BuildKit falls through a dead mirror to the next entry, so a broken cache leaves builds pulling
+ * from the platform as before. The changed toml moves the stamp, and the builder is replaced under
+ * the idle-only deferral below like any registry change; with images off the toml is the one
+ * without the cache, byte for byte.
+ *
  * <p>Departure from the CI runner: no host CA bundle mount. This runner always runs in a container
  * and makes no host-path mount; the builder trusts the image's own bundle (what the CI runner did in
  * a container too).
@@ -206,6 +217,133 @@ final class BuildPlane {
     }
   }
 
+  /**
+   * The node's image cache (qits-3005): the node mirror's images listener at the build network's
+   * gateway, port {@value NodeMirrorPlane#IMAGES_PORT}, which the builder reaches as traffic to its
+   * own bridge's gateway — the host — and is the cache's only client. While a plane has one, its
+   * merged mirror list puts the cache <b>first</b> for each host it can serve and keeps every entry
+   * it had after it, as the fallback:
+   *
+   * <ul>
+   *   <li>{@code registry.qits.<d>} gets {@code <gw>:47381/r} — the cache's registry route;
+   *   <li>each source host with a mirror {@code mirror.qits.<d>/<slug>} (the {@code Ack}'s {@code
+   *       docker.io}, {@code quay.io}, {@code registry.access.redhat.com}) gets {@code
+   *       <gw>:47381/m/<slug>} before it — the cache's image-mirror route;
+   *   <li>{@code mirror.qits.<d>} itself gets {@code <gw>:47381/m};
+   *   <li>{@code <gw>:47381} joins the http registries: the cache speaks plain HTTP.
+   * </ul>
+   *
+   * <p>Both platform hosts come from the {@code Ack}'s {@code nodeMirror.registryUrl} and {@code
+   * imageMirrorUrl}, the scheme stripped, never from a domain written here; a host that is absent or
+   * outside the registry charset adds nothing. Not gated on the cache's health: BuildKit tries a
+   * host's mirrors in order and then the host itself, so a dead cache falls through to exactly the
+   * entries the builder used before. BuildKit gives a mirror pull and resolve only, so a push still
+   * goes to the origin.
+   *
+   * @param gateway the build network's gateway IPv4
+   * @param registryHost {@code registry.qits.<d>}, or null
+   * @param imageMirrorHost {@code mirror.qits.<d>}, or null
+   */
+  record NodeCache(String gateway, String registryHost, String imageMirrorHost) {
+
+    /**
+     * The cache for these {@code Ack} urls at {@code gateway}; null when the gateway is not an IPv4
+     * address or neither url names a host.
+     */
+    static NodeCache of(String gateway, String registryUrl, String imageMirrorUrl) {
+      if (gateway == null || !NodeMirrorPlane.IPV4.matcher(gateway).matches()) {
+        return null;
+      }
+      String registry = host(registryUrl);
+      String mirror = host(imageMirrorUrl);
+      if (registry == null && mirror == null) {
+        return null;
+      }
+      return new NodeCache(gateway, registry, mirror);
+    }
+
+    /** {@code host[:port]} of a url, the scheme and any path stripped; null unless in charset. */
+    static String host(String url) {
+      if (url == null) {
+        return null;
+      }
+      String rest = url.strip();
+      int scheme = rest.indexOf("://");
+      if (scheme >= 0) {
+        rest = rest.substring(scheme + 3);
+      }
+      int slash = rest.indexOf('/');
+      if (slash >= 0) {
+        rest = rest.substring(0, slash);
+      }
+      return BuildkitSettings.REGISTRY.matcher(rest).matches() ? rest : null;
+    }
+
+    /** {@code <gw>:47381}: the cache's address, and its entry in the http registries. */
+    String address() {
+      return gateway + ":" + NodeMirrorPlane.IMAGES_PORT;
+    }
+
+    /** {@code http} with the cache's address added, once. */
+    List<String> httpRegistries(List<String> http) {
+      Set<String> out = new LinkedHashSet<>(http);
+      out.add(address());
+      return List.copyOf(out);
+    }
+
+    /**
+     * {@code merged} ({@code from=to} pairs) with the cache's entries put before every entry of
+     * each host they serve, the hosts in their order and the two platform hosts after them when no
+     * entry named them. {@link #renderToml} keeps a host's entries in the order given, so the toml
+     * lists the cache first.
+     */
+    List<String> mirrors(List<String> merged) {
+      Map<String, List<String>> byHost = new LinkedHashMap<>();
+      for (String pair : merged) {
+        int split = pair.indexOf('=');
+        byHost
+            .computeIfAbsent(pair.substring(0, split), k -> new ArrayList<>())
+            .add(pair.substring(split + 1));
+      }
+      if (registryHost != null) {
+        byHost.putIfAbsent(registryHost, new ArrayList<>());
+      }
+      if (imageMirrorHost != null) {
+        byHost.putIfAbsent(imageMirrorHost, new ArrayList<>());
+      }
+      List<String> out = new ArrayList<>();
+      byHost.forEach(
+          (host, targets) -> {
+            Set<String> first = new LinkedHashSet<>();
+            if (host.equals(registryHost)) {
+              first.add(address() + "/r");
+            }
+            if (host.equals(imageMirrorHost)) {
+              first.add(address() + "/m");
+            }
+            for (String target : targets) {
+              if (imageMirrorHost == null) {
+                break;
+              }
+              if (target.equals(imageMirrorHost)) {
+                first.add(address() + "/m");
+              } else if (target.startsWith(imageMirrorHost + "/")) {
+                first.add(address() + "/m/" + target.substring(imageMirrorHost.length() + 1));
+              }
+            }
+            for (String target : first) {
+              out.add(host + "=" + target);
+            }
+            for (String target : targets) {
+              if (!first.contains(target)) {
+                out.add(host + "=" + target);
+              }
+            }
+          });
+      return out;
+    }
+  }
+
   /** Whether docker has the object a read-only look asked about. */
   enum Presence {
     /** docker said there is no such object. */
@@ -230,6 +368,10 @@ final class BuildPlane {
   private final BuildkitSettings settings;
   private final int slots;
   private final List<String> registryMirrors;
+
+  /** The node's image cache the builder pulls through first (qits-3005); null while none. */
+  private final NodeCache nodeCache;
+
   private final Names names;
   private final String toml;
   private final Supplier<List<String>> resolvers;
@@ -271,7 +413,7 @@ final class BuildPlane {
       BuildkitSettings settings,
       int slots,
       Supplier<List<String>> resolvers) {
-    this(identity, targetId, docker, settings, slots, settings.registryMirrors(), resolvers);
+    this(identity, targetId, docker, settings, slots, settings.registryMirrors(), null, resolvers);
   }
 
   private BuildPlane(
@@ -281,6 +423,7 @@ final class BuildPlane {
       BuildkitSettings settings,
       int slots,
       List<String> registryMirrors,
+      NodeCache nodeCache,
       Supplier<List<String>> resolvers) {
     this.resolvers = resolvers;
     this.identity = identity;
@@ -289,8 +432,15 @@ final class BuildPlane {
     this.settings = settings;
     this.slots = Math.max(1, slots);
     this.registryMirrors = List.copyOf(registryMirrors);
+    this.nodeCache = nodeCache;
     this.names = Names.of(identity, targetId);
-    this.toml = renderToml(settings.httpRegistries(), this.registryMirrors, maxParallelism());
+    this.toml =
+        nodeCache == null
+            ? renderToml(settings.httpRegistries(), this.registryMirrors, maxParallelism())
+            : renderToml(
+                nodeCache.httpRegistries(settings.httpRegistries()),
+                nodeCache.mirrors(this.registryMirrors),
+                maxParallelism());
   }
 
   /**
@@ -327,7 +477,30 @@ final class BuildPlane {
             LOG.warnf("system-runner ignored the Ack's registry mirror %s: not from=to", pair);
           }
         });
-    return new BuildPlane(identity, targetId, docker, settings, slots, merged, resolvers);
+    return new BuildPlane(
+        identity, targetId, docker, settings, slots, merged, nodeCache, resolvers);
+  }
+
+  /**
+   * A plane whose builder pulls through the node's image cache first (qits-3005): {@code cache}
+   * replaces whatever cache this plane had, null takes it away. It is kept beside the merged
+   * mirrors rather than merged into them, so asking twice never stacks a second cache entry, and
+   * {@link #withRegistryMirrors} or {@link #withSlots} after it carries it across. With none, the
+   * toml is exactly the one without this seam. A changed cache moves the toml and so the stamp, and
+   * the builder is replaced under {@link #ensure}'s idle-only deferral (qits-2503) like any other
+   * registry change — no forced restart.
+   */
+  BuildPlane withNodeCache(NodeCache cache) {
+    if (java.util.Objects.equals(cache, nodeCache)) {
+      return this;
+    }
+    return new BuildPlane(
+        identity, targetId, docker, settings, slots, registryMirrors, cache, resolvers);
+  }
+
+  /** The node cache this plane's toml puts first; null while there is none. */
+  NodeCache nodeCache() {
+    return nodeCache;
   }
 
   /**
@@ -345,7 +518,8 @@ final class BuildPlane {
     if (ackSlots <= 0) {
       return this;
     }
-    return new BuildPlane(identity, targetId, docker, settings, ackSlots, registryMirrors, resolvers);
+    return new BuildPlane(
+        identity, targetId, docker, settings, ackSlots, registryMirrors, nodeCache, resolvers);
   }
 
   /** buildkitd.toml: the worker table, the DNS override, then one merged table per registry host. */
@@ -463,12 +637,14 @@ final class BuildPlane {
   }
 
   /**
-   * The network, the state volume and the builder up under the configured stamp. Empty when a CI
-   * lease may start; else why not. Synchronized: two CI leases started at once must not both run
-   * the one name. A stale builder is replaced — the state volume stays — but only when no CI lease
-   * is on the build network; else it is kept, and the lease starts on it (qits-2260).
+   * The build network there, made when docker says it is absent: a read-only inspect first, an
+   * owner-labelled {@code network create --driver bridge} only then, and "already exists" is the
+   * state asked for. Empty when it is there; else why not. {@link #ensure}'s first step, and the
+   * node mirror's (qits-3005), whose image cache binds this network's gateway before any CI lease
+   * may have made it — the same create either way, so whichever comes first makes it and the other
+   * finds it.
    */
-  synchronized Optional<String> ensure() {
+  Optional<String> ensureNetwork() {
     Network network = network();
     if (network.presence() == Presence.UNKNOWN) {
       return Optional.of(
@@ -486,6 +662,20 @@ final class BuildPlane {
         return Optional.of(
             "could not create the build network " + names.network() + ": " + created.detail());
       }
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * The network, the state volume and the builder up under the configured stamp. Empty when a CI
+   * lease may start; else why not. Synchronized: two CI leases started at once must not both run
+   * the one name. A stale builder is replaced — the state volume stays — but only when no CI lease
+   * is on the build network; else it is kept, and the lease starts on it (qits-2260).
+   */
+  synchronized Optional<String> ensure() {
+    Optional<String> noNetwork = ensureNetwork();
+    if (noNetwork.isPresent()) {
+      return noNetwork;
     }
     // Creating a volume that exists is docker's own no-op. Not owner-labelled: the decommission
     // removes it as a teardown item, after the builder that mounts it.
