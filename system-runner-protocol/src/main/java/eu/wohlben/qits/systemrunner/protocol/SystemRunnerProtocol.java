@@ -18,8 +18,9 @@ import java.util.Set;
  * <pre>
  *   Hello{heldLeases, capabilities{…, slots, engineId, hostname, credentialVolume, buildkit}}
  *     → Ack{slots, adoptedLeases, slotImages{ci, workspace, desk}, probeImage, registryMirrors,
- *         nodeMirror?{git, images?, image, clientId, clientSecret, tokenUrl, githostUrl?,
- *         eventsUrl?, projectsUrl?, registryUrl?, imageMirrorUrl?}, nodeMirrorResets?{git, images}}
+ *         nodeMirror?{git, artifacts?, images?, image, clientId, clientSecret, tokenUrl,
+ *         githostUrl, eventsUrl, projectsUrl, registryUrl?, mirrorUrl?, imageMirrorUrl?},
+ *         nodeMirrorResets?{git, artifacts?, images?}}
  *   Estate{leases[{leaseId, slotType, desired, spec, specHash, workVolume, adopt}], purges[],
  *       warmImages[]}
  *     ← Inventory{leases[{leaseId, state, specHash, exitCode, detail,
@@ -244,13 +245,18 @@ public final class SystemRunnerProtocol {
     public static final String GITHOST_URL = "githostUrl";
     public static final String EVENTS_URL = "eventsUrl";
     public static final String PROJECTS_URL = "projectsUrl";
-    // qits-3005, additive: the container-image option, absent from a host before it (read as
-    // false), and the two upstreams its pull-through cache reads from
-    public static final String IMAGES = "images";
+    // qits-3004: the node mirror's artifacts part, each key left out while false or null so an Ack
+    // before it keeps its spelling; artifacts is also nodeMirrorResets' artifacts key
+    public static final String ARTIFACTS = "artifacts";
     public static final String REGISTRY_URL = "registryUrl";
+    public static final String MIRROR_URL = "mirrorUrl";
+    // qits-3005: the node mirror's image part, each key left out while false or null like
+    // ARTIFACTS; it shares REGISTRY_URL with the artifacts part, and images is also
+    // nodeMirrorResets' images key
+    public static final String IMAGES = "images";
     public static final String IMAGE_MIRROR_URL = "imageMirrorUrl";
     // the Ack extension, qits-3021: each node mirror option's reset generation, absent while none
-    // was ever asked; its option keys are GIT and IMAGES above
+    // was ever asked; its git key is GIT above
     public static final String NODE_MIRROR_RESETS = "nodeMirrorResets";
 
     private Field() {}

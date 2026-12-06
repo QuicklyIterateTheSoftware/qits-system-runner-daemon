@@ -52,15 +52,17 @@ import org.jboss.logging.Logger;
  *       an operator can see the node tunnel resolver (100.96.0.1) is in effect. An unreadable file
  *       answers an empty list.
  *   <li>{@code nodeMirror} (qits-3003, registered by the domain) — the node mirror's state, one
- *       inspect; {@code data: {option, options, container, state, health, stamp, configuredStamp,
- *       gateway, buildGateway, imagesVolume, routing, resets}}, {@code option} whether the
- *       container is wanted, {@code options} each option ({@code {git, images}}, qits-3005),
- *       {@code resets} each option's reset generation applied, {@code state} one of {@code
- *       absent}, {@code starting}, {@code healthy}, {@code unhealthy} ({@code unknown}/{@code
- *       foreign} when docker cannot say or the name is taken),
+ *       inspect; {@code data: {option, container, state, health, stamp, configuredStamp,
+ *       gateway, routing, artifacts, images, resets}}, {@code state} one of {@code absent},
+ *       {@code starting}, {@code healthy}, {@code unhealthy} ({@code unknown}/{@code foreign}
+ *       when docker cannot say or the name is taken),
  *       {@code routing} what the git routing file was last written as: {@code mirror}, {@code
  *       githost}, {@code unreachable} (healthy, but the probe from the lease network failed) or
- *       {@code unwritten}. Read-only, and <b>always ok</b>: a mirror that is down sends
+ *       {@code unwritten}; {@code artifacts: {on, ready, routed, ciRouted}} the artifacts part
+ *       (qits-3004), {@code images: {on, ready, buildGateway, volume, builder}} the image part
+ *       (qits-3005; {@code builder} whether the builder's toml lists the node cache) and {@code
+ *       resets: {git, artifacts, images}} the reset generations applied (qits-3021, qits-3004,
+ *       qits-3005). Read-only, and <b>always ok</b>: a mirror that is down sends
  *       the leases back to githost, which is no reason to quarantine the target.
  * </ol>
  *
@@ -181,23 +183,40 @@ final class TargetHealthChecks {
   /** (qits-3003) The node mirror's state and the routing file's; always ok. */
   static RunnerHealthCheck.Result nodeMirror(NodeMirrorPlane plane, NodeMirror config) {
     Map<String, Object> data = plane.report(config);
-    NodeMirror wanted = config == null ? NodeMirror.OFF : config;
-    String options =
-        !wanted.on()
-            ? "off"
-            : wanted.git() && wanted.images()
-                ? "on (git, images)"
-                : wanted.git() ? "on (git)" : "on (images)";
     return RunnerHealthCheck.Result.ok(
         "node mirror "
-            + options
+            + (Boolean.TRUE.equals(data.get("option")) ? "on" : "off")
             + ", "
             + data.get("container")
             + " "
             + data.get("state")
             + ", git routed to "
-            + data.get("routing"),
+            + data.get("routing")
+            + artifacts(data.get("artifacts"))
+            + images(data.get("images")),
         data);
+  }
+
+  /** {@code , images ready, the builder pulls through it} — or nothing while images is off. */
+  private static String images(Object data) {
+    if (!(data instanceof Map<?, ?> images) || !Boolean.TRUE.equals(images.get("on"))) {
+      return "";
+    }
+    return ", images "
+        + (Boolean.TRUE.equals(images.get("ready")) ? "ready" : "not ready")
+        + (Boolean.TRUE.equals(images.get("builder"))
+            ? ", the builder pulls through it"
+            : ", not in the builder's toml");
+  }
+
+  /** {@code , artifacts on, routed (CI too)} — or nothing while the artifacts option is off. */
+  private static String artifacts(Object data) {
+    if (!(data instanceof Map<?, ?> artifacts) || !Boolean.TRUE.equals(artifacts.get("on"))) {
+      return "";
+    }
+    return ", artifacts "
+        + (Boolean.TRUE.equals(artifacts.get("routed")) ? "routed to the mirror" : "not routed")
+        + (Boolean.TRUE.equals(artifacts.get("ciRouted")) ? " (CI too)" : "");
   }
 
   static RunnerHealthCheck.Result login(LoginState last) {

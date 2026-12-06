@@ -34,11 +34,11 @@ import java.util.regex.Pattern;
 import org.jboss.logging.Logger;
 
 /**
- * The node's mirror — git (qits-3003) and container images (qits-3005) in one container — and the
- * routing file that points the node's leases' git at it.
+ * The node mirror — its git part (qits-3003), its artifacts part (qits-3004) and its image part
+ * (qits-3005) — and the routing files that point the node's leases at it.
  *
- * <p><b>The mirror</b> is one container the {@code Ack}'s {@code nodeMirror} asks for, modelled on
- * {@link BuildPlane}'s builder:
+ * <p><b>The mirror</b> is one container the {@code Ack}'s {@code nodeMirror} asks for while either
+ * option is on, modelled on {@link BuildPlane}'s builder:
  *
  * <ul>
  *   <li>container {@code qits-system-runner-mirror-<id8>}, {@code --restart unless-stopped}, under
@@ -50,73 +50,100 @@ import org.jboss.logging.Logger;
  *       its own bridge's gateway is traffic to the host. So no alias and no {@code --dns}: the
  *       mirror resolves with the host's resolver, and nothing off the node can reach it unless the
  *       node routes to that bridge;
- *   <li>state volume {@code qits-system-runner-mirror-state-<id8>} at {@value #DATA_DIR}, which
- *       outlives every replacement and the option going off — only a reset (below) and the
- *       decommission remove it;
+ *   <li>its environment: the client always; git's addresses and data directory while git is on
+ *       (the mirror requires them only then); while artifacts is on {@code QITS_MIRROR_NODE_GIT},
+ *       {@code QITS_MIRROR_NODE_ARTIFACTS=true}, the registry and mirror bases and the artifacts
+ *       directory. A git-only mirror's environment is exactly the one before qits-3004 — the
+ *       mirror's defaults say git on, artifacts off — so its stamp holds across the upgrade;
+ *   <li>state volume {@code qits-system-runner-mirror-state-<id8>} at {@value #DATA_DIR} while git
+ *       is on, artifacts volume {@code qits-system-runner-mirror-artifacts-<id8>} at {@value
+ *       #ARTIFACTS_DIR} while artifacts is on: one per option, so one option's reset never drops
+ *       the other's cache. Each outlives every replacement and its option going off — only that
+ *       option's reset (below) and the decommission remove it;
  *   <li>ownership is the stamp label {@code qits.system.runner.mirror}, never the owner label,
  *       which the toolkit's reconcile removes every non-lease container by. The stamp hashes the
- *       image, the environment — the client secret only as its own SHA-256, so the label never
- *       carries it, the bind address and the port with it — the network, the memory cap and the
- *       state volume: a change to any, a moved gateway included, replaces the container. A container under the name
+ *       image, the environment — both option flags and both URLs with it, the client secret only
+ *       as its own SHA-256, so the label never carries it, the bind address and the port with it —
+ *       the network, the memory cap and the volumes mounted: a change to any, a moved gateway or
+ *       an option turned on or off included, replaces the container. A container under the name
  *       without the label is somebody else's and is left alone.
  * </ul>
  *
- * <p><b>The image option</b> (qits-3005) is a pull-through cache in front of the platform registry
- * and image mirror, for the node's builder ({@link BuildPlane}) alone. While {@code
- * nodeMirror.images} is on, the same container also carries {@code QITS_MIRROR_NODE_GIT}, {@code
- * QITS_MIRROR_NODE_IMAGES=true}, the two upstreams ({@code registryUrl}, {@code imageMirrorUrl}),
- * and its images listener binds the <b>build network's</b> gateway ({@code
- * qits-system-runner-build-<id8>}, made first through {@link BuildPlane#ensureNetwork} when no CI
- * lease has made it yet, and read the way the lease gateway is) at port {@value #IMAGES_PORT}:
- * buildkitd is on that network and is the cache's only client, and reaching its own bridge's gateway
- * is traffic to the host, as for git. Its cache lives in a second volume, {@code
- * qits-system-runner-mirror-images-<id8>} at {@value #IMAGES_DIR}, mounted only while images is on,
- * so each option resets alone. The container runs while either option is on ({@link
- * NodeMirror#on()}); the lease network, its gateway and the git state volume are asked for only
- * while git is on, the build network and the image volume only while images is. A git-only mirror
- * is exactly the container it was before qits-3005 — same environment, same mounts, same stamp —
- * and turning images on or off moves the stamp and replaces it. The builder learns of the cache
- * through {@link #nodeCache}; the git routing below stays git's alone, so an images-only mirror
- * leaves the routing file empty.
+ * <p><b>The image part</b> (qits-3005) is a pull-through cache in front of the platform registry
+ * and image mirror for the node's builder ({@link BuildPlane}) alone; it routes no lease. While
+ * {@code images} is on the container also carries {@code QITS_MIRROR_NODE_IMAGES=true}, the shared
+ * registry base, the image mirror base ({@code imageMirrorUrl}) and an images listener bound to the
+ * <b>build network's</b> gateway ({@code qits-system-runner-build-<id8>}, made first through {@link
+ * BuildPlane#ensureNetwork} when no CI lease has made it yet, read the way the lease gateway is) at
+ * port {@value #IMAGES_PORT}: buildkitd is on that network and is the cache's only client, and
+ * reaching its own bridge's gateway is traffic to the host. Its cache is a third volume, {@code
+ * qits-system-runner-mirror-images-<id8>} at {@value #IMAGES_DIR}, mounted while images is on and
+ * reset alone. The builder learns of it through {@link #nodeCache}, not gated on health; the git
+ * and artifacts routings do not change, so an images-only mirror leaves both files empty.
  *
- * <p>Off (neither option on, or an {@code Ack} without the key) stops and removes the container;
- * both volumes stay, so turning an option on again does not clone the estate or refill the cache.
+ * <p>All off ({@code git: false} without {@code artifacts} or {@code images}, or an {@code Ack}
+ * without the key) stops and removes the container; the volumes stay, so turning an option on
+ * again does not fetch everything again.
  *
- * <p><b>A reset</b> (qits-3021) drops one option's cache on demand, whether the option is on or off:
- * to free the disk after turning it off, or to make a broken or stale cache start afresh. It is
- * pulled, not pushed — the node may be offline when it is asked — so the {@code Ack}'s {@code
- * nodeMirrorResets} carries a generation per option ({@code git}, and {@code images} since
- * qits-3005) the host raises on each ask, and the plane resets an option when it sees one newer than
- * the one it last applied. In order, each step only after the one before it succeeded: the routing
- * file is emptied (so every lease reads from githost before the mirror goes away — for an images
- * reset too, since the one container serves both), the mirror container is stopped and removed,
- * <b>that option's</b> volume is removed (absent counts as removed) — the git state for git, the
- * image cache for images, never the other — and the generation is recorded. Anything that fails
- * records nothing and is tried again at the next look; a container of somebody else's under the
- * name refuses the reset the same way. The ordinary reconcile follows at once: with an option on it
- * creates a fresh volume and container, which clones (or fills) from nothing, and the routing comes
- * back only once that mirror is healthy and reachable — the state before a first start. The
- * routing volume is never removed: running leases mount it. What was applied is kept in {@value #RESETS_FILE} in the runner's own state
- * directory, never in a volume it deletes, both keys in one file ({@code images} written once one
- * was applied; a file from before qits-3005 reads it as 0), so a restart, an upgrade or a reinstall
- * does not reset again; an absent record is generation 0, so a reset asked before the runner
- * understood resets is applied once it does, and a record that cannot be read counts as 0 too — a
- * rebuilt cache is cheaper than a reset that never happens.
+ * <p><b>A reset</b> (qits-3021) drops one option's cache on demand, whether the option is on or
+ * off: to free the disk after turning it off, or to make a broken or stale cache start afresh. It
+ * is pulled, not pushed — the node may be offline when it is asked — so the {@code Ack}'s {@code
+ * nodeMirrorResets.git}, {@code .artifacts} (qits-3004) and {@code .images} (qits-3005) each carry
+ * a generation the host raises on each ask, and the plane resets an option when it sees one newer
+ * than the one it last applied.
+ * In order, each step only after the one before it succeeded: both routing files are emptied and
+ * new CI leases get the platform's URLs again (so every lease reads from the platform before the
+ * mirror goes away — it serves both options), the mirror container is stopped and removed, the
+ * option's own volume is removed (absent counts as removed) — the state volume for git, the
+ * artifacts volume for artifacts, the image cache for images, never another's — and the generation
+ * is recorded. Anything that
+ * fails records nothing and is tried again at the next look; a container of somebody else's under
+ * the name refuses the reset the same way. The ordinary reconcile follows at once: with either
+ * option on it creates the missing volume and a fresh container, and each routing comes back only
+ * once that mirror is healthy and reachable — the state before a first start. The routing volume
+ * is never removed: running leases mount it. What was applied is kept in {@value #RESETS_FILE} in
+ * the runner's own state directory, never in a volume it deletes, so a restart, an upgrade or a
+ * reinstall does not reset again; an absent record is generation 0, so a reset asked before the
+ * runner understood resets is applied once it does, and a record that cannot be read counts as 0
+ * too — a rebuilt cache is cheaper than a reset that never happens.
  *
- * <p><b>The routing file</b> is {@code gitconfig} in the node volume {@code
- * qits-system-runner-node-git-<id8>}, which every WORKSPACE, DESK and AGENT lease mounts at {@code
- * /run/qits-node} ({@link SlotPolicy}) and the workspace image's {@code /etc/qits-gitconfig}
- * includes. It holds {@link #routing(String, String)} — reads through {@code
- * http://<gateway>:47380/git/}, pushes where the container points them (qits-3220) — only while the option is on, the mirror
- * container's own health check says {@code healthy} <b>and</b> a probe from the lease network
- * reached it ({@link #reachable}: a {@code docker run --rm --network <lease network>} of the
- * runner's own image, busybox {@code wget} of {@code /ready}, kept per stamp and gateway and asked
- * again after the mirror was unhealthy or replaced); otherwise it is empty, so a mirror that dies or is not ready yet sends every fetch back to
- * githost within one look. It is written only when what it should hold differs from what this
- * process last wrote (and once after the start), by one short {@code docker run --rm} of the
- * runner's own image ({@link #ownImage}), never a long-running helper: a temp file, {@code chmod
- * 0644}, a rename. The volume's root stays root's, {@code 0755}, so a lease's user (never root,
- * {@link SlotPolicy#root}) can read the file and cannot write it.
+ * <p><b>The routing files</b> live in the node volume {@code qits-system-runner-node-git-<id8>},
+ * which every WORKSPACE, DESK and AGENT lease mounts at {@code /run/qits-node} ({@link
+ * SlotPolicy}):
+ *
+ * <ul>
+ *   <li>{@value #FILE}, which the workspace image's {@code /etc/qits-gitconfig} includes, holds
+ *       {@link #routing(String, String)} — reads through {@code http://<gateway>:47380/git/},
+ *       pushes where the container points them (qits-3220) — only while git is on, the mirror
+ *       container's own health check says {@code healthy} <b>and</b> a probe from the lease
+ *       network reached its git part ({@value #READY_GIT}, never {@code /ready}, so an
+ *       artifacts-only mirror never routes git);
+ *   <li>{@value #ARTIFACTS_FILE} (qits-3004), which the workspace profile and npm shim read on
+ *       every invocation, holds {@link #artifactsEnv} — five {@code QITS_NODE_*} lines through
+ *       {@code http://<gateway>:47380/artifacts/} — only while artifacts is on, the mirror healthy
+ *       and a probe from the lease network reached its artifacts part ({@value
+ *       #READY_ARTIFACTS}).
+ * </ul>
+ *
+ * <p>Otherwise each is empty, so a mirror that dies or is not ready yet sends every fetch back to
+ * the platform within one look. The mirror's health check is its {@code /ready}, every part that
+ * is on: with both on, a part that is not ready withdraws both routings until it is. A probe ({@link
+ * #reachable}) is a {@code docker run --rm --network <network>} of the runner's own image, busybox
+ * {@code wget}, kept per stamp and gateway and asked again after the mirror was unhealthy or
+ * replaced. Each file is written only when what it should hold differs from what this process last
+ * wrote (and once after the start), by one short {@code docker run --rm} of the runner's own image
+ * ({@link #ownImage}), never a long-running helper: a temp file, {@code chmod 0644}, a rename. The
+ * volume's root stays root's, {@code 0755}, so a lease's user (never root, {@link SlotPolicy#root})
+ * can read the files and cannot write them.
+ *
+ * <p><b>CI leases</b> mount neither file and are not on the lease network: they are created on
+ * {@code bridge} and join the build network, where buildkitd runs (its only network; an image
+ * build's {@code RUN} shares buildkitd's network namespace). So while {@value #ARTIFACTS_FILE} is
+ * written and the artifacts part was also reached from {@code bridge} and from the build network,
+ * {@link #ciArtifacts()} hands {@link LeaseLauncher} the node's values for the five plain variables
+ * a CI lease's spec carries ({@link #ARTIFACTS_VARIABLES}), which replace the spec's at the lease's
+ * create. A running CI lease keeps its URLs: a mirror that dies mid-run fails that run's cache
+ * misses, and the next lease is created with the platform's.
  *
  * <p>Every call goes through {@link RunnerDocker} under its deadline; the pull under its pull
  * deadline. {@link #converge} is synchronized: the domain runs it on one thread of its own, never
@@ -132,8 +159,11 @@ final class NodeMirrorPlane {
   /** The mirror's state volume's purpose. */
   static final String STATE = "mirror-state";
 
-  /** The image cache's volume's purpose (qits-3005): {@code <namePrefix>-mirror-images-<id8>}. */
-  static final String IMAGES_STATE = "mirror-images";
+  /** The artifacts cache volume's purpose (qits-3004): {@code qits-system-runner-mirror-artifacts-<id8>}. */
+  static final String ARTIFACTS = "mirror-artifacts";
+
+  /** The image cache volume's purpose (qits-3005): {@code <namePrefix>-mirror-images-<id8>}. */
+  static final String IMAGES = "mirror-images";
 
   /** The routing volume's purpose: {@code qits-system-runner-node-git-<id8>}. */
   static final String NODE_GIT = "node-git";
@@ -147,10 +177,7 @@ final class NodeMirrorPlane {
   /** The reachability probe's purpose: a {@code --rm} container on the lease network. */
   static final String PROBE = "mirror-probe";
 
-  /**
-   * What the runner last reset, in its state directory: {@code {"git": <generation>, "images":
-   * <generation>}}, {@code images} only once one was reset — a one-key file reads images as 0.
-   */
+  /** What the runner last reset, in its state directory: {@code {"git": <generation>}}. */
   static final String RESETS_FILE = "node-mirror-resets.json";
 
   /** The port the mirror listens on, at the lease network's gateway address. */
@@ -171,8 +198,17 @@ final class NodeMirrorPlane {
   /** Where the state volume is mounted, and the mirror's data directory. */
   static final String DATA_DIR = "/var/lib/qits-mirror-node";
 
-  /** Where the image cache's volume is mounted, and its data directory (qits-3005). */
+  /** Where the artifacts volume is mounted, and the mirror's artifacts directory (qits-3004). */
+  static final String ARTIFACTS_DIR = "/var/lib/qits-mirror-node-artifacts";
+
+  /** Where the image cache volume is mounted, and the mirror's images directory (qits-3005). */
   static final String IMAGES_DIR = "/var/lib/qits-mirror-node-images";
+
+  /** The git part's readiness, which the git routing's probe asks for (qits-3004). */
+  static final String READY_GIT = "/ready/git";
+
+  /** The artifacts part's readiness, which the artifacts routing's probes ask for (qits-3004). */
+  static final String READY_ARTIFACTS = "/ready/artifacts";
 
   /** 512 MiB: the mirror holds bare repositories on disk, not in memory. */
   static final long MEMORY_BYTES = 512L * 1024 * 1024;
@@ -192,15 +228,79 @@ final class NodeMirrorPlane {
   static final String WRITER_ARG0 = "qits-node-gitconfig";
 
   /** Writes {@code $QITS_NODE_GITCONFIG} to the file whole: a temp file, its mode, a rename. */
-  static final String WRITE_SCRIPT =
-      """
-      set -e
-      umask 022
-      chmod 0755 /node-git
-      printf '%s' "$QITS_NODE_GITCONFIG" > /node-git/gitconfig.tmp
-      chmod 0644 /node-git/gitconfig.tmp
-      mv -f /node-git/gitconfig.tmp /node-git/gitconfig
-      """;
+  static final String WRITE_SCRIPT = writeScript(CONTENT_ENV, FILE);
+
+  /** The artifacts routing file's name inside the same volume (qits-3004). */
+  static final String ARTIFACTS_FILE = "artifacts.env";
+
+  /** The writer's environment key carrying the artifacts routing file's content. */
+  static final String ARTIFACTS_CONTENT_ENV = "QITS_NODE_ARTIFACTS_ENV";
+
+  /** The artifacts writer's last argument: its script's {@code $0}. */
+  static final String ARTIFACTS_WRITER_ARG0 = "qits-node-artifacts-env";
+
+  /** Writes {@code $QITS_NODE_ARTIFACTS_ENV} to {@value #ARTIFACTS_FILE} the same way. */
+  static final String ARTIFACTS_WRITE_SCRIPT = writeScript(ARTIFACTS_CONTENT_ENV, ARTIFACTS_FILE);
+
+  /** The routing volume's two files: git's {@value #FILE} and {@value #ARTIFACTS_FILE}. */
+  record RoutingFile(String file, String contentEnv, String arg0, String script) {}
+
+  static final RoutingFile GIT_ROUTING = new RoutingFile(FILE, CONTENT_ENV, WRITER_ARG0, WRITE_SCRIPT);
+
+  static final RoutingFile ARTIFACTS_ROUTING =
+      new RoutingFile(
+          ARTIFACTS_FILE, ARTIFACTS_CONTENT_ENV, ARTIFACTS_WRITER_ARG0, ARTIFACTS_WRITE_SCRIPT);
+
+  /**
+   * A script writing {@code $<env>} to {@code /node-git/<file>} whole: the volume root {@code
+   * 0755}, a temp file, {@code 0644}, a rename — root's, since the writer runs as the runner's own
+   * image's root, so a lease reads it and cannot write it.
+   */
+  static String writeScript(String env, String file) {
+    return "set -e\n"
+        + "umask 022\n"
+        + "chmod 0755 /node-git\n"
+        + "printf '%s' \"$"
+        + env
+        + "\" > /node-git/"
+        + file
+        + ".tmp\n"
+        + "chmod 0644 /node-git/"
+        + file
+        + ".tmp\n"
+        + "mv -f /node-git/"
+        + file
+        + ".tmp /node-git/"
+        + file
+        + "\n";
+  }
+
+  /**
+   * The five variables a lease resolves artifacts through, in {@value #ARTIFACTS_FILE}'s order: the
+   * plain name a CI lease's spec carries, the {@code QITS_NODE_}-prefixed one {@value
+   * #ARTIFACTS_FILE} spells it as, and the path under the mirror's {@code /artifacts/} — {@code
+   * registry/…} for qits-artifacts, {@code mirror/…} for qits-mirror, the platform URL's own path
+   * after it (qits-ci's {@code CiSlotAddresses}, the workspace profile and npm shim).
+   */
+  static final List<String> ARTIFACTS_VARIABLES =
+      List.of(
+          "QITS_MAVEN_REPOSITORY_URL",
+          "QITS_MAVEN_CENTRAL_URL",
+          "QITS_NPM_REGISTRY_URL",
+          "QITS_NPM_PROXY_URL",
+          "GOPROXY");
+
+  /** The prefix {@value #ARTIFACTS_FILE} spells each of {@link #ARTIFACTS_VARIABLES} with. */
+  static final String NODE_PREFIX = "QITS_NODE_";
+
+  /**
+   * {@code QITS_MAVEN_REPOSITORY_URL} as {@value #ARTIFACTS_FILE} spells it: {@code
+   * QITS_NODE_MAVEN_REPOSITORY_URL} — {@code QITS_} becomes {@code QITS_NODE_}, and {@code GOPROXY}
+   * becomes {@code QITS_NODE_GOPROXY}.
+   */
+  static String nodeName(String variable) {
+    return NODE_PREFIX + (variable.startsWith("QITS_") ? variable.substring(5) : variable);
+  }
 
   /**
    * What a {@code githostUrl} may be before it goes into a git config file every lease includes: an
@@ -222,11 +322,20 @@ final class NodeMirrorPlane {
   static final String ENV_BIND_ADDRESS = "QITS_MIRROR_NODE_BIND_ADDRESS";
   static final String ENV_PORT = "QITS_MIRROR_NODE_PORT";
 
-  /** The image option's keys (qits-3005), set only while it is on. */
+  /** The artifacts part's keys (qits-3004), set only while artifacts is on. */
   static final String ENV_GIT = "QITS_MIRROR_NODE_GIT";
 
-  static final String ENV_IMAGES = "QITS_MIRROR_NODE_IMAGES";
+  static final String ENV_ARTIFACTS = "QITS_MIRROR_NODE_ARTIFACTS";
   static final String ENV_REGISTRY_URL = "QITS_MIRROR_NODE_REGISTRY_URL";
+  static final String ENV_MIRROR_URL = "QITS_MIRROR_NODE_MIRROR_URL";
+  static final String ENV_ARTIFACTS_DIR = "QITS_MIRROR_NODE_ARTIFACTS_DIR";
+
+  /**
+   * The image part's keys (qits-3005), set only while images is on — with {@link #ENV_GIT} and
+   * {@link #ENV_REGISTRY_URL}, which it shares with the artifacts part.
+   */
+  static final String ENV_IMAGES = "QITS_MIRROR_NODE_IMAGES";
+
   static final String ENV_IMAGE_MIRROR_URL = "QITS_MIRROR_NODE_IMAGE_MIRROR_URL";
   static final String ENV_IMAGES_BIND_ADDRESS = "QITS_MIRROR_NODE_IMAGES_BIND_ADDRESS";
   static final String ENV_IMAGES_PORT = "QITS_MIRROR_NODE_IMAGES_PORT";
@@ -264,9 +373,8 @@ final class NodeMirrorPlane {
   }
 
   /**
-   * The container the configuration asks for, the gateways it binds to — the lease network's for
-   * git, null while git is off; the build network's for images, null while images is off — and its
-   * stamp.
+   * The container the configuration asks for, the gateway it binds to, the build network's gateway
+   * its image part binds (qits-3005; null while images is off), and its stamp.
    */
   record Desired(ContainerSpec spec, String gateway, String buildGateway, String stamp) {}
 
@@ -274,27 +382,74 @@ final class NodeMirrorPlane {
   private final String targetId;
   private final RunnerDocker docker;
   private final LeaseNetwork leaseNetwork;
-  private final String buildNetwork;
-  private final Supplier<Optional<String>> ensureBuildNetwork;
   private final Supplier<Optional<String>> helperImage;
   private final String container;
   private final String stateVolume;
+  private final String artifactsVolume;
   private final String imagesVolume;
   private final String nodeGitVolume;
   private final String writer;
   private final String prober;
 
+  /** The build plane's network, buildkitd's ({@link BuildPlane}); null: CI is never routed. */
+  private final String buildNetwork;
+
+  /**
+   * The build network the image part binds the gateway of (qits-3005): {@link #buildNetwork}, or
+   * {@link BuildPlane.Names#of}'s when none was given — never null, since images needs it.
+   */
+  private final String imagesNetwork;
+
+  /** {@link BuildPlane#ensureNetwork}: the build network made before its gateway is read. */
+  private final Supplier<Optional<String>> ensureBuildNetwork;
+
   /** What the last convergence of an on configuration built; null when off or not buildable. */
   private volatile Desired built;
 
-  /** The {@code stamp@gateway} a probe last reached; null until one does, or after unhealthy. */
-  private String reachedFor;
+  /**
+   * One reachability question — a network and a readiness path — and its answer: the {@code
+   * stamp@gateway} a probe last reached (null until one does, or after the mirror was unhealthy or
+   * replaced), and whether the last probe since the mirror turned healthy failed.
+   */
+  private static final class Reach {
+    final String what;
+    volatile String reachedFor;
+    volatile boolean unreachable;
 
-  /** Whether the last probe, since the mirror turned healthy, failed. */
-  private volatile boolean unreachable;
+    Reach(String what) {
+      this.what = what;
+    }
+
+    void forget() {
+      reachedFor = null;
+      unreachable = false;
+    }
+  }
+
+  /** The git part, from the lease network: {@value #READY_GIT}. */
+  private final Reach gitReach = new Reach("git");
+
+  /** The artifacts part, from the lease network: {@value #READY_ARTIFACTS}. */
+  private final Reach artifactsReach = new Reach("artifacts");
+
+  /** The artifacts part, from {@code bridge}: the network a CI lease is created on. */
+  private final Reach ciBridgeReach = new Reach("artifacts for CI");
+
+  /** The artifacts part, from the build network: the one buildkitd's RUN steps resolve on. */
+  private final Reach ciBuildReach = new Reach("artifacts for image builds");
 
   /** What this process last wrote to the routing file; null until the first write. */
   private volatile String written;
+
+  /** What this process last wrote to {@value #ARTIFACTS_FILE}; null until the first write. */
+  private volatile String writtenArtifacts;
+
+  /**
+   * The five artifacts variables a CI lease created now gets (qits-3004): empty unless the
+   * artifacts routing is written and the mirror was reached from {@code bridge} and the build
+   * network. Read by {@link LeaseLauncher} on its own thread.
+   */
+  private volatile Map<String, String> ciArtifacts = Map.of();
 
   /** The last configuration refused, so it is warned of once. */
   private NodeMirror refused;
@@ -311,8 +466,8 @@ final class NodeMirrorPlane {
   /** The reset generations applied; null until read from {@link #resetsFile}. */
   private volatile NodeMirrorResets applied;
 
-  /** Each option's reset generation last warned of as not done, so each is warned of once. */
-  private final Map<String, Long> resetWarned = new java.util.HashMap<>();
+  /** The reset generation last warned of as not done, so each is warned of once. */
+  private long resetWarned;
 
   /**
    * @param helperImage the image the routing file's writer runs: the runner's own ({@link
@@ -330,33 +485,54 @@ final class NodeMirrorPlane {
       Supplier<Optional<String>> helperImage,
       Function<String, Optional<String>> pull,
       Path stateDir) {
-    this(
-        identity,
-        targetId,
-        docker,
-        leaseNetwork,
-        new BuildPlane(identity, targetId, docker, BuildkitSettings.DEFAULTS, 1)::ensureNetwork,
-        helperImage,
-        pull,
-        stateDir);
+    this(identity, targetId, docker, leaseNetwork, helperImage, pull, stateDir, null);
   }
 
   /**
-   * The same, with the build network's ensure (qits-3005): {@link BuildPlane#ensureNetwork} of the
-   * domain's plane in production, so the image cache and the builder make that network the one
-   * same way, whichever asks first. Its name is always {@link BuildPlane.Names#of}'s.
+   * @param buildNetwork the build plane's network ({@code BuildPlane.Names#network()}), buildkitd's
+   *     only network, which a CI lease joins too: the CI artifacts routing is probed from it and
+   *     from {@code bridge}. Null routes no CI lease
    */
   NodeMirrorPlane(
       RunnerIdentity identity,
       String targetId,
       RunnerDocker docker,
       LeaseNetwork leaseNetwork,
-      Supplier<Optional<String>> ensureBuildNetwork,
       Supplier<Optional<String>> helperImage,
       Function<String, Optional<String>> pull,
-      Path stateDir) {
+      Path stateDir,
+      String buildNetwork) {
+    this(
+        identity,
+        targetId,
+        docker,
+        leaseNetwork,
+        helperImage,
+        pull,
+        stateDir,
+        buildNetwork,
+        new BuildPlane(identity, targetId, docker, BuildkitSettings.DEFAULTS, 1)::ensureNetwork);
+  }
+
+  /**
+   * @param ensureBuildNetwork the build network's ensure (qits-3005): {@link
+   *     BuildPlane#ensureNetwork} of the domain's plane in production, so the image part and the
+   *     builder make that network the one same way, whichever asks first
+   */
+  NodeMirrorPlane(
+      RunnerIdentity identity,
+      String targetId,
+      RunnerDocker docker,
+      LeaseNetwork leaseNetwork,
+      Supplier<Optional<String>> helperImage,
+      Function<String, Optional<String>> pull,
+      Path stateDir,
+      String buildNetwork,
+      Supplier<Optional<String>> ensureBuildNetwork) {
     this.identity = identity;
-    this.buildNetwork = BuildPlane.Names.of(identity, targetId).network();
+    this.buildNetwork = buildNetwork;
+    this.imagesNetwork =
+        buildNetwork != null ? buildNetwork : BuildPlane.Names.of(identity, targetId).network();
     this.ensureBuildNetwork = ensureBuildNetwork;
     this.resetsFile = stateDir.resolve(RESETS_FILE);
     this.pull = pull;
@@ -366,7 +542,8 @@ final class NodeMirrorPlane {
     this.helperImage = helperImage;
     this.container = owned(identity.nodeName(targetId, MIRROR));
     this.stateVolume = owned(identity.nodeVolume(targetId, STATE));
-    this.imagesVolume = owned(identity.nodeVolume(targetId, IMAGES_STATE));
+    this.artifactsVolume = owned(identity.nodeVolume(targetId, ARTIFACTS));
+    this.imagesVolume = owned(identity.nodeVolume(targetId, IMAGES));
     this.nodeGitVolume = nodeGitVolume(identity, targetId);
     this.writer = owned(identity.nodeName(targetId, WRITER));
     this.prober = owned(identity.nodeName(targetId, PROBE));
@@ -396,13 +573,31 @@ final class NodeMirrorPlane {
     return stateVolume;
   }
 
-  /** {@code qits-system-runner-mirror-images-<id8>}: the image cache's volume (qits-3005). */
+  String nodeGitVolume() {
+    return nodeGitVolume;
+  }
+
+  String artifactsVolume() {
+    return artifactsVolume;
+  }
+
+  /** {@code qits-system-runner-mirror-images-<id8>}: the image cache (qits-3005). */
   String imagesVolume() {
     return imagesVolume;
   }
 
-  String nodeGitVolume() {
-    return nodeGitVolume;
+  /**
+   * The values a CI lease created now puts in place of its spec's artifacts variables
+   * (qits-3004): the node's while the artifacts routing is live and reached from {@code bridge}
+   * and the build network, else empty. A running lease keeps what it was created with.
+   */
+  Map<String, String> ciArtifacts() {
+    return ciArtifacts;
+  }
+
+  /** What this process last wrote to {@value #ARTIFACTS_FILE}; null before the first write. */
+  String writtenArtifacts() {
+    return writtenArtifacts;
   }
 
   /** {@code qits.system.runner.mirror}. */
@@ -427,12 +622,13 @@ final class NodeMirrorPlane {
   }
 
   /**
-   * The state volume, the image cache's volume and the routing volume, after every container that
-   * mounts them.
+   * The state volume, the artifacts volume (qits-3004), the image cache volume (qits-3005) and the
+   * routing volume, after every container that mounts them.
    */
   List<TeardownItem> teardownVolumes() {
     return List.of(
         new TeardownItem(TeardownItem.Type.VOLUME, stateVolume),
+        new TeardownItem(TeardownItem.Type.VOLUME, artifactsVolume),
         new TeardownItem(TeardownItem.Type.VOLUME, imagesVolume),
         new TeardownItem(TeardownItem.Type.VOLUME, nodeGitVolume));
   }
@@ -465,7 +661,7 @@ final class NodeMirrorPlane {
     try {
       route(wanted);
     } catch (RuntimeException e) {
-      LOG.warnf("system-runner could not write its node's git routing: %s", e.getMessage());
+      LOG.warnf("system-runner could not write its node's routing: %s", e.getMessage());
     }
   }
 
@@ -497,76 +693,95 @@ final class NodeMirrorPlane {
     }
   }
 
-  /**
-   * Each option {@code asked} resets whose generation is newer than the one applied, git first. An
-   * option's reset drops the container and that option's volume alone, never the other's
-   * (qits-3005): the image cache survives a git reset, the git state an images reset.
-   */
+  /** Each option {@code asked} resets whose generation is newer than the one applied. */
   private void reset(NodeMirrorResets asked) {
-    if (asked.git() > applied().git()) {
-      resetOption("git", asked.git(), stateVolume);
+    NodeMirrorResets done = applied();
+    if (asked.git() > done.git()) {
+      resetOption(
+          "git mirror",
+          stateVolume,
+          asked.git(),
+          done.git(),
+          new NodeMirrorResets(asked.git(), done.artifacts(), done.images()));
     }
-    if (asked.images() > applied().images()) {
-      resetOption("images", asked.images(), imagesVolume);
+    done = applied();
+    if (asked.artifacts() > done.artifacts()) {
+      resetOption(
+          "artifacts cache",
+          artifactsVolume,
+          asked.artifacts(),
+          done.artifacts(),
+          new NodeMirrorResets(done.git(), asked.artifacts(), done.images()));
+    }
+    done = applied();
+    if (asked.images() > done.images()) {
+      resetOption(
+          "image cache",
+          imagesVolume,
+          asked.images(),
+          done.images(),
+          new NodeMirrorResets(done.git(), done.artifacts(), asked.images()));
     }
   }
 
-  /** One option's reset to {@code generation}: its cache {@code volume} dropped, then recorded. */
-  private void resetOption(String option, long generation, String volume) {
-    NodeMirrorResets done = applied();
-    String label = "git".equals(option) ? "git mirror" : "image cache";
+  /**
+   * One option's reset (qits-3021, qits-3004): both routings emptied, the mirror container gone,
+   * the option's own volume gone, then {@code now} recorded. Each option's volume is its own, so
+   * the git reset never touches the artifacts volume and the artifacts reset never the state
+   * volume; neither ever removes the routing volume.
+   */
+  private void resetOption(
+      String option, String volume, long generation, long before, NodeMirrorResets now) {
     LOG.infof(
         "system-runner resets its node %s: generation %d asked, %d applied",
-        label,
+        option,
         generation,
-        "git".equals(option) ? done.git() : done.images());
-    Optional<String> notDone = dropCache(volume);
+        before);
+    Optional<String> notDone = resetVolume(volume);
     if (notDone.isPresent()) {
-      Long warned = resetWarned.get(option);
-      if (warned == null || warned != generation) {
-        resetWarned.put(option, generation);
+      if (resetWarned != generation) {
+        resetWarned = generation;
         LOG.warnf(
             "system-runner could not reset its node %s yet (generation %d), it tries again"
                 + " at the next look: %s",
-            label,
+            option,
             generation,
             notDone.get());
       }
       return;
     }
-    NodeMirrorResets now =
-        "git".equals(option)
-            ? new NodeMirrorResets(generation, done.images())
-            : new NodeMirrorResets(done.git(), generation);
     Optional<String> unrecorded = record(now);
     applied = now;
     built = null;
-    reachedFor = null;
-    unreachable = false;
+    forgetReaches();
     if (unrecorded.isPresent()) {
       LOG.warnf(
           "system-runner reset its node %s (generation %d) but could not record it, so a"
               + " restart resets it once more: %s",
-          label,
+          option,
           generation,
           unrecorded.get());
       return;
     }
     LOG.infof(
         "system-runner reset its node %s (generation %d): %s and %s are gone",
-        label,
+        option,
         generation,
         container,
         volume);
   }
 
+  private void forgetReaches() {
+    forgetProbes();
+    ciArtifacts = Map.of();
+  }
+
   /**
-   * The routing emptied, the mirror container gone, {@code volume} gone: empty when all three are
-   * done, else what stopped it. The routing is emptied for either option's reset: the container
-   * that serves git goes away with an images reset too, and the routing comes back once the new one
-   * is healthy and reachable.
+   * The routings emptied, the mirror container gone, {@code volume} gone: empty when all three are
+   * done, else what stopped it. Both routings go back to the platform first, since the container
+   * that goes away serves both; a new CI lease gets the platform's URLs from here on too.
    */
-  private Optional<String> dropCache(String volume) {
+  private Optional<String> resetVolume(String volume) {
     Mirror seen = mirror();
     if (seen.presence() == BuildPlane.Presence.UNKNOWN) {
       return Optional.of("docker did not say whether " + container + " exists: " + seen.detail());
@@ -574,11 +789,21 @@ final class NodeMirrorPlane {
     if (seen.presence() == BuildPlane.Presence.FOREIGN) {
       return Optional.of("a container named " + container + " is not this runner's node mirror");
     }
+    ciArtifacts = Map.of();
     // Without an image of its own the runner never wrote the routing, so there is none to empty.
-    if (!"".equals(written) && helperImage.get().isPresent()) {
-      Optional<String> notRouted = write("");
-      if (notRouted.isPresent()) {
-        return Optional.of("the routing could not be sent back to githost: " + notRouted.get());
+    if (helperImage.get().isPresent()) {
+      if (!"".equals(written)) {
+        Optional<String> notRouted = write(GIT_ROUTING, "");
+        if (notRouted.isPresent()) {
+          return Optional.of("the routing could not be sent back to githost: " + notRouted.get());
+        }
+      }
+      if (!"".equals(writtenArtifacts)) {
+        Optional<String> notRouted = write(ARTIFACTS_ROUTING, "");
+        if (notRouted.isPresent()) {
+          return Optional.of(
+              "the artifacts routing could not be sent back to the platform: " + notRouted.get());
+        }
       }
     }
     if (seen.presence() == BuildPlane.Presence.PRESENT && !remove()) {
@@ -623,47 +848,43 @@ final class NodeMirrorPlane {
       refused = null;
     }
     Mirror seen = mirror();
-    if (!config.on() || why.isPresent()) {
+    if (!config.any() || why.isPresent()) {
       built = null;
       if (seen.presence() == BuildPlane.Presence.PRESENT) {
-        LOG.infof("system-runner removes its node mirror %s: both options are off", container);
+        LOG.infof("system-runner removes its node mirror %s: the option is off", container);
         remove();
       }
       return;
     }
-    // git binds the lease network's gateway, images the build network's: each only while it is on,
-    // so an images-only mirror never needs the lease network, nor a git-only one the build network
-    String gateway = null;
-    if (config.git()) {
-      Optional<String> network = leaseNetwork.ensure();
-      if (network.isPresent()) {
-        built = null;
-        LOG.warnf("system-runner runs no node mirror: %s", network.get());
-        return;
-      }
-      Optional<String> read = gateway(leaseNetwork.name());
-      if (read.isEmpty()) {
-        built = null;
-        return;
-      }
-      gateway = read.get();
+    Optional<String> network = leaseNetwork.ensure();
+    if (network.isPresent()) {
+      built = null;
+      LOG.warnf("system-runner runs no node mirror: %s", network.get());
+      return;
     }
+    Optional<String> gateway = gateway();
+    if (gateway.isEmpty()) {
+      built = null;
+      return;
+    }
+    // qits-3005: the image part binds the build network's gateway, buildkitd's only network, made
+    // first the builder's way when no CI lease has made it yet
     String buildGateway = null;
     if (config.images()) {
-      Optional<String> network = ensureBuildNetwork.get();
-      if (network.isPresent()) {
+      Optional<String> noBuildNetwork = ensureBuildNetwork.get();
+      if (noBuildNetwork.isPresent()) {
         built = null;
-        LOG.warnf("system-runner runs no node mirror: %s", network.get());
+        LOG.warnf("system-runner runs no node mirror: %s", noBuildNetwork.get());
         return;
       }
-      Optional<String> read = gateway(buildNetwork);
+      Optional<String> read = gateway(imagesNetwork);
       if (read.isEmpty()) {
         built = null;
         return;
       }
       buildGateway = read.get();
     }
-    built = desired(config, gateway, buildGateway);
+    built = desired(config, gateway.get(), buildGateway);
     switch (seen.presence()) {
       case UNKNOWN -> {
         LOG.warnf("system-runner could not inspect its node mirror %s: %s", container, seen.detail());
@@ -704,20 +925,25 @@ final class NodeMirrorPlane {
   }
 
   /**
-   * Why {@code config} cannot run; empty for one that can, and for off. The credential always; the
-   * git urls while git is on; the two image urls, https URLs of plain characters as the githost url
-   * is, while images is on (qits-3005). One refusal for the whole container: the host sends every
-   * key an option needs, so a missing one is a host fault, not a reason to run half a mirror.
+   * Why {@code config} cannot run; empty for one that can, and for off. Either option needs the
+   * image and the client; git its three platform addresses, the githost one plain enough for a git
+   * config file; artifacts the registry and mirror bases (qits-3004), plain https URLs too.
    */
   static Optional<String> refusal(NodeMirror config) {
-    if (!config.on()) {
+    if (!config.any()) {
       return Optional.empty();
     }
-    List<Map.Entry<String, String>> required = new java.util.ArrayList<>();
-    required.add(Map.entry("image", String.valueOf(config.image())));
-    required.add(Map.entry("clientId", String.valueOf(config.clientId())));
-    required.add(Map.entry("clientSecret", String.valueOf(config.clientSecret())));
-    required.add(Map.entry("tokenUrl", String.valueOf(config.tokenUrl())));
+    Optional<String> images = imagesRefusal(config);
+    if (images.isPresent()) {
+      return images;
+    }
+    List<Map.Entry<String, String>> required =
+        new java.util.ArrayList<>(
+            List.of(
+                Map.entry("image", String.valueOf(config.image())),
+                Map.entry("clientId", String.valueOf(config.clientId())),
+                Map.entry("clientSecret", String.valueOf(config.clientSecret())),
+                Map.entry("tokenUrl", String.valueOf(config.tokenUrl()))));
     if (config.git()) {
       required.add(Map.entry("eventsUrl", String.valueOf(config.eventsUrl())));
       required.add(Map.entry("projectsUrl", String.valueOf(config.projectsUrl())));
@@ -733,18 +959,42 @@ final class NodeMirrorPlane {
           "the Ack's nodeMirror.githostUrl is not an https URL of plain characters: "
               + config.githostUrl());
     }
-    if (config.images()) {
-      for (Map.Entry<String, String> url :
+    if (config.artifacts()) {
+      for (Map.Entry<String, String> base :
           List.of(
               Map.entry("registryUrl", String.valueOf(config.registryUrl())),
-              Map.entry("imageMirrorUrl", String.valueOf(config.imageMirrorUrl())))) {
-        if (!GITHOST_URL.matcher(url.getValue()).matches()) {
+              Map.entry("mirrorUrl", String.valueOf(config.mirrorUrl())))) {
+        if (!GITHOST_URL.matcher(base.getValue()).matches()) {
           return Optional.of(
               "the Ack's nodeMirror."
-                  + url.getKey()
+                  + base.getKey()
                   + " is not an https URL of plain characters: "
-                  + url.getValue());
+                  + base.getValue());
         }
+      }
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * Why the image part of {@code config} cannot run (qits-3005): its {@code registryUrl} and {@code
+   * imageMirrorUrl} must be https URLs of plain characters, as the git and artifacts bases are;
+   * empty while images is off.
+   */
+  private static Optional<String> imagesRefusal(NodeMirror config) {
+    if (!config.images()) {
+      return Optional.empty();
+    }
+    for (Map.Entry<String, String> base :
+        List.of(
+            Map.entry("registryUrl", String.valueOf(config.registryUrl())),
+            Map.entry("imageMirrorUrl", String.valueOf(config.imageMirrorUrl())))) {
+      if (!GITHOST_URL.matcher(base.getValue()).matches()) {
+        return Optional.of(
+            "the Ack's nodeMirror."
+                + base.getKey()
+                + " is not an https URL of plain characters: "
+                + base.getValue());
       }
     }
     return Optional.empty();
@@ -756,8 +1006,8 @@ final class NodeMirrorPlane {
   }
 
   /**
-   * A network's gateway IPv4 address — the lease network's for git, the build network's for images
-   * (qits-3005) — from one {@code docker network inspect} ({@code {{range
+   * A network's gateway IPv4 address — the lease network's, and the build network's for the image
+   * part (qits-3005) — from one {@code docker network inspect} ({@code {{range
    * .IPAM.Config}}{{.Gateway}} {{end}}}, the first IPv4 of it); empty, logged, when docker does not
    * answer or names none.
    */
@@ -785,16 +1035,14 @@ final class NodeMirrorPlane {
     return Optional.empty();
   }
 
-  /** The git mirror {@code config} asks for, bound to {@code gateway}: no build gateway. */
+  /** The container {@code config} asks for, bound to {@code gateway}: no build gateway. */
   Desired desired(NodeMirror config, String gateway) {
     return desired(config, gateway, null);
   }
 
   /**
-   * The container {@code config} asks for, git bound to {@code gateway} and images to {@code
-   * buildGateway}, and its stamp. The git state volume is mounted while git is on, the image
-   * cache's while images is on — so a git-only mirror is the container it was before qits-3005,
-   * stamp and all, and turning images on or off moves the stamp and replaces it.
+   * The container {@code config} asks for, bound to {@code gateway} and, while images is on, its
+   * image part to {@code buildGateway} (qits-3005), and its stamp.
    */
   Desired desired(NodeMirror config, String gateway, String buildGateway) {
     ContainerSpec.Builder b =
@@ -809,27 +1057,36 @@ final class NodeMirrorPlane {
     if (config.git()) {
       b.shared(stateVolume, DATA_DIR);
     }
+    if (config.artifacts()) {
+      b.shared(artifactsVolume, ARTIFACTS_DIR);
+    }
     if (config.images()) {
       b.shared(imagesVolume, IMAGES_DIR);
     }
     ContainerSpec spec = b.build();
-    return new Desired(spec, gateway, buildGateway, stamp(spec));
+    return new Desired(spec, gateway, buildGateway, stamp(spec, config));
   }
 
-  /** The git mirror's environment: {@link #environment(NodeMirror, String, String)}, no images. */
+  /**
+   * The mirror's environment, in a fixed order. Git's addresses and data directory only while git
+   * is on — the mirror requires them only then. The artifacts keys and both option flags only
+   * while artifacts is on (qits-3004): a git-only mirror keeps exactly the environment, and so the
+   * stamp, it had before, and the mirror's own defaults ({@code GIT} true, {@code ARTIFACTS} false)
+   * say the same.
+   */
   static Map<String, String> environment(NodeMirror config, String gateway) {
     return environment(config, gateway, null);
   }
 
   /**
-   * The mirror's environment, in a fixed order: the credential; while git is on, the git keys
-   * exactly as before qits-3005; while images is on, both option switches ({@code
-   * QITS_MIRROR_NODE_GIT}, {@code QITS_MIRROR_NODE_IMAGES}), the two upstreams, and the image
-   * listener's address, port and data directory. A git-only mirror carries no switch at all: the
-   * mirror's defaults ({@code GIT=true}, {@code IMAGES=false}) say the same, and its stamp stays the
-   * one it had, so the release carrying images replaces no running git mirror.
+   * {@link #environment(NodeMirror, String)}, and while images is on (qits-3005) {@code
+   * QITS_MIRROR_NODE_GIT}, {@code QITS_MIRROR_NODE_IMAGES=true}, the shared registry base, the
+   * image mirror base, and the image listener's address — the build network's gateway {@code
+   * buildGateway} — port and directory. Without images the environment is the one before
+   * qits-3005, and so is the stamp.
    */
-  static Map<String, String> environment(NodeMirror config, String gateway, String buildGateway) {
+  static Map<String, String> environment(
+      NodeMirror config, String gateway, String buildGateway) {
     Map<String, String> env = new LinkedHashMap<>();
     env.put(ENV_CLIENT_ID, config.clientId());
     env.put(ENV_CLIENT_SECRET, config.clientSecret());
@@ -839,8 +1096,15 @@ final class NodeMirrorPlane {
       env.put(ENV_EVENTS_URL, config.eventsUrl());
       env.put(ENV_PROJECTS_URL, config.projectsUrl());
       env.put(ENV_DATA_DIR, DATA_DIR);
-      env.put(ENV_BIND_ADDRESS, gateway);
-      env.put(ENV_PORT, String.valueOf(PORT));
+    }
+    env.put(ENV_BIND_ADDRESS, gateway);
+    env.put(ENV_PORT, String.valueOf(PORT));
+    if (config.artifacts()) {
+      env.put(ENV_GIT, String.valueOf(config.git()));
+      env.put(ENV_ARTIFACTS, "true");
+      env.put(ENV_REGISTRY_URL, trimSlash(config.registryUrl()));
+      env.put(ENV_MIRROR_URL, trimSlash(config.mirrorUrl()));
+      env.put(ENV_ARTIFACTS_DIR, ARTIFACTS_DIR);
     }
     if (config.images()) {
       env.put(ENV_GIT, String.valueOf(config.git()));
@@ -857,9 +1121,12 @@ final class NodeMirrorPlane {
   /**
    * The stamp over everything that shapes the container. The client secret goes in as its own
    * SHA-256, so a rotated secret replaces the container while the label, which {@code docker
-   * inspect} shows anyone, never carries it.
+   * inspect} shows anyone, never carries it. The volumes mounted go in too: the state volume while
+   * git is on, the artifacts volume while artifacts is on, the image cache while images is on
+   * (qits-3005) — a git-only material is the one before qits-3004, so its stamp holds across the
+   * upgrade.
    */
-  String stamp(ContainerSpec spec) {
+  String stamp(ContainerSpec spec, NodeMirror config) {
     StringBuilder material = new StringBuilder();
     material.append(spec.image()).append('\n');
     spec.env()
@@ -872,34 +1139,27 @@ final class NodeMirrorPlane {
                     .append('\n'));
     material.append("network=").append(spec.network()).append('\n');
     material.append("memory=").append(MEMORY_BYTES).append('\n');
-    material.append("state=").append(stateVolume);
-    // qits-3005: only while the image cache is mounted, so a git-only stamp is the one it was
-    if (spec.env().containsKey(ENV_IMAGES_DIR)) {
-      material.append('\n').append("images=").append(imagesVolume);
+    if (config.git()) {
+      material.append("state=").append(stateVolume);
+    }
+    if (config.artifacts()) {
+      material.append("\nartifacts=").append(artifactsVolume);
+    }
+    if (config.images()) {
+      material.append("\nimages=").append(imagesVolume);
     }
     return sha256(material.toString()).substring(0, 16);
   }
 
   private void create(NodeMirror config) {
-    List<String> volumes = new java.util.ArrayList<>();
-    if (config.git()) {
-      volumes.add(stateVolume);
+    if (config.git() && !createVolume(stateVolume, "state")) {
+      return;
     }
-    if (config.images()) {
-      volumes.add(imagesVolume);
+    if (config.artifacts() && !createVolume(artifactsVolume, "artifacts")) {
+      return;
     }
-    for (String name : volumes) {
-      RunnerDocker.Result volume =
-          docker.run(
-              DockerArgv.volumeCreate(
-                  docker.binary(),
-                  new LabelNamespace(identity.driverNamespace()),
-                  new VolumeSpec(name),
-                  Map.of(stampLabel(), name.equals(imagesVolume) ? "images" : "state")));
-      if (!volume.ok()) {
-        LOG.warnf("system-runner could not create %s: %s", name, volume.detail());
-        return;
-      }
+    if (config.images() && !createVolume(imagesVolume, "images")) {
+      return;
     }
     Optional<String> notHere = NodeImages.ensure(docker, pull, config.image());
     if (notHere.isPresent()) {
@@ -942,22 +1202,35 @@ final class NodeMirrorPlane {
       discard();
       return;
     }
-    if (config.git()) {
-      LOG.infof(
-          "system-runner runs its node mirror %s on the host network at %s:%d, %s's gateway",
-          container,
-          built.gateway(),
-          PORT,
-          leaseNetwork.name());
-    }
+    LOG.infof(
+        "system-runner runs its node mirror %s on the host network at %s:%d, %s's gateway",
+        container,
+        built.gateway(),
+        PORT,
+        leaseNetwork.name());
     if (config.images()) {
       LOG.infof(
-          "system-runner runs its node image cache %s on the host network at %s:%d, %s's gateway",
-          container,
+          "system-runner's node mirror caches images for the builder at %s:%d, %s's gateway",
           built.buildGateway(),
           IMAGES_PORT,
-          buildNetwork);
+          imagesNetwork);
     }
+  }
+
+  /** {@code volume} made, stamp-labelled {@code purpose}, before {@code -v} would make it bare. */
+  private boolean createVolume(String volume, String purpose) {
+    RunnerDocker.Result made =
+        docker.run(
+            DockerArgv.volumeCreate(
+                docker.binary(),
+                new LabelNamespace(identity.driverNamespace()),
+                new VolumeSpec(volume),
+                Map.of(stampLabel(), purpose)));
+    if (!made.ok()) {
+      LOG.warnf("system-runner could not create %s: %s", volume, made.detail());
+      return false;
+    }
+    return true;
   }
 
   /** A graceful stop, then the removal. True when the container is gone. */
@@ -1048,35 +1321,116 @@ final class NodeMirrorPlane {
   }
 
   /**
-   * What the routing file should hold now: the routing while the option is on, the mirror healthy
-   * and reachable from the lease network; else empty.
+   * The {@value #ARTIFACTS_FILE} content for the lease network's {@code gateway} (qits-3004): one
+   * {@code QITS_NODE_<variable>=<url>} line per {@link #ARTIFACTS_VARIABLES} entry, no secret.
    */
-  String desiredRouting(NodeMirror config) {
-    Desired now = built;
-    if (!config.git() || refusal(config).isPresent() || now == null) {
-      reachedFor = null;
-      unreachable = false;
-      return "";
-    }
-    Mirror seen = mirror();
-    if (!seen.healthy() || !now.stamp().equals(seen.stamp())) {
-      // asked again once it is healthy: a mirror that was down, or replaced, is probed afresh
-      reachedFor = null;
-      unreachable = false;
-      return "";
-    }
-    return reachable(now) ? routing(now.gateway(), config.githostUrl()) : "";
+  static String artifactsEnv(String gateway) {
+    StringBuilder out = new StringBuilder();
+    nodeArtifacts(gateway)
+        .forEach((key, value) -> out.append(nodeName(key)).append('=').append(value).append('\n'));
+    return out.toString();
   }
 
   /**
-   * Whether a container on the lease network reaches the mirror's {@code /ready}: one {@code
-   * docker run --rm --network <lease network>} of the runner's own image, busybox {@code wget},
-   * which exits non-zero on anything but a 2xx. A success is kept for this stamp and gateway; a
-   * failure is asked again at the next look and reported as {@code routing: unreachable}.
+   * Each of {@link #ARTIFACTS_VARIABLES} as the node mirror at {@code gateway} serves it: the
+   * platform URL's path under {@code http://<gateway>:47380/artifacts/registry/} (qits-artifacts,
+   * {@code registry.qits.<d>}) or {@code …/artifacts/mirror/} (qits-mirror, {@code
+   * mirror.qits.<d>}).
    */
-  boolean reachable(Desired now) {
+  static Map<String, String> nodeArtifacts(String gateway) {
+    String registry = "http://" + gateway + ":" + PORT + "/artifacts/registry";
+    String mirror = "http://" + gateway + ":" + PORT + "/artifacts/mirror";
+    Map<String, String> values = new LinkedHashMap<>();
+    values.put("QITS_MAVEN_REPOSITORY_URL", registry + "/artifacts/maven/maven");
+    values.put("QITS_MAVEN_CENTRAL_URL", mirror + "/mirror/maven/central");
+    values.put("QITS_NPM_REGISTRY_URL", registry + "/artifacts/npm/npm/");
+    values.put("QITS_NPM_PROXY_URL", mirror + "/npm/npmjs/");
+    values.put(
+        "GOPROXY", registry + "/artifacts/go/go," + mirror + "/mirror/go/golang,off");
+    return values;
+  }
+
+  /**
+   * Whether the mirror can serve a routing now: {@code config} runs, this process built it, and
+   * the container under the name is that build and healthy. A mirror that is not forgets every
+   * probe it passed, so a mirror that was down, or replaced, is probed afresh.
+   */
+  private boolean serving(NodeMirror config, Desired now, Mirror seen) {
+    if (!config.any() || refusal(config).isPresent() || now == null || seen == null) {
+      forgetProbes();
+      return false;
+    }
+    if (!seen.healthy() || !now.stamp().equals(seen.stamp())) {
+      forgetProbes();
+      return false;
+    }
+    return true;
+  }
+
+  /** Every probe passed, forgotten: the next look asks each afresh. */
+  private void forgetProbes() {
+    for (Reach reach : List.of(gitReach, artifactsReach, ciBridgeReach, ciBuildReach)) {
+      reach.forget();
+    }
+  }
+
+  /**
+   * What the git routing file should hold now: the routing while git is on, the mirror healthy
+   * and its git part reached from the lease network ({@value #READY_GIT}, never {@code /ready},
+   * so an artifacts-only mirror never routes git); else empty.
+   */
+  private String desiredRouting(NodeMirror config, Desired now, boolean serving) {
+    if (!serving || !config.git()) {
+      gitReach.forget();
+      return "";
+    }
+    return reachable(gitReach, leaseNetwork.name(), READY_GIT, now)
+        ? routing(now.gateway(), config.githostUrl())
+        : "";
+  }
+
+  /**
+   * What {@value #ARTIFACTS_FILE} should hold now: {@link #artifactsEnv} while artifacts is on,
+   * the mirror healthy and its artifacts part reached from the lease network ({@value
+   * #READY_ARTIFACTS}); else empty.
+   */
+  private String desiredArtifacts(NodeMirror config, Desired now, boolean serving) {
+    if (!serving || !config.artifacts()) {
+      artifactsReach.forget();
+      return "";
+    }
+    return reachable(artifactsReach, leaseNetwork.name(), READY_ARTIFACTS, now)
+        ? artifactsEnv(now.gateway())
+        : "";
+  }
+
+  /**
+   * What a CI lease created now gets: {@link #nodeArtifacts} only while the artifacts routing is
+   * written and the artifacts part is reached from {@code bridge}, the network a CI lease is
+   * created on, and from the build network, buildkitd's only one — an image build's {@code RUN}
+   * runs in buildkitd's network namespace ({@code networkMode = "host"} in its toml) and resolves
+   * through the same URL as the lease that started it. Else empty: the spec's own URLs.
+   */
+  private Map<String, String> desiredCiArtifacts(Desired now, boolean routed) {
+    if (!routed || buildNetwork == null) {
+      ciBridgeReach.forget();
+      ciBuildReach.forget();
+      return Map.of();
+    }
+    boolean fromBridge = reachable(ciBridgeReach, SlotPolicy.NETWORK, READY_ARTIFACTS, now);
+    boolean fromBuild = fromBridge && reachable(ciBuildReach, buildNetwork, READY_ARTIFACTS, now);
+    return fromBuild ? nodeArtifacts(now.gateway()) : Map.of();
+  }
+
+  /**
+   * Whether a container on {@code network} reaches the mirror's {@code path}: one {@code docker
+   * run --rm --network <network>} of the runner's own image, busybox {@code wget}, which exits
+   * non-zero on anything but a 2xx. A success is kept for this stamp and gateway; a failure is
+   * asked again at the next look and reported ({@code routing: unreachable} for git).
+   */
+  private boolean reachable(Reach reach, String network, String path, Desired now) {
     String key = now.stamp() + "@" + now.gateway();
-    if (key.equals(reachedFor)) {
+    if (key.equals(reach.reachedFor)) {
       return true;
     }
     Optional<String> image = helperImage.get();
@@ -1084,63 +1438,103 @@ final class NodeMirrorPlane {
       LOG.debugf("system-runner cannot probe its node mirror: it has no image of its own");
       return false;
     }
-    RunnerDocker.Result probed = docker.run(probeArgv(image.get(), now.gateway()));
+    String url = "http://" + now.gateway() + ":" + PORT + path;
+    RunnerDocker.Result probed = docker.run(probeArgv(image.get(), network, url));
     if (!probed.ok() && String.valueOf(probed.detail()).contains("is already in use")) {
       docker.run(DockerArgv.rm(docker.binary(), List.of(prober)));
-      probed = docker.run(probeArgv(image.get(), now.gateway()));
+      probed = docker.run(probeArgv(image.get(), network, url));
     }
     if (!probed.ok()) {
-      if (!unreachable) {
+      if (!reach.unreachable) {
         LOG.warnf(
-            "system-runner's node mirror is healthy but not reachable from %s at %s:%d: %s",
-            leaseNetwork.name(),
-            now.gateway(),
-            PORT,
+            "system-runner's node mirror is healthy but its %s is not reachable from %s at %s: %s",
+            reach.what,
+            network,
+            url,
             LeaseLauncher.brief(probed.detail()));
       }
-      unreachable = true;
+      reach.unreachable = true;
       return false;
     }
-    unreachable = false;
-    reachedFor = key;
+    reach.unreachable = false;
+    reach.reachedFor = key;
     return true;
   }
 
   /**
-   * {@code docker run --rm --name <prober> --network <lease network> --entrypoint wget <image> -q
-   * -O /dev/null -T 5 http://<gateway>:47380/ready}.
+   * {@code docker run --rm --name <prober> --network <network> --entrypoint wget <image> -q -O
+   * /dev/null -T 5 <url>}.
    */
-  List<String> probeArgv(String image, String gateway) {
+  List<String> probeArgv(String image, String network, String url) {
     return HostRunArgv.render(
         docker.binary(),
         HostRunSpec.removed(image)
             .name(prober)
-            .network(leaseNetwork.name())
+            .network(network)
             .entrypoint("wget")
-            .args(
-                "-q",
-                "-O",
-                "/dev/null",
-                "-T",
-                String.valueOf(PROBE_TIMEOUT_SECONDS),
-                "http://" + gateway + ":" + PORT + "/ready")
+            .args("-q", "-O", "/dev/null", "-T", String.valueOf(PROBE_TIMEOUT_SECONDS), url)
             .build());
   }
 
+  /**
+   * Both routing files and the CI values brought to what the mirror can serve now: one inspect
+   * when the mirror should run, none when it should not.
+   */
   private void route(NodeMirror config) {
-    String content = desiredRouting(config);
-    if (content.equals(written)) {
-      return;
+    Desired now = built;
+    Mirror seen =
+        config.any() && refusal(config).isEmpty() && now != null ? mirror() : null;
+    boolean serving = serving(config, now, seen);
+    String git = desiredRouting(config, now, serving);
+    String artifacts = desiredArtifacts(config, now, serving);
+    writeIfChanged(GIT_ROUTING, git);
+    if (artifacts.isEmpty()) {
+      // withdrawn from new CI leases before the workspaces' file goes empty
+      publishCi(Map.of());
     }
-    if (helperImage.get().isEmpty()) {
-      LOG.debugf("system-runner writes no git routing: it has no image of its own to write with");
-      return;
-    }
-    write(content).ifPresent(LOG::warn);
+    boolean artifactsRouted = writeIfChanged(ARTIFACTS_ROUTING, artifacts) && !artifacts.isEmpty();
+    publishCi(desiredCiArtifacts(now, artifactsRouted));
   }
 
-  /** {@code content} written to the routing file: empty when it was, else why not. */
-  private Optional<String> write(String content) {
+  /** The CI values from now on, logged when they change. */
+  private void publishCi(Map<String, String> values) {
+    if (values.equals(ciArtifacts)) {
+      return;
+    }
+    ciArtifacts = values;
+    if (values.isEmpty()) {
+      LOG.infof("system-runner's new CI leases resolve artifacts from the platform");
+    } else {
+      LOG.infof(
+          "system-runner's new CI leases resolve artifacts through the node mirror: %s",
+          values.get("QITS_MAVEN_REPOSITORY_URL"));
+    }
+  }
+
+  /**
+   * {@code content} written to {@code file} unless this process already wrote exactly that. True
+   * when the file holds {@code content} afterwards.
+   */
+  private boolean writeIfChanged(RoutingFile file, String content) {
+    if (content.equals(writtenOf(file))) {
+      return true;
+    }
+    if (helperImage.get().isEmpty()) {
+      LOG.debugf(
+          "system-runner writes no %s: it has no image of its own to write with", file.file());
+      return false;
+    }
+    Optional<String> failed = write(file, content);
+    failed.ifPresent(LOG::warn);
+    return failed.isEmpty();
+  }
+
+  private String writtenOf(RoutingFile file) {
+    return file == GIT_ROUTING ? written : writtenArtifacts;
+  }
+
+  /** {@code content} written to {@code file}: empty when it was, else why not. */
+  private Optional<String> write(RoutingFile file, String content) {
     Optional<String> image = helperImage.get();
     if (image.isEmpty()) {
       return Optional.of("the runner has no image of its own to write it with");
@@ -1156,52 +1550,87 @@ final class NodeMirrorPlane {
       return Optional.of(
           "system-runner could not create " + nodeGitVolume + ": " + volume.detail());
     }
-    RunnerDocker.Result wrote = docker.run(writerArgv(image.get(), content));
+    RunnerDocker.Result wrote = docker.run(writerArgv(file, image.get(), content));
     if (!wrote.ok() && String.valueOf(wrote.detail()).contains("is already in use")) {
       // A writer cut off before its --rm: gone first, then once more.
       docker.run(DockerArgv.rm(docker.binary(), List.of(writer)));
-      wrote = docker.run(writerArgv(image.get(), content));
+      wrote = docker.run(writerArgv(file, image.get(), content));
     }
     if (!wrote.ok()) {
       return Optional.of(
           "system-runner could not write "
               + nodeGitVolume
               + "/"
-              + FILE
+              + file.file()
               + ": "
               + LeaseLauncher.brief(wrote.detail()));
     }
-    String before = written;
-    written = content;
-    if (content.isEmpty()) {
-      LOG.infof(
-          "system-runner routes its leases' git to githost%s",
-          before == null ? "" : ": the node mirror is off or not healthy");
+    String before = writtenOf(file);
+    if (file == GIT_ROUTING) {
+      written = content;
+      if (content.isEmpty()) {
+        LOG.infof(
+            "system-runner routes its leases' git to githost%s",
+            before == null ? "" : ": the node mirror is off or not healthy");
+      } else {
+        LOG.infof(
+            "system-runner routes its leases' git reads to the node mirror: %s",
+            content.lines().findFirst().orElse(""));
+      }
     } else {
-      LOG.infof(
-          "system-runner routes its leases' git reads to the node mirror: %s",
-          content.lines().findFirst().orElse(""));
+      writtenArtifacts = content;
+      if (content.isEmpty()) {
+        LOG.infof(
+            "system-runner routes its leases' artifacts to the platform%s",
+            before == null ? "" : ": the node mirror's artifacts part is off or not ready");
+      } else {
+        LOG.infof(
+            "system-runner routes its leases' artifacts through the node mirror: %s",
+            content.lines().findFirst().orElse(""));
+      }
     }
     return Optional.empty();
   }
 
+  /** {@link #writerArgv(RoutingFile, String, String)} for the git routing file. */
+  List<String> writerArgv(String image, String content) {
+    return writerArgv(GIT_ROUTING, image, content);
+  }
+
   /**
    * {@code docker run --rm --name <writer> --network none -v <node-git>:/node-git -e
-   * QITS_NODE_GITCONFIG=<content> --entrypoint /bin/sh <image> -c <script> qits-node-gitconfig}.
+   * <contentEnv>=<content> --entrypoint /bin/sh <image> -c <script> <arg0>}.
    */
-  List<String> writerArgv(String image, String content) {
+  List<String> writerArgv(RoutingFile file, String image, String content) {
     return HostRunArgv.render(
         docker.binary(),
         HostRunSpec.removed(image)
             .name(writer)
             .network("none")
             .volume(nodeGitVolume + ":" + WRITER_TARGET)
-            .env(CONTENT_ENV, content)
+            .env(file.contentEnv(), content)
             .entrypoint("/bin/sh")
-            .args("-c", WRITE_SCRIPT, WRITER_ARG0)
+            .args("-c", file.script(), file.arg0())
             .build());
   }
 
+  // --- reporting ----------------------------------------------------------------------------------
+
+  /**
+   * The {@code nodeMirror} health check's data — read-only, one inspect: {@code {option, container,
+   * state, health, stamp, configuredStamp, gateway, routing, resets}}, {@code resets} the reset
+   * generations applied ({@code {"git": n, "artifacts": m, "images": k}}, qits-3021, qits-3004,
+   * qits-3005), {@code
+   * artifacts} the artifacts part's {@code {on, ready, routed, ciRouted}} (qits-3004: the option,
+   * whether its {@value #READY_ARTIFACTS} was reached from the lease network for the running build,
+   * whether {@value #ARTIFACTS_FILE} names the mirror, whether a CI lease created now gets the
+   * node's URLs), {@code images} the image part's {@code {on, ready, buildGateway, volume, builder}}
+   * (qits-3005: the option, whether the mirror is healthy under the build that binds the build
+   * network's gateway, that gateway, the image cache volume, whether the builder's toml lists the
+   * cache), {@code routing} {@code unreachable}
+   * while the mirror is healthy and the last probe from the lease network failed. Always ok: the mirror is an optimisation, and
+   * a failed check would quarantine the target out of the very leases it serves.
+   */
   // --- the builder's node cache (qits-3005) ------------------------------------------------------
 
   /**
@@ -1223,28 +1652,11 @@ final class NodeMirrorPlane {
         now.buildGateway(), config.registryUrl(), config.imageMirrorUrl());
   }
 
-  // --- reporting ----------------------------------------------------------------------------------
-
-  /**
-   * The {@code nodeMirror} health check's data — read-only, one inspect: {@code {option, options,
-   * container, state, health, stamp, configuredStamp, gateway, buildGateway, imagesVolume, routing,
-   * resets}}, {@code option} whether the container is wanted (either option on), {@code options}
-   * each option ({@code {"git": b, "images": b}}, qits-3005), {@code buildGateway} the build
-   * network's gateway the image cache binds (null while images is off), {@code resets} the reset
-   * generations applied ({@code {"git": n, "images": n}}, qits-3021/qits-3005), {@code routing}
-   * {@code unreachable}
-   * while the mirror is healthy and the last probe from the lease network failed. Always ok: the mirror is an optimisation, and
-   * a failed check would quarantine the target out of the very leases it serves.
-   */
   Map<String, Object> report(NodeMirror config) {
     Mirror seen = mirror();
     Map<String, Object> data = new LinkedHashMap<>();
     NodeMirror wanted = config == null ? NodeMirror.OFF : config;
-    data.put("option", wanted.on());
-    Map<String, Object> options = new LinkedHashMap<>();
-    options.put("git", wanted.git());
-    options.put("images", wanted.images());
-    data.put("options", options);
+    data.put("option", wanted.git());
     data.put("container", container);
     data.put("state", seen.state());
     data.put("health", seen.health());
@@ -1252,19 +1664,45 @@ final class NodeMirrorPlane {
     Desired last = built;
     data.put("configuredStamp", last == null ? null : last.stamp());
     data.put("gateway", last == null ? null : last.gateway());
-    data.put("buildGateway", last == null ? null : last.buildGateway());
-    data.put("imagesVolume", imagesVolume);
     String routed = written;
     data.put(
         "routing",
         routed == null
             ? "unwritten"
-            : !routed.isEmpty() ? "mirror" : unreachable ? "unreachable" : "githost");
-    NodeMirrorResets resets = applied();
-    Map<String, Object> generations = new LinkedHashMap<>();
-    generations.put("git", resets.git());
-    generations.put("images", resets.images());
-    data.put("resets", generations);
+            : !routed.isEmpty() ? "mirror" : gitReach.unreachable ? "unreachable" : "githost");
+    Map<String, Object> artifacts = new LinkedHashMap<>();
+    artifacts.put("on", wanted.artifacts());
+    String key = last == null ? null : last.stamp() + "@" + last.gateway();
+    artifacts.put(
+        "ready",
+        wanted.artifacts()
+            && seen.healthy()
+            && last != null
+            && last.stamp().equals(seen.stamp())
+            && key.equals(artifactsReach.reachedFor));
+    String artifactsRouted = writtenArtifacts;
+    artifacts.put("routed", artifactsRouted != null && !artifactsRouted.isEmpty());
+    artifacts.put("ciRouted", !ciArtifacts.isEmpty());
+    data.put("artifacts", artifacts);
+    Map<String, Object> images = new LinkedHashMap<>();
+    images.put("on", wanted.images());
+    // the mirror's health check is its /ready, every part that is on: healthy is images ready
+    images.put(
+        "ready",
+        wanted.images()
+            && seen.healthy()
+            && last != null
+            && last.buildGateway() != null
+            && last.stamp().equals(seen.stamp()));
+    images.put("buildGateway", last == null ? null : last.buildGateway());
+    images.put("volume", imagesVolume);
+    images.put("builder", nodeCache(wanted) != null);
+    data.put("images", images);
+    Map<String, Object> resets = new LinkedHashMap<>();
+    resets.put("git", applied().git());
+    resets.put("artifacts", applied().artifacts());
+    resets.put("images", applied().images());
+    data.put("resets", resets);
     return data;
   }
 

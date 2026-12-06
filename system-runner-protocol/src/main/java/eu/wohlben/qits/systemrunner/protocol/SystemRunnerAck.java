@@ -17,10 +17,11 @@ import java.util.Map;
  * off ({@link #nodeMirrorOrOff()}). A host puts it in with the four-argument constructor; the
  * three-argument one leaves it out, spelling the {@code Ack} exactly as before.
  *
- * <p>The image option (qits-3005) extends both objects in place, additively too: {@code
- * nodeMirror.images} with its {@code registryUrl} and {@code imageMirrorUrl}, and {@code
- * nodeMirrorResets.images}; each absent key reads as off or 0 ({@link NodeMirror}, {@link
- * NodeMirrorResets}).
+ * <p>The artifacts (qits-3004) and image (qits-3005) options extend both objects in place,
+ * additively too: {@code nodeMirror.artifacts} with {@code mirrorUrl} and {@code nodeMirror.images}
+ * with {@code imageMirrorUrl}, which share {@code registryUrl}, and {@code
+ * nodeMirrorResets.artifacts} and {@code .images}; each absent key reads as off, null or 0 ({@link
+ * NodeMirror}, {@link NodeMirrorResets}).
  *
  * <p>{@code nodeMirrorResets} is strictly additive the same way: a host puts it in with the
  * five-argument constructor once a reset was ever asked, and an {@code Ack} without it reads as

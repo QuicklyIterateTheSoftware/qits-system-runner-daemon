@@ -1213,11 +1213,11 @@ class EstateReconcileTest {
         items.contains(
             new TeardownItem(TeardownItem.Type.CONTAINER, "qits-system-runner-mirror-r1")),
         "the node mirror (qits-3003): " + items);
-    // qits-3003: the mirror's state, the image cache (qits-3005) and the git routing volume go
-    // last, after every container
+    // qits-3003: the mirror's state and the git routing volume go last, after every container
     assertEquals(
         List.of(
             new TeardownItem(TeardownItem.Type.VOLUME, "qits-system-runner-mirror-state-r1"),
+            new TeardownItem(TeardownItem.Type.VOLUME, "qits-system-runner-mirror-artifacts-r1"),
             new TeardownItem(TeardownItem.Type.VOLUME, "qits-system-runner-mirror-images-r1"),
             new TeardownItem(TeardownItem.Type.VOLUME, NODE_GIT)),
         items.subList(leaseNet + 1, items.size()));
@@ -1281,7 +1281,8 @@ class EstateReconcileTest {
       throws Exception {
     String mirror = "qits-system-runner-mirror-r1";
     NodeMirror images =
-        NodeMirror.on(
+        new NodeMirror(
+            false,
             false,
             true,
             REGISTRY + "qits-mirror-node:2026.1206.1",
@@ -1292,11 +1293,13 @@ class EstateReconcileTest {
             null,
             null,
             "https://registry.qits.example.eu",
+            null,
             "https://mirror.qits.example.eu");
     Map<String, String> mirrors = Map.of("docker.io", "mirror.qits.example.eu/hub");
     SystemRunnerAck withImages =
         new SystemRunnerAck(ACK.slotImages(), ACK.probeImage(), mirrors, images);
     docker.answerFor("inspect", mirror, 1, "", "Error: No such object: " + mirror);
+    docker.answerFor("network-inspect", LEASE_NET, 0, "172.30.0.1 \n", "");
     docker.answerFor("network-inspect", BUILD_NET, 0, "172.31.0.1 \n", "");
     host.script =
         (h, message) -> {

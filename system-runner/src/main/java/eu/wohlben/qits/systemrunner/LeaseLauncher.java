@@ -136,12 +136,15 @@ final class LeaseLauncher {
   private final LeaseNetwork leaseNetwork;
   private final ClaudeFirstRun firstRun;
   private final Supplier<String> probeImage;
+  private final Supplier<Map<String, String>> nodeArtifacts;
 
   /**
    * @param leaseNetwork the network WORKSPACE, DESK and AGENT leases run on (qits-2269)
    * @param firstRun the login probe's: the same volume, container name and deadline, one run at a
    *     time with the probe's own
    * @param probeImage the latest {@code Ack.probeImage}, null when the host named none
+   * @param nodeArtifacts the node mirror's artifacts values a CI lease created now gets in place of
+   *     its spec's (qits-3004, {@link NodeMirrorPlane#ciArtifacts()}); empty while not routed
    */
   LeaseLauncher(
       RunnerIdentity identity,
@@ -155,7 +158,8 @@ final class LeaseLauncher {
       NodeTunnel nodeTunnel,
       LeaseNetwork leaseNetwork,
       ClaudeFirstRun firstRun,
-      Supplier<String> probeImage) {
+      Supplier<String> probeImage,
+      Supplier<Map<String, String>> nodeArtifacts) {
     this.identity = identity;
     this.docker = docker;
     this.names = names;
@@ -168,6 +172,7 @@ final class LeaseLauncher {
     this.leaseNetwork = leaseNetwork;
     this.firstRun = firstRun;
     this.probeImage = probeImage;
+    this.nodeArtifacts = nodeArtifacts;
   }
 
   /**
@@ -383,7 +388,12 @@ final class LeaseLauncher {
     try {
       container =
           policy.containerSpec(
-              name, entry.spec(), volumes.mounts(workVolume), build, leaseNetwork.name());
+              name,
+              entry.spec(),
+              volumes.mounts(workVolume),
+              build,
+              leaseNetwork.name(),
+              policy.buildNetwork ? nodeArtifacts.get() : Map.of());
     } catch (IllegalArgumentException | IllegalStateException refused) {
       return failed(leaseId, "the lease spec was refused: " + refused.getMessage());
     }
