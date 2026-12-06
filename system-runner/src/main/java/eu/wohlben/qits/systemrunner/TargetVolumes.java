@@ -33,11 +33,13 @@ import java.util.Optional;
  *       {@code qits.system.runner.work-key=<workKey>}, kept when its lease ends — it is the work —
  *       and removed only on an {@code estate.purges} entry or with the runner at decommission;
  *   <li>the <b>CI caches</b> ({@code /cache/git}, {@code /caches/m2}, {@code /caches/pnpm}, {@code
- *       /caches/ci-daemon} of a CI lease): {@code qits-system-runner-ci-git-<id8>}, {@code
- *       qits-system-runner-ci-m2-<id8>}, {@code qits-system-runner-ci-pnpm-<id8>}, {@code
- *       qits-system-runner-ci-daemon-<id8>} (the per-version qits-ci-daemon binary qits-ci's lease
- *       bootstrap caches there, qits-1809), always the runner's own, created labelled on the first
- *       CI lease and never mounted into a WORKSPACE, DESK or AGENT lease;
+ *       /caches/ci-daemon}, {@code /caches/go/pkg/mod} of a CI lease): {@code
+ *       qits-system-runner-ci-git-<id8>}, {@code qits-system-runner-ci-m2-<id8>}, {@code
+ *       qits-system-runner-ci-pnpm-<id8>}, {@code qits-system-runner-ci-daemon-<id8>} (the
+ *       per-version qits-ci-daemon binary qits-ci's lease bootstrap caches there, qits-1809), {@code
+ *       qits-system-runner-ci-gomod-<id8>} (the Go module cache, {@code GOMODCACHE}, qits-3297; the
+ *       build cache {@code GOCACHE} gets no volume), always the runner's own, created labelled on
+ *       the first CI lease and never mounted into a WORKSPACE, DESK or AGENT lease;
  *   <li>the <b>git routing volume</b> ({@code /run/qits-node} of a WORKSPACE, DESK or AGENT lease,
  *       qits-3003): {@code qits-system-runner-node-git-<id8>}, always the runner's own, holding the
  *       {@code gitconfig} {@link NodeMirrorPlane} keeps; never mounted into a CI lease.
@@ -56,6 +58,7 @@ final class TargetVolumes {
   static final String CI_M2 = "ci-m2";
   static final String CI_PNPM = "ci-pnpm";
   static final String CI_DAEMON = "ci-daemon";
+  static final String CI_GOMOD = "ci-gomod";
 
   /** The label a work volume's key rides under: {@code qits.system.runner.work-key}. */
   static final String WORK_KEY_LABEL_SUFFIX = "work-key";
@@ -113,9 +116,17 @@ final class TargetVolumes {
     return identity.nodeVolume(targetId, CI_DAEMON);
   }
 
+  /**
+   * CI's Go module cache ({@code GOMODCACHE}): {@code qits-system-runner-ci-gomod-<id8>} — shared
+   * across runs and projects, as {@code go.sum} verifies every module read from it (qits-3297).
+   */
+  String ciGoMod() {
+    return identity.nodeVolume(targetId, CI_GOMOD);
+  }
+
   /** The CI caches, made labelled on a CI lease's start. */
   List<String> ciCaches() {
-    return List.of(ciGit(), ciM2(), ciPnpm(), ciDaemon());
+    return List.of(ciGit(), ciM2(), ciPnpm(), ciDaemon(), ciGoMod());
   }
 
   /**
@@ -133,7 +144,16 @@ final class TargetVolumes {
   /** Every volume a lease of any type may mount, as {@link SlotPolicy.Mounts}. */
   SlotPolicy.Mounts mounts(String workVolume) {
     return new SlotPolicy.Mounts(
-        workVolume, credential(), m2(), pnpm(), ciGit(), ciM2(), ciPnpm(), ciDaemon(), nodeGit());
+        workVolume,
+        credential(),
+        m2(),
+        pnpm(),
+        ciGit(),
+        ciM2(),
+        ciPnpm(),
+        ciDaemon(),
+        nodeGit(),
+        ciGoMod());
   }
 
   /** {@code qits-system-runner-work-<workKey>-<id8>}. */
@@ -198,6 +218,10 @@ final class TargetVolumes {
    * the upgraded runner read each CI container still running as carrying other volumes, stop it and
    * start it again — killing every run in flight at the upgrade. A lease without the mount fetches
    * its daemon into {@code /tmp}, as before.
+   *
+   * <p>{@code ciGoMod()} (qits-3297) is kept out for the same reason: a CI container still running
+   * at the upgrade keeps its run, and only a lease created after it mounts the Go module cache. A
+   * lease without the mount downloads its modules into the container filesystem, as before.
    */
   String mountsHash(SlotPolicy policy, String workVolume) {
     if (!policy.agentVolumes()) {

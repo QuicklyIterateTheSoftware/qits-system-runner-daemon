@@ -117,7 +117,7 @@ fixed in the runner (`SlotPolicy`, every cell asserted by `SlotPolicyTest`):
 | user | spec, never 0 | spec, never 0 | spec, never 0 | spec, never 0 |
 | `/claude-home` | never | credential volume, rw | credential volume, rw | credential volume, rw |
 | `/workspace` | container filesystem | work volume (`ws-<rowId>`) | work volume (`desk-<deskId>`) | work volume (`agent-<agentId>`) |
-| caches | `ci-git` → `/cache/git`, `ci-m2` → `/caches/m2`, `ci-pnpm` → `/caches/pnpm`, `ci-daemon` → `/caches/ci-daemon` | `m2` → `/caches/m2`, `pnpm` → `/caches/pnpm` | as WORKSPACE | as WORKSPACE |
+| caches | `ci-git` → `/cache/git`, `ci-m2` → `/caches/m2`, `ci-pnpm` → `/caches/pnpm`, `ci-daemon` → `/caches/ci-daemon`, `ci-gomod` → `/caches/go/pkg/mod` | `m2` → `/caches/m2`, `pnpm` → `/caches/pnpm` | as WORKSPACE | as WORKSPACE |
 | `/run/qits-node` | never | the git routing volume (`node-git`), the lease's user can read it and not write it | as WORKSPACE | as WORKSPACE |
 | networks | `bridge` + the build network, + `qits-private` where a resolver edge is visible | the lease network, + `qits-private` where a resolver edge is visible | as WORKSPACE | as WORKSPACE |
 | resolvers | the node's; the preferred resolver edge's VIP first where one is visible, else `100.96.0.1` first where the node tunnel answers — and the builder the CI lease dials gets `100.96.0.1` first too where the node tunnel answers | as CI, without the builder | as WORKSPACE | as WORKSPACE |
@@ -425,7 +425,7 @@ the running leases by their label.
 | the first-run keys | container `qits-system-runner-first-run-<id8>` (`--rm`) | none — the reconcile removes owner-labelled containers; a teardown item |
 | a sign-in | container `qits-system-runner-sign-in-<harness>-<id8>` (`--rm -i`) | none, likewise |
 
-| the CI caches | `qits-system-runner-ci-git-<id8>`, `qits-system-runner-ci-m2-<id8>`, `qits-system-runner-ci-pnpm-<id8>`, `qits-system-runner-ci-daemon-<id8>` (the per-version qits-ci-daemon binary qits-ci's lease bootstrap caches there, qits-1809), created on the first CI lease, never mounted into a WORKSPACE, DESK or AGENT lease | `qits.system.runner=<id>` |
+| the CI caches | `qits-system-runner-ci-git-<id8>`, `qits-system-runner-ci-m2-<id8>`, `qits-system-runner-ci-pnpm-<id8>`, `qits-system-runner-ci-daemon-<id8>` (the per-version qits-ci-daemon binary qits-ci's lease bootstrap caches there, qits-1809), `qits-system-runner-ci-gomod-<id8>` (the Go module cache, `GOMODCACHE`, shared across runs and projects because `go.sum` verifies every module; `GOCACHE` at `/caches/go/build` gets no volume and stays per run, qits-3297), created on the first CI lease, never mounted into a WORKSPACE, DESK or AGENT lease | `qits.system.runner=<id>` |
 | the builder | container `qits-system-runner-buildkitd-<id8>` (`--privileged`, `--restart unless-stopped`, `--memory` `_BUILDER_CONCURRENT_BUILDS` × 8 GiB), on the build network | `qits.system.runner.buildkitd=<stamp>` — **not** the owner label, which the reconcile removes by |
 | the build network | bridge `qits-system-runner-build-<id8>` | `qits.system.runner=<id>` |
 | the lease network | bridge `qits-system-runner-leases-<id8>` (`enable_icc=false`), every WORKSPACE, DESK and AGENT lease's at `docker create`; a teardown item, after every container | `qits.system.runner=<id>` |

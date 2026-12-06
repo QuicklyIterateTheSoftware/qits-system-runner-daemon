@@ -27,7 +27,7 @@ import java.util.Set;
  *   /workspace        container filesystem            work volume              work volume           work volume
  *   work volume       none                            ws-<rowId>               desk-<deskId>         agent-<agentId>
  *   caches            ci-git, ci-m2, ci-pnpm,         m2, pnpm                 m2, pnpm              m2, pnpm
- *                     ci-daemon
+ *                     ci-daemon, ci-gomod
  *   /run/qits-node    never                           node-git volume          node-git volume       node-git volume
  *   networks          bridge + the build network      the lease network        the lease network     the lease network
  *                     + qits-private (*)              + qits-private (*)       + qits-private (*)    + qits-private (*)
@@ -92,7 +92,7 @@ enum SlotPolicy {
       true,
       false,
       false,
-      List.of(Cache.CI_GIT, Cache.CI_M2, Cache.CI_PNPM, Cache.CI_DAEMON),
+      List.of(Cache.CI_GIT, Cache.CI_M2, Cache.CI_PNPM, Cache.CI_DAEMON, Cache.CI_GOMOD),
       true,
       true,
       true,
@@ -196,7 +196,16 @@ enum SlotPolicy {
      * bootstrap caches the per-version daemon binary here instead of fetching it on every lease
      * (qits-1809); the ci-slot image already has a build-owned {@code /caches/ci-daemon} directory.
      */
-    CI_DAEMON("/caches/ci-daemon");
+    CI_DAEMON("/caches/ci-daemon"),
+    /**
+     * CI's Go module cache ({@code GOMODCACHE}): {@code qits-system-runner-ci-gomod-<id8>}. Shared
+     * across runs and projects like the maven cache, because {@code go.sum} verifies every module a
+     * build reads from it, so a second Go run downloads no module it already has (qits-3297); the
+     * ci-slot image owns {@code /caches/go/pkg/mod} as {@code build}. {@code GOCACHE} ({@code
+     * /caches/go/build}) deliberately gets no volume and stays per run: build outputs are not
+     * verified, so a shared one would let one run's poisoned output into another's build.
+     */
+    CI_GOMOD("/caches/go/pkg/mod");
 
     final String target;
 
@@ -211,7 +220,8 @@ enum SlotPolicy {
    * A type never mounts the others' — CI never the credential volume, the agent caches or a work
    * volume, and WORKSPACE, DESK and AGENT never a CI cache — whatever this record carries. {@code
    * nodeGit} (qits-3003) is the node's git routing volume, which WORKSPACE, DESK and AGENT mount at
-   * {@value #NODE_GIT_TARGET} and CI never; null mounts nothing there.
+   * {@value #NODE_GIT_TARGET} and CI never; null mounts nothing there. {@code ciGoMod} (qits-3297)
+   * is CI's Go module cache, appended last so the constructors before it keep their meaning.
    */
   record Mounts(
       String workVolume,
@@ -222,11 +232,12 @@ enum SlotPolicy {
       String ciM2,
       String ciPnpm,
       String ciDaemon,
-      String nodeGit) {
+      String nodeGit,
+      String ciGoMod) {
 
     /** The agent types' volumes alone. */
     Mounts(String workVolume, String credential, String m2, String pnpm) {
-      this(workVolume, credential, m2, pnpm, null, null, null, null, null);
+      this(workVolume, credential, m2, pnpm, null, null, null, null, null, null);
     }
 
     /** Every volume but the routing volume, as before qits-3003. */
@@ -239,7 +250,7 @@ enum SlotPolicy {
         String ciM2,
         String ciPnpm,
         String ciDaemon) {
-      this(workVolume, credential, m2, pnpm, ciGit, ciM2, ciPnpm, ciDaemon, null);
+      this(workVolume, credential, m2, pnpm, ciGit, ciM2, ciPnpm, ciDaemon, null, null);
     }
   }
 
@@ -427,7 +438,7 @@ enum SlotPolicy {
       b.shared(mounts.credential(), CLAUDE_HOME);
     }
     for (Cache cache : caches) {
-      b.shared(
+      String volume =
           switch (cache) {
             case M2 -> mounts.m2();
             case PNPM -> mounts.pnpm();
@@ -435,8 +446,12 @@ enum SlotPolicy {
             case CI_M2 -> mounts.ciM2();
             case CI_PNPM -> mounts.ciPnpm();
             case CI_DAEMON -> mounts.ciDaemon();
-          },
-          cache.target);
+            case CI_GOMOD -> mounts.ciGoMod();
+          };
+      if (volume != null) {
+        // A Mounts from a constructor older than a cache (ciGoMod, qits-3297) mounts nothing there.
+        b.shared(volume, cache.target);
+      }
     }
     if (nodeGit && mounts.nodeGit() != null) {
       // qits-3003: the node's git routing. The driver's ContainerSpec has no read-only mount; the
