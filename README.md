@@ -547,7 +547,7 @@ mirror's `/ready`) **and** a probe from the lease network reached it, it holds
     [url "https://githost.qits.<domain>/"]
     	pushInsteadOf = https://githost.qits.<domain>/
 
-so clones and fetches go to the mirror, and the runner never redirects a push (qits-3220). Git
+so clones and fetches go to the mirror, and the runner never redirects a push. Git
 applies `insteadOf` to pushes too, so the base's host root gets an identity `pushInsteadOf`: a
 push keeps its URL. That root is shorter than any `<base>/git/` push rule a container sets itself,
 and git takes the longest matching prefix, so a container's own rule wins and a container without

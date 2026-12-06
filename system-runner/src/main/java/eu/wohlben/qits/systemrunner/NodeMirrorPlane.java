@@ -85,7 +85,7 @@ import org.jboss.logging.Logger;
  * qits-system-runner-node-git-<id8>}, which every WORKSPACE, DESK and AGENT lease mounts at {@code
  * /run/qits-node} ({@link SlotPolicy}) and the workspace image's {@code /etc/qits-gitconfig}
  * includes. It holds {@link #routing(String, String)} — reads through {@code
- * http://<gateway>:47380/git/}, pushes where the container points them (qits-3220) — only while the option is on, the mirror
+ * http://<gateway>:47380/git/}, pushes where the container points them — only while the option is on, the mirror
  * container's own health check says {@code healthy} <b>and</b> a probe from the lease network
  * reached it ({@link #reachable}: a {@code docker run --rm --network <lease network>} of the
  * runner's own image, busybox {@code wget} of {@code /ready}, kept per stamp and gateway and asked
@@ -800,13 +800,16 @@ final class NodeMirrorPlane {
 
   /**
    * The routing file's content for a githost git base: fetches and clones through the mirror,
-   * pushes never redirected (qits-3220).
+   * pushes never redirected.
    *
-   * <p>Git applies {@code insteadOf} to pushes too, so without a push rule a push would go to the
-   * read-only mirror. The base's scheme and host root therefore gets an identity {@code
-   * pushInsteadOf}: a push keeps the URL it has. The root is shorter than any {@code <base>/git/}
-   * push rule a container sets itself, and git takes the longest matching prefix, so a container's
-   * own rule wins, while a container without one pushes to its origin.
+   * <p>Git applies {@code insteadOf} to pushes too, so without a push rule every push from a
+   * container on a mirrored node would be rewritten to the read-only node mirror and fail. The
+   * base's scheme and host root therefore gets an identity {@code pushInsteadOf}: a push keeps
+   * the URL it has. That holds regardless of how many githosts exist (qits-3300): the mirror
+   * still redirects fetches and clones on its own, so a push still needs this rule to stay on
+   * its own URL. The root is shorter than any {@code <base>/git/} push rule a container sets
+   * itself, and git takes the longest matching prefix, so a container's own rule wins, while a
+   * container without one pushes to its origin.
    */
   static String routing(String gateway, String githostUrl) {
     String root = root(githostUrl);
