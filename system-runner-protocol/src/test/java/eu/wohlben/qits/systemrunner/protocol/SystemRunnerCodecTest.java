@@ -369,6 +369,56 @@ class SystemRunnerCodecTest {
     assertThrows(IllegalArgumentException.class, () -> NodeMirror.of(Map.of("git", "true")));
   }
 
+  // --- the node mirror's resets (qits-3021) -------------------------------------------------------
+
+  @Test
+  void aResetGenerationRoundTripsThroughTheAckWhetherTheMirrorIsOnOrOff() {
+    SystemRunnerAck off =
+        new SystemRunnerAck(
+            SlotImages.NONE, null, null, NodeMirror.OFF, new NodeMirrorResets(3));
+    Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), off.extensions()));
+    assertEquals(Map.of("git", 3L), ackWire.get("nodeMirrorResets"));
+    SystemRunnerAck decoded = SystemRunnerAck.of((Ack) CODEC.decode(ackWire));
+    assertEquals(new NodeMirrorResets(3), decoded.nodeMirrorResets());
+    assertEquals(NodeMirror.OFF, decoded.nodeMirrorOrOff());
+    assertTrue(
+        Json.write(ackWire).contains("\"nodeMirror\":{\"git\":false},\"nodeMirrorResets\":{\"git\":3}"),
+        Json.write(ackWire));
+
+    SystemRunnerAck on =
+        new SystemRunnerAck(SlotImages.NONE, null, null, MIRROR_ON, new NodeMirrorResets(7));
+    assertEquals(
+        new NodeMirrorResets(7),
+        SystemRunnerAck.of((Ack) CODEC.decode(CODEC.encode(new Ack(1, 4, List.of(), on.extensions()))))
+            .nodeMirrorResets());
+  }
+
+  @Test
+  void anAckWithoutResetsReadsAsNoneAndIsSpelledAsBefore() {
+    SystemRunnerAck old = SystemRunnerAck.of(new Ack(1, 4));
+    assertNull(old.nodeMirrorResets());
+    assertEquals(NodeMirrorResets.NONE, old.nodeMirrorResetsOrNone());
+    assertFalse(
+        new SystemRunnerAck(SlotImages.NONE, null, null, MIRROR_ON)
+            .extensions()
+            .containsKey("nodeMirrorResets"),
+        "the four-argument Ack is spelled as before");
+    assertFalse(
+        new SystemRunnerAck(SlotImages.NONE, null, null, MIRROR_ON, null)
+            .extensions()
+            .containsKey("nodeMirrorResets"));
+  }
+
+  @Test
+  void aResetGenerationIsAWholeNonNegativeNumberAndAnAbsentOptionIsZero() {
+    assertEquals(NodeMirrorResets.NONE, NodeMirrorResets.of(Map.of()));
+    assertEquals(new NodeMirrorResets(2), NodeMirrorResets.of(Map.of("git", 2)));
+    assertEquals(new NodeMirrorResets(2), NodeMirrorResets.of(Map.of("git", 2.0d)));
+    assertThrows(IllegalArgumentException.class, () -> NodeMirrorResets.of(Map.of("git", "2")));
+    assertThrows(IllegalArgumentException.class, () -> NodeMirrorResets.of(Map.of("git", 2.5d)));
+    assertThrows(IllegalArgumentException.class, () -> NodeMirrorResets.of(Map.of("git", -1)));
+  }
+
   @Test
   void aNodeMirrorNeverPrintsItsClientSecret() {
     String printed = MIRROR_ON.toString() + new SystemRunnerAck(null, null, null, MIRROR_ON);

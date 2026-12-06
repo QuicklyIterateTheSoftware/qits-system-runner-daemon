@@ -13,7 +13,14 @@ import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
 import eu.wohlben.qits.runner.toolkit.SelfContainer;
 import eu.wohlben.qits.runner.toolkit.TeardownItem;
 import eu.wohlben.qits.systemrunner.protocol.NodeMirror;
+import eu.wohlben.qits.systemrunner.protocol.NodeMirrorResets;
+import io.vertx.core.json.JsonObject;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
@@ -43,7 +50,8 @@ import org.jboss.logging.Logger;
  *       mirror resolves with the host's resolver, and nothing off the node can reach it unless the
  *       node routes to that bridge;
  *   <li>state volume {@code qits-system-runner-mirror-state-<id8>} at {@value #DATA_DIR}, which
- *       outlives every replacement and the option going off — only the decommission removes it;
+ *       outlives every replacement and the option going off — only a reset (below) and the
+ *       decommission remove it;
  *   <li>ownership is the stamp label {@code qits.system.runner.mirror}, never the owner label,
  *       which the toolkit's reconcile removes every non-lease container by. The stamp hashes the
  *       image, the environment — the client secret only as its own SHA-256, so the label never
@@ -54,6 +62,24 @@ import org.jboss.logging.Logger;
  *
  * <p>Off ({@code git: false}, or an {@code Ack} without the key) stops and removes the container;
  * the state volume stays, so turning the option on again does not clone the estate again.
+ *
+ * <p><b>A reset</b> (qits-3021) drops that cache on demand, whether the option is on or off: to
+ * free the disk after turning it off, or to make a broken or stale cache clone afresh. It is pulled,
+ * not pushed — the node may be offline when it is asked — so the {@code Ack}'s {@code
+ * nodeMirrorResets.git} carries a generation the host raises on each ask, and the plane resets when
+ * it sees one newer than the one it last applied. In order, each step only after the one before it
+ * succeeded: the routing file is emptied (so every lease reads from githost before the mirror goes
+ * away), the mirror container is stopped and removed, the state volume is removed (absent counts as
+ * removed), and the generation is recorded. Anything that fails records nothing and is tried again
+ * at the next look; a container of somebody else's under the name refuses the reset the same way.
+ * The ordinary reconcile follows at once: with the option on it creates a fresh state volume and
+ * container, which clones from nothing, and the routing comes back only once that mirror is healthy
+ * and reachable — the state before a first start. The routing volume is never removed: running
+ * leases mount it. What was applied is kept in {@value #RESETS_FILE} in the runner's own state
+ * directory, never in the volume it deletes, so a restart, an upgrade or a reinstall does not reset
+ * again; an absent record is generation 0, so a reset asked before the runner understood resets is
+ * applied once it does, and a record that cannot be read counts as 0 too — a rebuilt cache is
+ * cheaper than a reset that never happens.
  *
  * <p><b>The routing file</b> is {@code gitconfig} in the node volume {@code
  * qits-system-runner-node-git-<id8>}, which every WORKSPACE, DESK and AGENT lease mounts at {@code
@@ -95,6 +121,9 @@ final class NodeMirrorPlane {
 
   /** The reachability probe's purpose: a {@code --rm} container on the lease network. */
   static final String PROBE = "mirror-probe";
+
+  /** What the runner last reset, in its state directory: {@code {"git": <generation>}}. */
+  static final String RESETS_FILE = "node-mirror-resets.json";
 
   /** The port the mirror listens on, at the lease network's gateway address. */
   static final int PORT = 47380;
@@ -225,12 +254,22 @@ final class NodeMirrorPlane {
   /** The last foreign container warned of. */
   private boolean foreignWarned;
 
+  /** {@code <stateDir>/}{@value #RESETS_FILE}. */
+  private final Path resetsFile;
+
+  /** The reset generations applied; null until read from {@link #resetsFile}. */
+  private volatile NodeMirrorResets applied;
+
+  /** The reset generation last warned of as not done, so each is warned of once. */
+  private long resetWarned;
+
   /**
    * @param helperImage the image the routing file's writer runs: the runner's own ({@link
    *     #ownImage}) in production — always on the node, and it has a shell
    * @param pull the runner's own registry pull ({@code RunnerSession#registry()}, the one a lease's
    *     image comes through): empty on success, else docker's words. The mirror's image lives in the
    *     platform registry, which refuses an anonymous pull (qits-3003 verification)
+   * @param stateDir the runner's own state directory, where {@value #RESETS_FILE} is kept
    */
   NodeMirrorPlane(
       RunnerIdentity identity,
@@ -238,8 +277,10 @@ final class NodeMirrorPlane {
       RunnerDocker docker,
       LeaseNetwork leaseNetwork,
       Supplier<Optional<String>> helperImage,
-      Function<String, Optional<String>> pull) {
+      Function<String, Optional<String>> pull,
+      Path stateDir) {
     this.identity = identity;
+    this.resetsFile = stateDir.resolve(RESETS_FILE);
     this.pull = pull;
     this.targetId = targetId;
     this.docker = docker;
@@ -314,7 +355,20 @@ final class NodeMirrorPlane {
    * Never throws.
    */
   synchronized void converge(NodeMirror config) {
+    converge(config, null);
+  }
+
+  /**
+   * {@link #converge(NodeMirror)}, a reset {@code resets} asks for first ({@code null}: none asked).
+   * Never throws.
+   */
+  synchronized void converge(NodeMirror config, NodeMirrorResets resets) {
     NodeMirror wanted = config == null ? NodeMirror.OFF : config;
+    try {
+      reset(resets == null ? NodeMirrorResets.NONE : resets);
+    } catch (RuntimeException e) {
+      LOG.warnf("system-runner could not reset its node mirror: %s", e.getMessage());
+    }
     try {
       reconcile(wanted);
     } catch (RuntimeException e) {
@@ -324,6 +378,125 @@ final class NodeMirrorPlane {
       route(wanted);
     } catch (RuntimeException e) {
       LOG.warnf("system-runner could not write its node's git routing: %s", e.getMessage());
+    }
+  }
+
+  // --- the reset (qits-3021) ---------------------------------------------------------------------
+
+  /** The reset generations applied so far, read once from {@link #resetsFile}. */
+  NodeMirrorResets applied() {
+    NodeMirrorResets known = applied;
+    if (known == null) {
+      known = readApplied();
+      applied = known;
+    }
+    return known;
+  }
+
+  private NodeMirrorResets readApplied() {
+    if (!Files.exists(resetsFile)) {
+      return NodeMirrorResets.NONE;
+    }
+    try {
+      return NodeMirrorResets.of(
+          new JsonObject(Files.readString(resetsFile, StandardCharsets.UTF_8)).getMap());
+    } catch (IOException | RuntimeException e) {
+      LOG.warnf(
+          "system-runner cannot read %s, so it counts no node mirror reset as applied: %s",
+          resetsFile,
+          e.getMessage());
+      return NodeMirrorResets.NONE;
+    }
+  }
+
+  /** Each option {@code asked} resets whose generation is newer than the one applied. */
+  private void reset(NodeMirrorResets asked) {
+    long done = applied().git();
+    if (asked.git() <= done) {
+      return;
+    }
+    LOG.infof(
+        "system-runner resets its node git mirror: generation %d asked, %d applied",
+        asked.git(),
+        done);
+    Optional<String> notDone = resetGit();
+    if (notDone.isPresent()) {
+      if (resetWarned != asked.git()) {
+        resetWarned = asked.git();
+        LOG.warnf(
+            "system-runner could not reset its node git mirror yet (generation %d), it tries again"
+                + " at the next look: %s",
+            asked.git(),
+            notDone.get());
+      }
+      return;
+    }
+    NodeMirrorResets now = new NodeMirrorResets(asked.git());
+    Optional<String> unrecorded = record(now);
+    applied = now;
+    built = null;
+    reachedFor = null;
+    unreachable = false;
+    if (unrecorded.isPresent()) {
+      LOG.warnf(
+          "system-runner reset its node git mirror (generation %d) but could not record it, so a"
+              + " restart resets it once more: %s",
+          asked.git(),
+          unrecorded.get());
+      return;
+    }
+    LOG.infof(
+        "system-runner reset its node git mirror (generation %d): %s and %s are gone",
+        asked.git(),
+        container,
+        stateVolume);
+  }
+
+  /**
+   * The routing emptied, the mirror container gone, the state volume gone: empty when all three
+   * are done, else what stopped it.
+   */
+  private Optional<String> resetGit() {
+    Mirror seen = mirror();
+    if (seen.presence() == BuildPlane.Presence.UNKNOWN) {
+      return Optional.of("docker did not say whether " + container + " exists: " + seen.detail());
+    }
+    if (seen.presence() == BuildPlane.Presence.FOREIGN) {
+      return Optional.of("a container named " + container + " is not this runner's node mirror");
+    }
+    // Without an image of its own the runner never wrote the routing, so there is none to empty.
+    if (!"".equals(written) && helperImage.get().isPresent()) {
+      Optional<String> notRouted = write("");
+      if (notRouted.isPresent()) {
+        return Optional.of("the routing could not be sent back to githost: " + notRouted.get());
+      }
+    }
+    if (seen.presence() == BuildPlane.Presence.PRESENT && !remove()) {
+      return Optional.of(container + " could not be removed");
+    }
+    RunnerDocker.Result gone = docker.run(DockerArgv.volumeRm(docker.binary(), stateVolume));
+    if (!gone.ok() && !TargetVolumes.absent(gone.detail())) {
+      return Optional.of(stateVolume + " could not be removed: " + gone.detail());
+    }
+    return Optional.empty();
+  }
+
+  /** {@code resets} written to {@link #resetsFile} whole: a temp file moved over it. */
+  private Optional<String> record(NodeMirrorResets resets) {
+    String text = new JsonObject(resets.toWire()).encode() + "\n";
+    Path temp = resetsFile.resolveSibling(RESETS_FILE + ".tmp");
+    try {
+      Files.createDirectories(resetsFile.getParent());
+      Files.writeString(temp, text, StandardCharsets.UTF_8);
+      try {
+        Files.move(
+            temp, resetsFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      } catch (AtomicMoveNotSupportedException e) {
+        Files.move(temp, resetsFile, StandardCopyOption.REPLACE_EXISTING);
+      }
+      return Optional.empty();
+    } catch (IOException e) {
+      return Optional.of("cannot write " + resetsFile + ": " + e.getMessage());
     }
   }
 
@@ -741,10 +914,18 @@ final class NodeMirrorPlane {
     if (content.equals(written)) {
       return;
     }
-    Optional<String> image = helperImage.get();
-    if (image.isEmpty()) {
+    if (helperImage.get().isEmpty()) {
       LOG.debugf("system-runner writes no git routing: it has no image of its own to write with");
       return;
+    }
+    write(content).ifPresent(LOG::warn);
+  }
+
+  /** {@code content} written to the routing file: empty when it was, else why not. */
+  private Optional<String> write(String content) {
+    Optional<String> image = helperImage.get();
+    if (image.isEmpty()) {
+      return Optional.of("the runner has no image of its own to write it with");
     }
     RunnerDocker.Result volume =
         docker.run(
@@ -754,8 +935,8 @@ final class NodeMirrorPlane {
                 new VolumeSpec(nodeGitVolume),
                 Map.of(identity.ownerLabel(), targetId)));
     if (!volume.ok()) {
-      LOG.warnf("system-runner could not create %s: %s", nodeGitVolume, volume.detail());
-      return;
+      return Optional.of(
+          "system-runner could not create " + nodeGitVolume + ": " + volume.detail());
     }
     RunnerDocker.Result wrote = docker.run(writerArgv(image.get(), content));
     if (!wrote.ok() && String.valueOf(wrote.detail()).contains("is already in use")) {
@@ -764,12 +945,13 @@ final class NodeMirrorPlane {
       wrote = docker.run(writerArgv(image.get(), content));
     }
     if (!wrote.ok()) {
-      LOG.warnf(
-          "system-runner could not write %s/%s: %s",
-          nodeGitVolume,
-          FILE,
-          LeaseLauncher.brief(wrote.detail()));
-      return;
+      return Optional.of(
+          "system-runner could not write "
+              + nodeGitVolume
+              + "/"
+              + FILE
+              + ": "
+              + LeaseLauncher.brief(wrote.detail()));
     }
     String before = written;
     written = content;
@@ -782,6 +964,7 @@ final class NodeMirrorPlane {
           "system-runner routes its leases' git reads to the node mirror: %s",
           content.lines().findFirst().orElse(""));
     }
+    return Optional.empty();
   }
 
   /**
@@ -805,7 +988,8 @@ final class NodeMirrorPlane {
 
   /**
    * The {@code nodeMirror} health check's data — read-only, one inspect: {@code {option, container,
-   * state, health, stamp, configuredStamp, gateway, routing}}, {@code routing} {@code unreachable}
+   * state, health, stamp, configuredStamp, gateway, routing, resets}}, {@code resets} the reset
+   * generations applied ({@code {"git": n}}, qits-3021), {@code routing} {@code unreachable}
    * while the mirror is healthy and the last probe from the lease network failed. Always ok: the mirror is an optimisation, and
    * a failed check would quarantine the target out of the very leases it serves.
    */
@@ -827,6 +1011,7 @@ final class NodeMirrorPlane {
         routed == null
             ? "unwritten"
             : !routed.isEmpty() ? "mirror" : unreachable ? "unreachable" : "githost");
+    data.put("resets", applied().toWire());
     return data;
   }
 

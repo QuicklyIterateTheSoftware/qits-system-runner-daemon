@@ -42,6 +42,7 @@ import eu.wohlben.qits.systemrunner.protocol.LoginPresence;
 import eu.wohlben.qits.systemrunner.protocol.LoginState;
 import eu.wohlben.qits.systemrunner.protocol.NodeMemory;
 import eu.wohlben.qits.systemrunner.protocol.NodeMirror;
+import eu.wohlben.qits.systemrunner.protocol.NodeMirrorResets;
 import eu.wohlben.qits.systemrunner.protocol.SignIn;
 import eu.wohlben.qits.systemrunner.protocol.SignInProgress;
 import eu.wohlben.qits.systemrunner.protocol.SignInState;
@@ -1265,6 +1266,37 @@ class EstateReconcileTest {
                     ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), NodeMirror.OFF)
                 .extensions()));
     awaitTrue(() -> has(docker.calls(), List.of("rm", "-f", mirror)));
+  }
+
+  /**
+   * qits-3021: an {@code Ack} whose {@code nodeMirrorResets} names a newer generation resets the
+   * node mirror — off here, so the state volume goes and nothing comes back — and a re-ack of the
+   * same generation does not reset again.
+   */
+  @Test
+  void anAckCarryingANewerResetGenerationRemovesTheMirrorStateVolume() throws Exception {
+    String mirror = "qits-system-runner-mirror-r1";
+    String state = "qits-system-runner-mirror-state-r1";
+    docker.volume(state, Map.of("qits.system.runner.mirror", "state"));
+    docker.answerFor("inspect", mirror, 1, "", "Error: No such object: " + mirror);
+    SystemRunnerAck reset =
+        new SystemRunnerAck(
+            ACK.slotImages(),
+            ACK.probeImage(),
+            ACK.registryMirrors(),
+            NodeMirror.OFF,
+            new NodeMirrorResets(2));
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, reset.extensions()));
+            h.send(new Estate(List.of(), List.of()));
+          }
+        };
+    start();
+
+    awaitTrue(() -> !docker.volumes().containsKey(state));
+    awaitTrue(() -> new NodeMirrorResets(2).equals(domain.nodeMirror().applied()));
   }
 
   @Test

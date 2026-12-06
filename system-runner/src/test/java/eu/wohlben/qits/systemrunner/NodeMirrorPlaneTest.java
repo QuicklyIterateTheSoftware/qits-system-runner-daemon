@@ -11,6 +11,7 @@ import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
 import eu.wohlben.qits.runner.toolkit.TeardownItem;
 import eu.wohlben.qits.runner.toolkit.testing.FakeDocker;
 import eu.wohlben.qits.systemrunner.protocol.NodeMirror;
+import eu.wohlben.qits.systemrunner.protocol.NodeMirrorResets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -99,7 +100,8 @@ class NodeMirrorPlaneTest {
         image -> {
           pulled.add(image);
           return pullAnswer;
-        });
+        },
+        dir.resolve("runner-state"));
   }
 
   @Test
@@ -396,6 +398,139 @@ class NodeMirrorPlaneTest {
     assertTrue(docker.calls("rm").isEmpty());
     assertTrue(docker.calls("stop").isEmpty());
     assertEquals("", plane.written(), "written once at the start, empty");
+  }
+
+  // --- the reset (qits-3021) ---------------------------------------------------------------------
+
+  private static final NodeMirrorResets RESET_1 = new NodeMirrorResets(1);
+
+  private Path resetsFile() {
+    return dir.resolve("runner-state").resolve(NodeMirrorPlane.RESETS_FILE);
+  }
+
+  @Test
+  void aResetWithTheOptionOffRemovesTheStateVolumeKeepsTheRoutingVolumeAndIsRecorded()
+      throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    docker.volume(NODE_GIT, Map.of("qits.system.runner", TARGET));
+    mirrorAbsent();
+
+    plane.converge(NodeMirror.OFF, RESET_1);
+
+    assertFalse(docker.volumes().containsKey(STATE), "the cache is gone");
+    assertTrue(docker.volumes().containsKey(NODE_GIT), "running leases mount the routing volume");
+    assertTrue(docker.calls("create").isEmpty(), "off: nothing comes back");
+    assertEquals("", plane.written(), "leases clone from githost");
+    assertEquals("{\"git\":1}\n", Files.readString(resetsFile()));
+    assertEquals(RESET_1, plane.applied());
+    assertEquals(
+        Map.of("git", 1L), TargetHealthChecks.nodeMirror(plane, NodeMirror.OFF).data().get("resets"));
+
+    int calls = docker.calls().size();
+    plane.converge(NodeMirror.OFF, RESET_1);
+    assertFalse(
+        docker.calls().subList(calls, docker.calls().size()).stream()
+            .anyMatch(c -> c.contains("volume") && c.contains("rm")),
+        "an applied generation is not applied again");
+  }
+
+  @Test
+  void aResetWithTheOptionOnEmptiesTheRoutingFirstThenRemovesMirrorAndVolumeAndClonesAfresh()
+      throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    docker.volume(NODE_GIT, Map.of("qits.system.runner", TARGET));
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written());
+    // the mirror the reset finds: gone stale (the fake answers one inspect for every look, so the
+    // stale stamp is what the reconcile after the reset sees too, and replaces)
+    mirrorIs("0123456789abcdef", "running", "healthy");
+    int before = docker.calls().size();
+
+    plane.converge(ON, RESET_1);
+
+    List<List<String>> calls =
+        docker.calls().subList(before, docker.calls().size()).stream()
+            .map(FakeDocker::withoutConfig)
+            .toList();
+    int emptied =
+        indexOf(
+            calls,
+            c -> c.contains(NodeMirrorPlane.WRITER_ARG0)
+                && c.contains(NodeMirrorPlane.CONTENT_ENV + "="));
+    int stopped = indexOf(calls, c -> c.equals(List.of("stop", "-t", "10", MIRROR)));
+    int removed = indexOf(calls, c -> c.equals(List.of("rm", "-f", MIRROR)));
+    int volumeGone = indexOf(calls, c -> c.equals(List.of("volume", "rm", STATE)));
+    int volumeBack =
+        indexOf(calls, c -> c.size() > 1 && c.get(0).equals("volume") && c.get(1).equals("create") && c.contains(STATE));
+    int created = indexOf(calls, c -> c.getFirst().equals("create"));
+    assertTrue(emptied >= 0 && emptied < stopped, calls::toString);
+    assertTrue(stopped < removed && removed < volumeGone, calls::toString);
+    assertTrue(volumeGone < volumeBack && volumeBack < created, calls::toString);
+    assertEquals("", plane.written(), "githost until the fresh mirror is healthy and reachable");
+    assertTrue(docker.volumes().containsKey(STATE), "a fresh, empty state volume");
+    assertTrue(docker.volumes().containsKey(NODE_GIT));
+    assertEquals(RESET_1, plane.applied());
+  }
+
+  @Test
+  void aResetThatCannotRemoveTheVolumeRecordsNothingAndIsTriedAgainAtTheNextLook()
+      throws Exception {
+    mirrorAbsent();
+    docker.answerFor("volume-rm", STATE, 1, "", "Error response from daemon: remove " + STATE + ": volume is in use");
+
+    plane.converge(NodeMirror.OFF, RESET_1);
+
+    assertEquals(NodeMirrorResets.NONE, plane.applied());
+    assertFalse(Files.exists(resetsFile()));
+
+    docker.answerFor("volume-rm", STATE, 0, STATE + "\n", "");
+    plane.converge(NodeMirror.OFF, RESET_1);
+    assertEquals(RESET_1, plane.applied());
+  }
+
+  @Test
+  void aForeignContainerUnderTheNameRefusesTheResetAndIsLeftAlone() throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    docker.answerFor("inspect", MIRROR, 0, "<no value>|running|\n", "");
+
+    plane.converge(NodeMirror.OFF, RESET_1);
+
+    assertTrue(docker.calls("rm").isEmpty(), docker.calls()::toString);
+    assertTrue(docker.volumes().containsKey(STATE));
+    assertEquals(NodeMirrorResets.NONE, plane.applied());
+  }
+
+  @Test
+  void theAppliedGenerationOutlivesTheProcessAndAnAbsentOrUnreadableRecordIsZero()
+      throws Exception {
+    mirrorAbsent();
+    assertEquals(NodeMirrorResets.NONE, plane.applied(), "no record: generation 0");
+    plane.converge(NodeMirror.OFF, new NodeMirrorResets(4));
+
+    NodeMirrorPlane restarted = plane();
+    assertEquals(new NodeMirrorResets(4), restarted.applied());
+    int before = docker.calls().size();
+    restarted.converge(NodeMirror.OFF, new NodeMirrorResets(4));
+    assertFalse(
+        docker.calls().subList(before, docker.calls().size()).stream()
+            .anyMatch(c -> c.contains("volume") && c.contains("rm")),
+        "a restart does not reset again");
+
+    Files.writeString(resetsFile(), "not json");
+    assertEquals(NodeMirrorResets.NONE, plane().applied());
+  }
+
+  @Test
+  void noResetAskedTouchesNoVolume() throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    mirrorAbsent();
+
+    plane.converge(NodeMirror.OFF, null);
+    plane.converge(NodeMirror.OFF, NodeMirrorResets.NONE);
+
+    assertTrue(docker.volumes().containsKey(STATE));
+    assertFalse(Files.exists(resetsFile()));
   }
 
   // --- the routing file ---------------------------------------------------------------------------

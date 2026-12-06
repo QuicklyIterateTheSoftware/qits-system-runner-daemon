@@ -525,7 +525,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             docker,
             leaseNetwork,
             NodeMirrorPlane.ownImage(docker),
-            this::registryPull);
+            this::registryPull,
+            settings.stateDir());
     this.mirrorWork = daemonPool("system-runner-mirror", 1);
     RunnerDocker probeDocker =
         new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE);
@@ -794,8 +795,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /**
    * The node mirror and the routing file brought to the latest {@code Ack}'s {@code nodeMirror}
-   * (qits-3003), on {@link #mirrorWork}: asked by every {@code Ack} and every look. Asks while one
-   * is queued join it; nothing runs once the domain is closing or decommissioning.
+   * (qits-3003), after any reset its {@code nodeMirrorResets} asks for (qits-3021), on {@link
+   * #mirrorWork}: asked by every {@code Ack} and every look. Asks while one is queued join it;
+   * nothing runs once the domain is closing or decommissioning.
    */
   private void convergeMirror() {
     if (!mirrorQueued.compareAndSet(false, true)) {
@@ -807,7 +809,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
               () -> {
                 mirrorQueued.set(false);
                 if (!decommissioning) {
-                  mirror.converge(ack.nodeMirrorOrOff());
+                  mirror.converge(ack.nodeMirrorOrOff(), ack.nodeMirrorResets());
                 }
               });
     } catch (RejectedExecutionException closed) {

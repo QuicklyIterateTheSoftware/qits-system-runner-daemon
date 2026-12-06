@@ -431,7 +431,7 @@ the running leases by their label.
 | the lease network | bridge `qits-system-runner-leases-<id8>` (`enable_icc=false`), every WORKSPACE, DESK and AGENT lease's at `docker create`; a teardown item, after every container | `qits.system.runner=<id>` |
 | the builder's state | volume `qits-system-runner-buildkitd-state-<id8>` | `qits.system.runner.buildkitd=state` |
 | the node mirror | container `qits-system-runner-mirror-<id8>` (`--network host`, listening on the lease network's gateway at port 47380, `--restart unless-stopped`, `--memory` 512 MiB), while the `Ack`'s `nodeMirror.git` is true | `qits.system.runner.mirror=<stamp>` — **not** the owner label, as the builder |
-| the node mirror's state | volume `qits-system-runner-mirror-state-<id8>` at `/var/lib/qits-mirror-node`, kept when the option goes off | `qits.system.runner.mirror=state` |
+| the node mirror's state | volume `qits-system-runner-mirror-state-<id8>` at `/var/lib/qits-mirror-node`, kept when the option goes off; removed by a reset (qits-3021) | `qits.system.runner.mirror=state` |
 | the git routing volume | `qits-system-runner-node-git-<id8>`, created at the `Ack` with the other node volumes, holding `gitconfig`; every WORKSPACE, DESK and AGENT lease mounts it at `/run/qits-node` | `qits.system.runner=<id>` |
 | the routing file's writer | container `qits-system-runner-node-git-write-<id8>` (`--rm`, `--network none`, the runner's own image) | none — a teardown item |
 | the mirror's reachability probe | container `qits-system-runner-mirror-probe-<id8>` (`--rm`, on the lease network, the runner's own image, `wget`) | none — a teardown item |
@@ -512,7 +512,24 @@ new install line: qits-system re-sends its `Ack`, and the runner converges at on
   of them, a moved gateway included, replaces the container; the state volume rides across.
 - **Off** (`git: false`, or an `Ack` without the key — every server before qits-3003): the container
   is stopped and removed, and the state volume stays, so turning it on again does not clone the
-  estate again. Only the decommission removes the state volume and the routing volume.
+  estate again. Only a reset (below) removes the state volume, and only the decommission removes it
+  and the routing volume.
+- **A reset** (qits-3021) drops the cache on demand, the option on or off: to free the disk after
+  turning it off, or to make a broken or stale cache clone afresh. The `Ack`'s
+  `nodeMirrorResets.git` is a generation qits-system raises on each ask (`POST
+  /system/api/targets/{id}/node-mirror/reset`) and repeats in every `Ack`, so a node that was
+  offline when it was asked resets at its next one. A generation newer than the one applied, in
+  order, each step only once the one before it succeeded: the routing file is emptied (leases read
+  from githost before the mirror goes away), the container is stopped and removed, the state volume
+  is removed (absent counts), and the generation is recorded in `<stateDir>/node-mirror-resets.json`
+  (`{"git": <n>}`, a temp file moved over it) — the runner's own state volume, never the one it
+  deletes, so a restart, an upgrade or a reinstall does not reset again. A failure records nothing
+  and is tried again at the next look (one WARN per generation); so is a container of somebody
+  else's under the name. The ordinary converge follows: on, a fresh state volume and container,
+  which clone from nothing, and the routing returns once that mirror is healthy and reachable. The
+  routing volume is never removed: running leases mount it. An absent record is generation 0, so a
+  reset asked before the runner understood resets is applied once it does; an unreadable one counts
+  as 0 too, since a rebuilt cache is cheaper than a reset that never happens.
 - A container under the mirror's name without the stamp label is somebody else's and is left
   alone, on and off.
 - The `Ack`'s `githostUrl` must be an `https` URL of host, port and plain path characters — it goes
@@ -556,7 +573,8 @@ The known limits:
   so the volume is mounted read-write and the file's ownership is what keeps a lease from writing it.
 
 Health: `nodeMirror` is always ok and reports only: `data: {option, container, state, health, stamp,
-configuredStamp, gateway, routing}`, `state` one of `absent`, `starting`, `healthy`, `unhealthy`,
+configuredStamp, gateway, routing, resets}`, `resets` the generations applied (`{"git": <n>}`),
+`state` one of `absent`, `starting`, `healthy`, `unhealthy`,
 `routing` what the file was last written as (`mirror`, `githost`, `unwritten`), or `unreachable`
 while the mirror is healthy and the last probe from the lease network failed.
 
@@ -605,6 +623,7 @@ frames are this repository's (`SystemRunnerCodec`).
              slots, engineId, hostname, credentialVolume, buildkit}, heldLeases}
     ack{capabilityVersion, slots, slotImages{ci, workspace, desk, agent?}, probeImage, registryMirrors,
         nodeMirror?{git, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?, eventsUrl?, projectsUrl?},
+        nodeMirrorResets?{git},
         adoptedLeases}
     estate{leases:[{leaseId, slotType, desired, spec, specHash, workVolume, adopt{container, volume}}], purges:[name],
            warmImages:[image]}
@@ -632,7 +651,10 @@ it always was, and absent reads as null. So is the `Ack`'s `nodeMirror` (qits-30
 bump): `{"git": false}` when off, every key when on, and absent from a server before it, which the
 runner reads as off. qits-system builds it with `new SystemRunnerAck(slotImages, probeImage,
 registryMirrors, NodeMirror.on(image, clientId, clientSecret, tokenUrl, githostUrl, eventsUrl,
-projectsUrl))` or `NodeMirror.OFF`; `NodeMirror.toString()` never prints the secret.
+projectsUrl))` or `NodeMirror.OFF`; `NodeMirror.toString()` never prints the secret. The `Ack`'s
+`nodeMirrorResets` (qits-3021) is additive the same way: `{"git": <generation>}`, left out while no
+reset was ever asked, absent read as none; qits-system adds it as the fifth argument, `new
+NodeMirrorResets(generation)`.
 
 ## Layout
 

@@ -8,8 +8,8 @@ import java.util.Map;
 
 /**
  * The target runner's keys in the host's {@link Ack} — its {@link Ack#extensions()}: {@code
- * slotImages{ci, workspace, desk, agent}}, {@code probeImage}, {@code registryMirrors} and {@code
- * nodeMirror} (qits-3003). The host writes them with {@link #extensions()}, the runner reads them
+ * slotImages{ci, workspace, desk, agent}}, {@code probeImage}, {@code registryMirrors}, {@code
+ * nodeMirror} (qits-3003) and {@code nodeMirrorResets} (qits-3021). The host writes them with {@link #extensions()}, the runner reads them
  * with {@link #of(Ack)}; one spelling, here.
  *
  * <p>{@code nodeMirror} is strictly additive, no capability bump: a runner before it ignores the
@@ -17,18 +17,25 @@ import java.util.Map;
  * off ({@link #nodeMirrorOrOff()}). A host puts it in with the four-argument constructor; the
  * three-argument one leaves it out, spelling the {@code Ack} exactly as before.
  *
+ * <p>{@code nodeMirrorResets} is strictly additive the same way: a host puts it in with the
+ * five-argument constructor once a reset was ever asked, and an {@code Ack} without it reads as
+ * null, which the runner takes as no reset ({@link #nodeMirrorResetsOrNone()}).
+ *
  * @param slotImages each slot type's image prefix; never null when decoded ({@link SlotImages#NONE})
  * @param probeImage the pinned workspace image the login probe runs, or null
  * @param registryMirrors {@code from → to} registry mirrors for the build plane; null when the host
  *     sent none, which is not the same as an empty map
  * @param nodeMirror the node mirror the host wants ({@link NodeMirror#OFF} or {@link
  *     NodeMirror#on}); null when the host sent none, which means off
+ * @param nodeMirrorResets each node mirror option's reset generation ({@link NodeMirrorResets});
+ *     null when the host sent none, which means no reset was ever asked
  */
 public record SystemRunnerAck(
     SlotImages slotImages,
     String probeImage,
     Map<String, String> registryMirrors,
-    NodeMirror nodeMirror) {
+    NodeMirror nodeMirror,
+    NodeMirrorResets nodeMirrorResets) {
 
   public SystemRunnerAck {
     slotImages = slotImages == null ? SlotImages.NONE : slotImages;
@@ -37,12 +44,26 @@ public record SystemRunnerAck(
   /** Without a node mirror: the {@code Ack} as a host before qits-3003 spells it. */
   public SystemRunnerAck(
       SlotImages slotImages, String probeImage, Map<String, String> registryMirrors) {
-    this(slotImages, probeImage, registryMirrors, null);
+    this(slotImages, probeImage, registryMirrors, null, null);
+  }
+
+  /** Without a reset: the {@code Ack} as a host before qits-3021 spells it. */
+  public SystemRunnerAck(
+      SlotImages slotImages,
+      String probeImage,
+      Map<String, String> registryMirrors,
+      NodeMirror nodeMirror) {
+    this(slotImages, probeImage, registryMirrors, nodeMirror, null);
   }
 
   /** {@link #nodeMirror()}, with "the host sent none" read as {@link NodeMirror#OFF}. */
   public NodeMirror nodeMirrorOrOff() {
     return nodeMirror == null ? NodeMirror.OFF : nodeMirror;
+  }
+
+  /** {@link #nodeMirrorResets()}, with "the host sent none" read as {@link NodeMirrorResets#NONE}. */
+  public NodeMirrorResets nodeMirrorResetsOrNone() {
+    return nodeMirrorResets == null ? NodeMirrorResets.NONE : nodeMirrorResets;
   }
 
   /** The keys as the host puts them into {@code new Ack(capability, slots, adopted, extensions)}. */
@@ -64,12 +85,16 @@ public record SystemRunnerAck(
     if (nodeMirror != null) {
       map.put(Field.NODE_MIRROR, nodeMirror.toWire());
     }
+    // qits-3021, additive: absent rather than null while the host names none
+    if (nodeMirrorResets != null) {
+      map.put(Field.NODE_MIRROR_RESETS, nodeMirrorResets.toWire());
+    }
     return map;
   }
 
   /**
    * The keys out of {@code ack}; every absent one is null (or {@link SlotImages#NONE}) — {@code
-   * nodeMirror} too, which means off.
+   * nodeMirror} too, which means off, and {@code nodeMirrorResets}, which means none.
    */
   public static SystemRunnerAck of(Ack ack) {
     return of(ack.extensions());
@@ -91,10 +116,12 @@ public record SystemRunnerAck(
                 WireMaps.str(images, Field.DESK),
                 WireMaps.str(images, Field.AGENT));
     Map<String, Object> mirror = WireMaps.object(extensions, Field.NODE_MIRROR);
+    Map<String, Object> resets = WireMaps.object(extensions, Field.NODE_MIRROR_RESETS);
     return new SystemRunnerAck(
         slotImages,
         WireMaps.str(extensions, Field.PROBE_IMAGE),
         WireMaps.nullableStringMap(extensions, Field.REGISTRY_MIRRORS),
-        mirror == null ? null : NodeMirror.of(mirror));
+        mirror == null ? null : NodeMirror.of(mirror),
+        resets == null ? null : NodeMirrorResets.of(resets));
   }
 }

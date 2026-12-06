@@ -244,6 +244,9 @@ public final class SystemRunnerProtocol {
     public static final String GITHOST_URL = "githostUrl";
     public static final String EVENTS_URL = "eventsUrl";
     public static final String PROJECTS_URL = "projectsUrl";
+    // the Ack extension, qits-3021: each node mirror option's reset generation, absent while none
+    // was ever asked; its git key is GIT above
+    public static final String NODE_MIRROR_RESETS = "nodeMirrorResets";
 
     private Field() {}
   }
