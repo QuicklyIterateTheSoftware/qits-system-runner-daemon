@@ -18,8 +18,8 @@ import java.util.Set;
  * <pre>
  *   Hello{heldLeases, capabilities{…, slots, engineId, hostname, credentialVolume, buildkit}}
  *     → Ack{slots, adoptedLeases, slotImages{ci, workspace, desk}, probeImage, registryMirrors,
- *         nodeMirror?{git, image, clientId, clientSecret, tokenUrl, githostUrl, eventsUrl,
- *         projectsUrl}}
+ *         nodeMirror?{git, artifacts?, image, clientId, clientSecret, tokenUrl, githostUrl,
+ *         eventsUrl, projectsUrl, registryUrl?, mirrorUrl?}, nodeMirrorResets?{git, artifacts?}}
  *   Estate{leases[{leaseId, slotType, desired, spec, specHash, workVolume, adopt}], purges[],
  *       warmImages[]}
  *     ← Inventory{leases[{leaseId, state, specHash, exitCode, detail,
@@ -244,6 +244,11 @@ public final class SystemRunnerProtocol {
     public static final String GITHOST_URL = "githostUrl";
     public static final String EVENTS_URL = "eventsUrl";
     public static final String PROJECTS_URL = "projectsUrl";
+    // qits-3004: the node mirror's artifacts part, each key left out while false or null so an Ack
+    // before it keeps its spelling; artifacts is also nodeMirrorResets' artifacts key
+    public static final String ARTIFACTS = "artifacts";
+    public static final String REGISTRY_URL = "registryUrl";
+    public static final String MIRROR_URL = "mirrorUrl";
     // the Ack extension, qits-3021: each node mirror option's reset generation, absent while none
     // was ever asked; its git key is GIT above
     public static final String NODE_MIRROR_RESETS = "nodeMirrorResets";

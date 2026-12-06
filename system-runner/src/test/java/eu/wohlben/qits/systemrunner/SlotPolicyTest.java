@@ -120,6 +120,68 @@ class SlotPolicyTest {
     assertEquals(ContainerSpec.PullPolicy.MISSING, c.pullPolicy());
   }
 
+  /**
+   * qits-3004: the node mirror's artifacts values replace a CI spec's own artifacts variables —
+   * only those the spec sets — and no other type's environment, which reads {@code
+   * /run/qits-node/artifacts.env} itself.
+   */
+  @Test
+  void theNodesArtifactsValuesReplaceACiSpecsOwnAndNoOtherTypes() {
+    Map<String, String> platform = new LinkedHashMap<>(env());
+    platform.put("QITS_MAVEN_REPOSITORY_URL", "https://registry.qits.example.eu/artifacts/maven/maven");
+    platform.put("QITS_MAVEN_CENTRAL_URL", "https://mirror.qits.example.eu/mirror/maven/central");
+    platform.put(
+        "GOPROXY",
+        "https://registry.qits.example.eu/artifacts/go/go,"
+            + "https://mirror.qits.example.eu/mirror/go/golang,off");
+    Map<String, String> node = NodeMirrorPlane.nodeArtifacts("172.30.0.1");
+    assertEquals(NodeMirrorPlane.ARTIFACTS_VARIABLES, List.copyOf(node.keySet()));
+
+    ContainerSpec ci =
+        SlotPolicy.CI.containerSpec(
+            NAME, spec(CI_IMAGE, platform, "1001"), ALL_MOUNTS, BUILD, LEASES, node);
+    assertEquals(
+        "http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven",
+        ci.env().get("QITS_MAVEN_REPOSITORY_URL"));
+    assertEquals(
+        "http://172.30.0.1:47380/artifacts/mirror/mirror/maven/central",
+        ci.env().get("QITS_MAVEN_CENTRAL_URL"));
+    assertEquals(
+        "http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,"
+            + "http://172.30.0.1:47380/artifacts/mirror/mirror/go/golang,off",
+        ci.env().get("GOPROXY"));
+    assertFalse(ci.env().containsKey("QITS_NPM_REGISTRY_URL"), "a key the spec lacks stays out");
+    assertFalse(ci.env().containsKey("QITS_NPM_PROXY_URL"));
+    assertEquals("qits_tok_X", ci.env().get("QITS_TOKEN"), "the rest is the spec's");
+
+    assertEquals(
+        SlotPolicy.CI
+            .containerSpec(NAME, spec(CI_IMAGE, platform, "1001"), ALL_MOUNTS, BUILD, LEASES)
+            .env(),
+        SlotPolicy.CI
+            .containerSpec(
+                NAME, spec(CI_IMAGE, platform, "1001"), ALL_MOUNTS, BUILD, LEASES, Map.of())
+            .env(),
+        "not routed: the spec passes through unchanged");
+    assertEquals(
+        "https://registry.qits.example.eu/artifacts/maven/maven",
+        SlotPolicy.CI
+            .containerSpec(NAME, spec(CI_IMAGE, platform, "1001"), ALL_MOUNTS, BUILD, LEASES)
+            .env()
+            .get("QITS_MAVEN_REPOSITORY_URL"));
+
+    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+      ContainerSpec other =
+          SlotPolicy.of(type)
+              .containerSpec(
+                  NAME, spec(imageOf(type), platform, "1000"), ALL_MOUNTS, BUILD, LEASES, node);
+      assertEquals(
+          platform.get("QITS_MAVEN_REPOSITORY_URL"),
+          other.env().get("QITS_MAVEN_REPOSITORY_URL"),
+          type + " reads artifacts.env itself");
+    }
+  }
+
   @Test
   void aCiLeaseNeverMountsTheCredentialVolumeTheAgentCachesOrAWorkVolume() {
     for (SlotPolicy.Mounts mounts :

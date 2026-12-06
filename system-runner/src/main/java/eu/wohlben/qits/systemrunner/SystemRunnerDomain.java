@@ -526,7 +526,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             leaseNetwork,
             NodeMirrorPlane.ownImage(docker),
             this::registryPull,
-            settings.stateDir());
+            settings.stateDir(),
+            basePlane.names().network());
     this.mirrorWork = daemonPool("system-runner-mirror", 1);
     RunnerDocker probeDocker =
         new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE);
@@ -569,7 +570,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             nodeTunnel,
             leaseNetwork,
             loginProbe.firstRun(),
-            () -> ack.probeImage());
+            () -> ack.probeImage(),
+            mirror::ciArtifacts);
     this.nodeResolvers = new NodeResolvers(privateEdge, nodeTunnel, clock);
     this.healthChecks = new HealthChecks(docker.deadline().multipliedBy(3));
     TargetHealthChecks.registerDefaults(

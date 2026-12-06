@@ -9,6 +9,7 @@ import eu.wohlben.qits.systemrunner.protocol.SlotType;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -29,6 +30,7 @@ import java.util.Set;
  *   caches            ci-git, ci-m2, ci-pnpm,         m2, pnpm                 m2, pnpm              m2, pnpm
  *                     ci-daemon
  *   /run/qits-node    never                           node-git volume          node-git volume       node-git volume
+ *   artifacts (§)     the node's in the spec env      artifacts.env there      artifacts.env there   artifacts.env there
  *   networks          bridge + the build network      the lease network        the lease network     the lease network
  *                     + qits-private (*)              + qits-private (*)       + qits-private (*)    + qits-private (*)
  *   BUILDKIT_HOST     injected                        never                    never                 never
@@ -42,6 +44,9 @@ import java.util.Set;
  *
  *   (*) where the private edge is visible on the node's daemon, its VIP the first resolver
  *   (+) the edge's VIP first with (*); else 100.96.0.1 first where the node tunnel's DNS answers
+ *   (§) qits-3004: while the node mirror's artifacts routing is live ({@link NodeMirrorPlane}), a
+ *       CI lease created then has its spec's artifacts variables replaced by the node's; the agent
+ *       types read the node's from {@code /run/qits-node/artifacts.env} themselves
  *
  *   The lease network is the runner's own bridge {@code qits-system-runner-leases-<id8>} ({@link
  *   LeaseNetwork}, qits-2269), the network at {@code docker create}.
@@ -366,8 +371,8 @@ enum SlotPolicy {
   }
 
   /**
-   * {@link #containerSpec(String, LeaseSpec, Mounts, Build, String)} for a type without a build
-   * plane.
+   * {@link #containerSpec(String, LeaseSpec, Mounts, Build, String, Map)} for a type without a
+   * build plane.
    */
   ContainerSpec containerSpec(String name, LeaseSpec spec, Mounts mounts, String leaseNetwork) {
     return containerSpec(name, spec, mounts, null, leaseNetwork);
@@ -389,6 +394,27 @@ enum SlotPolicy {
    */
   ContainerSpec containerSpec(
       String name, LeaseSpec spec, Mounts mounts, Build build, String leaseNetwork) {
+    return containerSpec(name, spec, mounts, build, leaseNetwork, Map.of());
+  }
+
+  /**
+   * {@link #containerSpec(String, LeaseSpec, Mounts, Build, String)}, with the node mirror's
+   * artifacts values (qits-3004, {@link NodeMirrorPlane#ciArtifacts()}) in place of the spec's
+   * own for a type that builds on the build plane (CI) — only a key the spec sets, so a spec that
+   * names no {@code GOPROXY} still names none. Every other type ignores them: it reads {@code
+   * /run/qits-node/artifacts.env} itself, so its environment stays the spec's. Never part of the
+   * spec-hash or mounts label, like {@link PrivateEdge}'s additions: a running lease keeps the URLs
+   * it was created with.
+   *
+   * @param nodeArtifacts the node's values by plain variable name; empty passes the spec through
+   */
+  ContainerSpec containerSpec(
+      String name,
+      LeaseSpec spec,
+      Mounts mounts,
+      Build build,
+      String leaseNetwork,
+      Map<String, String> nodeArtifacts) {
     if (!enabled) {
       throw new IllegalStateException(SystemRunnerProtocol.CI_NOT_ENABLED);
     }
@@ -411,7 +437,14 @@ enum SlotPolicy {
                     spec.limits().pidsLimit(),
                     spec.limits().cpus(),
                     spec.limits().oomScoreAdj()));
-    spec.env().forEach(b::env);
+    spec.env()
+        .forEach(
+            (key, value) ->
+                b.env(
+                    key,
+                    buildNetwork && nodeArtifacts.containsKey(key)
+                        ? nodeArtifacts.get(key)
+                        : value));
     if (credentialHome) {
       b.env(CLAUDE_CONFIG_DIR, CLAUDE_CONFIG_DIR_VALUE);
     }

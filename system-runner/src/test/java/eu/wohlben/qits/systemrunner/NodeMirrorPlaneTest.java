@@ -39,6 +39,8 @@ class NodeMirrorPlaneTest {
   private static final String MIRROR = "qits-system-runner-mirror-r1";
   private static final String STATE = "qits-system-runner-mirror-state-r1";
   private static final String NODE_GIT = "qits-system-runner-node-git-r1";
+  private static final String ARTIFACTS_VOLUME = "qits-system-runner-mirror-artifacts-r1";
+  private static final String BUILD_NET = "qits-system-runner-build-r1";
   private static final String WRITER = "qits-system-runner-node-git-write-r1";
   private static final String PROBER = "qits-system-runner-mirror-probe-r1";
   private static final String LEASE_NET = "qits-system-runner-leases-r1";
@@ -58,7 +60,8 @@ class NodeMirrorPlaneTest {
           "https://projects.qits.example.eu");
 
   private static final String GATEWAY = "172.30.0.1";
-  private static final String READY = "http://172.30.0.1:47380/ready";
+  /** The git routing's probe: the git part's own readiness, never {@code /ready} (qits-3004). */
+  private static final String READY = "http://172.30.0.1:47380/ready/git";
 
   private static final String ROUTING =
       "[url \"http://172.30.0.1:47380/git/\"]\n"
@@ -83,6 +86,7 @@ class NodeMirrorPlaneTest {
     runnerDocker = new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(10));
     // the writer is a --rm container: answered, so the fake keeps no state of it
     docker.answerFor("run", NodeMirrorPlane.WRITER_ARG0, 0, "", "");
+    docker.answerFor("run", NodeMirrorPlane.ARTIFACTS_WRITER_ARG0, 0, "", "");
     // the lease network's inspect: present (ensure) and its gateway, one answer for both
     docker.answerFor("network-inspect", LEASE_NET, 0, GATEWAY + " \n", "");
     // the reachability probe from the lease network: reached unless a test says otherwise
@@ -101,7 +105,8 @@ class NodeMirrorPlaneTest {
           pulled.add(image);
           return pullAnswer;
         },
-        dir.resolve("runner-state"));
+        dir.resolve("runner-state"),
+        BUILD_NET);
   }
 
   @Test
@@ -424,7 +429,8 @@ class NodeMirrorPlaneTest {
     assertEquals("{\"git\":1}\n", Files.readString(resetsFile()));
     assertEquals(RESET_1, plane.applied());
     assertEquals(
-        Map.of("git", 1L), TargetHealthChecks.nodeMirror(plane, NodeMirror.OFF).data().get("resets"));
+        Map.of("git", 1L, "artifacts", 0L),
+        TargetHealthChecks.nodeMirror(plane, NodeMirror.OFF).data().get("resets"));
 
     int calls = docker.calls().size();
     plane.converge(NodeMirror.OFF, RESET_1);
@@ -669,9 +675,9 @@ class NodeMirrorPlaneTest {
     assertEquals("", plane.written(), "the old stamp is not the configured one");
 
     mirrorIs(plane.desired(ON, "172.31.0.1").stamp(), "running", "healthy");
-    docker.answerFor("run", "http://172.31.0.1:47380/ready", 0, "", "");
+    docker.answerFor("run", "http://172.31.0.1:47380/ready/git", 0, "", "");
     plane.converge(ON);
-    assertEquals(1, probesOf("http://172.31.0.1:47380/ready"), "the new gateway, probed");
+    assertEquals(1, probesOf("http://172.31.0.1:47380/ready/git"), "the new gateway, probed");
     assertTrue(plane.written().contains("http://172.31.0.1:47380/git/"), plane.written());
   }
 
@@ -737,6 +743,7 @@ class NodeMirrorPlaneTest {
     assertEquals(
         List.of(
             new TeardownItem(TeardownItem.Type.VOLUME, STATE),
+            new TeardownItem(TeardownItem.Type.VOLUME, ARTIFACTS_VOLUME),
             new TeardownItem(TeardownItem.Type.VOLUME, NODE_GIT)),
         plane.teardownVolumes());
   }
@@ -763,6 +770,362 @@ class NodeMirrorPlaneTest {
     assertFalse(String.valueOf(healthy.data()).contains(SECRET));
   }
 
+  // --- the artifacts part (qits-3004) ------------------------------------------------------------
+
+  private static final String REGISTRY_URL = "https://registry.qits.example.eu";
+  private static final String MIRROR_URL = "https://mirror.qits.example.eu";
+
+  private static final NodeMirror BOTH =
+      new NodeMirror(
+          true,
+          true,
+          IMAGE,
+          ON.clientId(),
+          SECRET,
+          ON.tokenUrl(),
+          GITHOST,
+          ON.eventsUrl(),
+          ON.projectsUrl(),
+          REGISTRY_URL,
+          MIRROR_URL);
+
+  private static final NodeMirror ARTIFACTS_ONLY =
+      new NodeMirror(
+          false,
+          true,
+          IMAGE,
+          ON.clientId(),
+          SECRET,
+          ON.tokenUrl(),
+          null,
+          null,
+          null,
+          REGISTRY_URL,
+          MIRROR_URL);
+
+  private static final String READY_ARTIFACTS = "http://172.30.0.1:47380/ready/artifacts";
+
+  private static final String ARTIFACTS_ENV =
+      "QITS_NODE_MAVEN_REPOSITORY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven\n"
+          + "QITS_NODE_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/mirror/mirror/maven/central\n"
+          + "QITS_NODE_NPM_REGISTRY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npm/\n"
+          + "QITS_NODE_NPM_PROXY_URL=http://172.30.0.1:47380/artifacts/mirror/npm/npmjs/\n"
+          + "QITS_NODE_GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,"
+          + "http://172.30.0.1:47380/artifacts/mirror/mirror/go/golang,off\n";
+
+  @Test
+  void theArtifactsFileNamesTheFiveNodeUrlsAtTheLeaseGateway() {
+    assertEquals(ARTIFACTS_ENV, NodeMirrorPlane.artifactsEnv(GATEWAY));
+    assertTrue(NodeMirrorPlane.ARTIFACTS_WRITE_SCRIPT.contains("chmod 0644 /node-git/artifacts.env.tmp"));
+    assertTrue(
+        NodeMirrorPlane.ARTIFACTS_WRITE_SCRIPT.contains(
+            "mv -f /node-git/artifacts.env.tmp /node-git/artifacts.env"));
+    assertTrue(NodeMirrorPlane.ARTIFACTS_WRITE_SCRIPT.contains("$QITS_NODE_ARTIFACTS_ENV"));
+  }
+
+  @Test
+  void bothOnCreatesOneMirrorWithBothVolumesBothFlagsAndBothUrls() throws Exception {
+    mirrorAbsent();
+
+    plane.converge(BOTH);
+
+    List<String> create = FakeDocker.withoutConfig(docker.calls("create").getFirst());
+    assertTrue(create.contains(STATE + ":/var/lib/qits-mirror-node"), create::toString);
+    assertTrue(
+        create.contains(ARTIFACTS_VOLUME + ":/var/lib/qits-mirror-node-artifacts"),
+        create::toString);
+    for (String env :
+        List.of(
+            "QITS_MIRROR_NODE_GIT=true",
+            "QITS_MIRROR_NODE_ARTIFACTS=true",
+            "QITS_MIRROR_NODE_REGISTRY_URL=" + REGISTRY_URL,
+            "QITS_MIRROR_NODE_MIRROR_URL=" + MIRROR_URL,
+            "QITS_MIRROR_NODE_ARTIFACTS_DIR=/var/lib/qits-mirror-node-artifacts",
+            "QITS_MIRROR_NODE_GITHOST_URL=" + GITHOST)) {
+      assertTrue(create.contains(env), env + " in " + create);
+    }
+    assertEquals(Map.of("qits.system.runner.mirror", "state"), docker.volumes().get(STATE));
+    assertEquals(
+        Map.of("qits.system.runner.mirror", "artifacts"), docker.volumes().get(ARTIFACTS_VOLUME));
+  }
+
+  @Test
+  void aGitOnlyMirrorCarriesNoArtifactsKeyAndNoArtifactsVolume() throws Exception {
+    mirrorAbsent();
+
+    plane.converge(ON);
+
+    List<String> create = FakeDocker.withoutConfig(docker.calls("create").getFirst());
+    assertFalse(String.join(" ", create).contains("ARTIFACTS"), create::toString);
+    assertFalse(String.join(" ", create).contains("QITS_MIRROR_NODE_GIT="), create::toString);
+    assertFalse(docker.volumes().containsKey(ARTIFACTS_VOLUME));
+  }
+
+  @Test
+  void anArtifactsOnlyMirrorMountsNoGitStateAndNeverRoutesGit() throws Exception {
+    mirrorAbsent();
+    plane.converge(ARTIFACTS_ONLY);
+    List<String> create = FakeDocker.withoutConfig(docker.calls("create").getFirst());
+    assertTrue(create.contains("QITS_MIRROR_NODE_GIT=false"), create::toString);
+    assertFalse(create.contains(STATE + ":/var/lib/qits-mirror-node"), create::toString);
+    assertFalse(String.join(" ", create).contains("GITHOST_URL"), create::toString);
+    assertFalse(docker.volumes().containsKey(STATE), "git off: no git state is made");
+
+    mirrorIs(plane.desired(ARTIFACTS_ONLY, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
+    plane.converge(ARTIFACTS_ONLY);
+
+    assertEquals("", plane.written(), "git is off: githost");
+    assertEquals(0, probesOf(READY), "the git part is never asked");
+    assertEquals(ARTIFACTS_ENV, plane.writtenArtifacts());
+    assertEquals(ARTIFACTS_ENV, lastWrittenArtifacts());
+    assertTrue(NodeMirrorPlane.refusal(ARTIFACTS_ONLY).isEmpty(), "no git address needed");
+  }
+
+  @Test
+  void bothOnAndHealthyRoutesGitArtifactsAndNewCiLeases() throws Exception {
+    mirrorIs(plane.desired(BOTH, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
+
+    plane.converge(BOTH);
+
+    assertEquals(ROUTING, plane.written());
+    assertEquals(ARTIFACTS_ENV, plane.writtenArtifacts());
+    List<String> write = FakeDocker.withoutConfig(artifactsWrites().getLast());
+    assertEquals(
+        List.of(
+            "run",
+            "--rm",
+            "--name",
+            WRITER,
+            "--network",
+            "none",
+            "-v",
+            NODE_GIT + ":/node-git",
+            "-e",
+            "QITS_NODE_ARTIFACTS_ENV=" + ARTIFACTS_ENV,
+            "--entrypoint",
+            "/bin/sh",
+            RUNNER_IMAGE,
+            "-c",
+            NodeMirrorPlane.ARTIFACTS_WRITE_SCRIPT,
+            "qits-node-artifacts-env"),
+        write);
+    assertEquals(NodeMirrorPlane.nodeArtifacts(GATEWAY), plane.ciArtifacts());
+    // the artifacts part asked from the lease network, bridge and buildkitd's build network
+    List<String> networks =
+        probes().stream()
+            .filter(c -> c.contains(READY_ARTIFACTS))
+            .map(c -> c.get(c.indexOf("--network") + 1))
+            .toList();
+    assertEquals(List.of(LEASE_NET, "bridge", BUILD_NET), networks);
+    assertEquals(1, probesOf(READY), "git asked for its own part");
+
+    Map<?, ?> artifacts =
+        (Map<?, ?>) TargetHealthChecks.nodeMirror(plane, BOTH).data().get("artifacts");
+    assertEquals(Map.of("on", true, "ready", true, "routed", true, "ciRouted", true), artifacts);
+
+    plane.converge(BOTH);
+    assertEquals(1, artifactsWrites().size(), "unchanged: not written again");
+    assertEquals(3, probesOf(READY_ARTIFACTS), "reached once per stamp and gateway");
+  }
+
+  @Test
+  void anArtifactsPartNotReadyLeavesTheArtifactsFileEmptyAndCiOnThePlatform() throws Exception {
+    mirrorIs(plane.desired(BOTH, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 1, "", "wget: server returned error: HTTP/1.1 503");
+
+    plane.converge(BOTH);
+
+    assertEquals(ROUTING, plane.written(), "the git part is ready on its own");
+    assertEquals("", plane.writtenArtifacts());
+    assertEquals(Map.of(), plane.ciArtifacts());
+    assertEquals(1, probesOf(READY_ARTIFACTS), "never asked for CI while workspaces cannot reach it");
+    Map<?, ?> artifacts =
+        (Map<?, ?>) TargetHealthChecks.nodeMirror(plane, BOTH).data().get("artifacts");
+    assertEquals(Map.of("on", true, "ready", false, "routed", false, "ciRouted", false), artifacts);
+  }
+
+  @Test
+  void anUnhealthyOrStaleMirrorRoutesNoArtifactsAndWithdrawsThemFromNewCiLeases()
+      throws Exception {
+    String stamp = plane.desired(BOTH, GATEWAY).stamp();
+    mirrorIs(stamp, "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
+    plane.converge(BOTH);
+    assertEquals(NodeMirrorPlane.nodeArtifacts(GATEWAY), plane.ciArtifacts());
+
+    mirrorIs(stamp, "running", "unhealthy");
+    plane.converge(BOTH);
+    assertEquals("", plane.writtenArtifacts());
+    assertEquals(Map.of(), plane.ciArtifacts(), "a CI lease created now reads the platform");
+
+    mirrorIs(stamp, "running", "healthy");
+    plane.converge(BOTH);
+    assertEquals(ARTIFACTS_ENV, plane.writtenArtifacts());
+    assertEquals(6, probesOf(READY_ARTIFACTS), "every network asked again after unhealthy");
+
+    mirrorIs("0123456789abcdef", "running", "healthy");
+    plane.converge(BOTH);
+    assertEquals("", plane.writtenArtifacts(), "another stamp is not the configured one");
+    assertEquals(Map.of(), plane.ciArtifacts());
+  }
+
+  @Test
+  void withoutABuildNetworkNoCiLeaseIsRouted() throws Exception {
+    NodeMirrorPlane noBuild =
+        new NodeMirrorPlane(
+            IDENTITY,
+            TARGET,
+            runnerDocker,
+            new LeaseNetwork(IDENTITY, TARGET, runnerDocker),
+            () -> Optional.of(RUNNER_IMAGE),
+            image -> Optional.empty(),
+            dir.resolve("runner-state"));
+    mirrorIs(noBuild.desired(BOTH, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
+
+    noBuild.converge(BOTH);
+
+    assertEquals(ARTIFACTS_ENV, noBuild.writtenArtifacts());
+    assertEquals(Map.of(), noBuild.ciArtifacts());
+  }
+
+  @Test
+  void turningArtifactsOffKeepsItsVolumeEmptiesItsFileAndReplacesTheMirror() throws Exception {
+    mirrorIs(plane.desired(BOTH, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
+    docker.volume(ARTIFACTS_VOLUME, Map.of("qits.system.runner.mirror", "artifacts"));
+    plane.converge(BOTH);
+    assertEquals(ARTIFACTS_ENV, plane.writtenArtifacts());
+
+    plane.converge(ON);
+
+    assertTrue(has(List.of("rm", "-f", MIRROR)), "another stamp: " + docker.calls());
+    assertEquals(1, docker.calls("create").size());
+    assertTrue(docker.volumes().containsKey(ARTIFACTS_VOLUME), "turned off, the cache stays");
+    assertEquals("", plane.writtenArtifacts());
+    assertEquals("", lastWrittenArtifacts());
+    assertEquals(Map.of(), plane.ciArtifacts());
+    assertFalse(
+        FakeDocker.withoutConfig(docker.calls("create").getFirst())
+            .contains(ARTIFACTS_VOLUME + ":/var/lib/qits-mirror-node-artifacts"),
+        "an off option's volume is not mounted");
+  }
+
+  @Test
+  void theStampMovesWithEitherOptionAndBothUrls() {
+    String both = plane.desired(BOTH, GATEWAY).stamp();
+    assertNotEquals(plane.desired(ON, GATEWAY).stamp(), both);
+    assertNotEquals(plane.desired(ARTIFACTS_ONLY, GATEWAY).stamp(), both);
+    NodeMirror otherRegistry =
+        new NodeMirror(
+            true, true, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), GITHOST, ON.eventsUrl(),
+            ON.projectsUrl(), "https://registry.qits.example.org", MIRROR_URL);
+    NodeMirror otherMirror =
+        new NodeMirror(
+            true, true, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), GITHOST, ON.eventsUrl(),
+            ON.projectsUrl(), REGISTRY_URL, "https://mirror.qits.example.org");
+    assertNotEquals(both, plane.desired(otherRegistry, GATEWAY).stamp());
+    assertNotEquals(both, plane.desired(otherMirror, GATEWAY).stamp());
+    assertEquals(both, plane.desired(BOTH, GATEWAY).stamp());
+  }
+
+  @Test
+  void anArtifactsOptionWithoutPlainHttpsBasesIsRefused() {
+    NodeMirror noRegistry =
+        new NodeMirror(
+            true, true, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), GITHOST, ON.eventsUrl(),
+            ON.projectsUrl(), null, MIRROR_URL);
+    NodeMirror hostile =
+        new NodeMirror(
+            false, true, IMAGE, ON.clientId(), SECRET, ON.tokenUrl(), null, null, null,
+            REGISTRY_URL, "https://mirror.qits.example.eu\nX=1");
+    assertTrue(NodeMirrorPlane.refusal(noRegistry).isPresent());
+    assertTrue(NodeMirrorPlane.refusal(hostile).isPresent());
+    assertTrue(NodeMirrorPlane.refusal(BOTH).isEmpty());
+  }
+
+  @Test
+  void anArtifactsResetEmptiesTheRoutingRemovesOnlyTheArtifactsVolumeAndKeepsTheGitState()
+      throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    docker.volume(ARTIFACTS_VOLUME, Map.of("qits.system.runner.mirror", "artifacts"));
+    docker.volume(NODE_GIT, Map.of("qits.system.runner", TARGET));
+    mirrorIs(plane.desired(BOTH, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
+    plane.converge(BOTH);
+    assertEquals(ARTIFACTS_ENV, plane.writtenArtifacts());
+    // what the reconcile after the reset finds: gone, so it is created afresh
+    mirrorIs("0123456789abcdef", "running", "healthy");
+    int before = docker.calls().size();
+
+    plane.converge(BOTH, new NodeMirrorResets(0, 1));
+
+    List<List<String>> calls =
+        docker.calls().subList(before, docker.calls().size()).stream()
+            .map(FakeDocker::withoutConfig)
+            .toList();
+    int emptied =
+        indexOf(
+            calls,
+            c -> c.contains(NodeMirrorPlane.ARTIFACTS_WRITER_ARG0)
+                && c.contains(NodeMirrorPlane.ARTIFACTS_CONTENT_ENV + "="));
+    int stopped = indexOf(calls, c -> c.equals(List.of("stop", "-t", "10", MIRROR)));
+    int volumeGone = indexOf(calls, c -> c.equals(List.of("volume", "rm", ARTIFACTS_VOLUME)));
+    int created = indexOf(calls, c -> c.getFirst().equals("create"));
+    assertTrue(emptied >= 0 && emptied < stopped && stopped < volumeGone, calls::toString);
+    assertTrue(volumeGone < created, calls::toString);
+    assertEquals(-1, indexOf(calls, c -> c.equals(List.of("volume", "rm", STATE))), "git kept");
+    assertEquals(-1, indexOf(calls, c -> c.equals(List.of("volume", "rm", NODE_GIT))));
+    assertTrue(docker.volumes().containsKey(STATE), "the git mirror keeps its clones");
+    assertTrue(docker.volumes().containsKey(NODE_GIT), "running leases mount the routing volume");
+    assertTrue(docker.volumes().containsKey(ARTIFACTS_VOLUME), "a fresh, empty artifacts volume");
+    assertEquals(new NodeMirrorResets(0, 1), plane.applied());
+    assertEquals("{\"git\":0,\"artifacts\":1}\n", Files.readString(resetsFile()));
+    assertEquals("", plane.writtenArtifacts(), "the platform until the fresh mirror is ready");
+    assertEquals(Map.of(), plane.ciArtifacts());
+    assertEquals(
+        Map.of("git", 0L, "artifacts", 1L),
+        TargetHealthChecks.nodeMirror(plane, BOTH).data().get("resets"));
+
+    int again = docker.calls().size();
+    plane.converge(BOTH, new NodeMirrorResets(0, 1));
+    assertFalse(
+        docker.calls().subList(again, docker.calls().size()).stream()
+            .anyMatch(c -> c.contains("volume") && c.contains("rm")),
+        "an applied generation is not applied again");
+  }
+
+  @Test
+  void aGitResetNeverTouchesTheArtifactsVolumeAndKeepsTheArtifactsGeneration() throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    docker.volume(ARTIFACTS_VOLUME, Map.of("qits.system.runner.mirror", "artifacts"));
+    mirrorAbsent();
+    plane.converge(NodeMirror.OFF, new NodeMirrorResets(0, 2));
+    assertFalse(docker.volumes().containsKey(ARTIFACTS_VOLUME));
+    docker.volume(ARTIFACTS_VOLUME, Map.of("qits.system.runner.mirror", "artifacts"));
+
+    plane.converge(NodeMirror.OFF, new NodeMirrorResets(1, 2));
+
+    assertFalse(docker.volumes().containsKey(STATE), "the git cache is gone");
+    assertTrue(docker.volumes().containsKey(ARTIFACTS_VOLUME), "the artifacts cache is not");
+    assertEquals(new NodeMirrorResets(1, 2), plane.applied());
+    assertEquals(new NodeMirrorResets(1, 2), plane().applied(), "both kept across a restart");
+  }
+
+  @Test
+  void anArtifactsResetThatCannotRemoveTheVolumeRecordsNothing() throws Exception {
+    mirrorAbsent();
+    docker.answerFor(
+        "volume-rm", ARTIFACTS_VOLUME, 1, "", "Error response from daemon: volume is in use");
+
+    plane.converge(NodeMirror.OFF, new NodeMirrorResets(0, 1));
+
+    assertEquals(NodeMirrorResets.NONE, plane.applied());
+    assertFalse(Files.exists(resetsFile()));
+  }
+
   // --- helpers ------------------------------------------------------------------------------------
 
   private List<List<String>> writes() {
@@ -773,6 +1136,18 @@ class NodeMirrorPlaneTest {
 
   private List<List<String>> probes() {
     return docker.calls("run").stream().filter(c -> c.contains("wget")).toList();
+  }
+
+  private List<List<String>> artifactsWrites() {
+    return docker.calls("run").stream()
+        .filter(c -> c.contains(NodeMirrorPlane.ARTIFACTS_WRITER_ARG0))
+        .toList();
+  }
+
+  private String lastWrittenArtifacts() {
+    List<String> write = artifactsWrites().getLast();
+    String env = write.get(write.indexOf("-e") + 1);
+    return env.substring((NodeMirrorPlane.ARTIFACTS_CONTENT_ENV + "=").length());
   }
 
   private long probesOf(String url) {

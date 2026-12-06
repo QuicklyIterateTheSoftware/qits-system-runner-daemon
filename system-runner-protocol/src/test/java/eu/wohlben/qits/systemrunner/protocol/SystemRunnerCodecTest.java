@@ -369,6 +369,89 @@ class SystemRunnerCodecTest {
     assertThrows(IllegalArgumentException.class, () -> NodeMirror.of(Map.of("git", "true")));
   }
 
+  // --- the node mirror's artifacts option (qits-3004) ---------------------------------------------
+
+  private static final NodeMirror BOTH_ON =
+      new NodeMirror(
+          true,
+          true,
+          MIRROR_ON.image(),
+          MIRROR_ON.clientId(),
+          MIRROR_ON.clientSecret(),
+          MIRROR_ON.tokenUrl(),
+          MIRROR_ON.githostUrl(),
+          MIRROR_ON.eventsUrl(),
+          MIRROR_ON.projectsUrl(),
+          "https://registry.qits.example.eu",
+          "https://mirror.qits.example.eu");
+
+  @Test
+  void bothOptionsOnRoundTripWithTheNewKeysInTheirPlace() {
+    SystemRunnerAck ext = new SystemRunnerAck(SlotImages.NONE, null, null, BOTH_ON);
+    Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), ext.extensions()));
+
+    assertEquals(ext, SystemRunnerAck.of((Ack) CODEC.decode(ackWire)));
+    assertTrue(
+        Json.write(ackWire)
+            .contains(
+                "\"nodeMirror\":{\"git\":true,\"artifacts\":true,"
+                    + "\"image\":\"registry.qits.example.eu/qits/qits-mirror-node:2026.1202.1\","
+                    + "\"clientId\":\"node-mirror-client\",\"clientSecret\":\"s3cr3t-value\","
+                    + "\"tokenUrl\":\"https://idp.qits.example.eu/idp/token\","
+                    + "\"githostUrl\":\"https://githost.qits.example.eu/git\","
+                    + "\"eventsUrl\":\"https://events.qits.example.eu\","
+                    + "\"projectsUrl\":\"https://projects.qits.example.eu\","
+                    + "\"registryUrl\":\"https://registry.qits.example.eu\","
+                    + "\"mirrorUrl\":\"https://mirror.qits.example.eu\"}"),
+        Json.write(ackWire));
+  }
+
+  @Test
+  void anArtifactsOnlyMirrorIsSentWholeWithGitFalseAndReadsBackAsIs() {
+    NodeMirror artifactsOnly =
+        new NodeMirror(
+            false,
+            true,
+            BOTH_ON.image(),
+            BOTH_ON.clientId(),
+            BOTH_ON.clientSecret(),
+            BOTH_ON.tokenUrl(),
+            null,
+            null,
+            null,
+            BOTH_ON.registryUrl(),
+            BOTH_ON.mirrorUrl());
+    Map<String, Object> wire = artifactsOnly.toWire();
+    assertEquals(false, wire.get("git"));
+    assertEquals(true, wire.get("artifacts"));
+    assertEquals("https://registry.qits.example.eu", wire.get("registryUrl"));
+    SystemRunnerAck ext = new SystemRunnerAck(SlotImages.NONE, null, null, artifactsOnly);
+    SystemRunnerAck decoded =
+        SystemRunnerAck.of(
+            (Ack) CODEC.decode(CODEC.encode(new Ack(1, 4, List.of(), ext.extensions()))));
+    assertEquals(artifactsOnly, decoded.nodeMirror());
+    assertTrue(decoded.nodeMirror().any());
+    assertFalse(decoded.nodeMirror().git());
+  }
+
+  @Test
+  void aGitOnlyMirrorKeepsItsSpellingAndAMissingArtifactsKeyReadsAsFalse() {
+    assertFalse(MIRROR_ON.toWire().containsKey("artifacts"), "false is left out");
+    assertFalse(MIRROR_ON.toWire().containsKey("registryUrl"), "null is left out");
+    assertFalse(MIRROR_ON.toWire().containsKey("mirrorUrl"));
+    NodeMirror decoded = NodeMirror.of(MIRROR_ON.toWire());
+    assertFalse(decoded.artifacts());
+    assertEquals(MIRROR_ON, decoded);
+    // both off is {"git": false} alone, whatever else the object held
+    Map<String, Object> stray = new LinkedHashMap<>(BOTH_ON.toWire());
+    stray.put("git", false);
+    stray.put("artifacts", false);
+    assertEquals(NodeMirror.OFF, NodeMirror.of(stray));
+    assertEquals(Map.of("git", false), NodeMirror.OFF.toWire());
+    assertThrows(
+        IllegalArgumentException.class, () -> NodeMirror.of(Map.of("artifacts", "true")));
+  }
+
   // --- the node mirror's resets (qits-3021) -------------------------------------------------------
 
   @Test
@@ -420,12 +503,35 @@ class SystemRunnerCodecTest {
   }
 
   @Test
+  void anArtifactsResetGenerationRoundTripsAndIsLeftOutAtZero() {
+    assertEquals(Map.of("git", 3L), new NodeMirrorResets(3, 0).toWire());
+    assertEquals(new NodeMirrorResets(3), new NodeMirrorResets(3, 0));
+    SystemRunnerAck both =
+        new SystemRunnerAck(SlotImages.NONE, null, null, BOTH_ON, new NodeMirrorResets(3, 5));
+    Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), both.extensions()));
+    assertTrue(
+        Json.write(ackWire).contains("\"nodeMirrorResets\":{\"git\":3,\"artifacts\":5}"),
+        Json.write(ackWire));
+    assertEquals(
+        new NodeMirrorResets(3, 5),
+        SystemRunnerAck.of((Ack) CODEC.decode(ackWire)).nodeMirrorResets());
+    assertEquals(new NodeMirrorResets(0, 2), NodeMirrorResets.of(Map.of("artifacts", 2)));
+    assertThrows(
+        IllegalArgumentException.class, () -> NodeMirrorResets.of(Map.of("artifacts", -1)));
+    assertThrows(
+        IllegalArgumentException.class, () -> NodeMirrorResets.of(Map.of("artifacts", 1.5d)));
+  }
+
+  @Test
   void aNodeMirrorNeverPrintsItsClientSecret() {
     String printed = MIRROR_ON.toString() + new SystemRunnerAck(null, null, null, MIRROR_ON);
     assertFalse(printed.contains("s3cr3t-value"), printed);
     assertTrue(printed.contains("clientSecret=***"), printed);
     assertTrue(printed.contains("node-mirror-client"), printed);
     assertTrue(NodeMirror.OFF.toString().contains("clientSecret=null"));
+    String both = BOTH_ON.toString();
+    assertFalse(both.contains("s3cr3t-value"), both);
+    assertTrue(both.contains("artifacts=true"), both);
   }
 
   @Test

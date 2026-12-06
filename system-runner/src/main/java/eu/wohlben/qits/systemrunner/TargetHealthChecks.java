@@ -57,7 +57,9 @@ import org.jboss.logging.Logger;
  *       unhealthy} ({@code unknown}/{@code foreign} when docker cannot say or the name is taken),
  *       {@code routing} what the git routing file was last written as: {@code mirror}, {@code
  *       githost}, {@code unreachable} (healthy, but the probe from the lease network failed) or
- *       {@code unwritten}. Read-only, and <b>always ok</b>: a mirror that is down sends
+ *       {@code unwritten}; {@code artifacts: {on, ready, routed, ciRouted}} the artifacts part
+ *       (qits-3004) and {@code resets: {git, artifacts}} the reset generations applied
+ *       (qits-3021, qits-3004). Read-only, and <b>always ok</b>: a mirror that is down sends
  *       the leases back to githost, which is no reason to quarantine the target.
  * </ol>
  *
@@ -186,8 +188,19 @@ final class TargetHealthChecks {
             + " "
             + data.get("state")
             + ", git routed to "
-            + data.get("routing"),
+            + data.get("routing")
+            + artifacts(data.get("artifacts")),
         data);
+  }
+
+  /** {@code , artifacts on, routed (CI too)} — or nothing while the artifacts option is off. */
+  private static String artifacts(Object data) {
+    if (!(data instanceof Map<?, ?> artifacts) || !Boolean.TRUE.equals(artifacts.get("on"))) {
+      return "";
+    }
+    return ", artifacts "
+        + (Boolean.TRUE.equals(artifacts.get("routed")) ? "routed to the mirror" : "not routed")
+        + (Boolean.TRUE.equals(artifacts.get("ciRouted")) ? " (CI too)" : "");
   }
 
   static RunnerHealthCheck.Result login(LoginState last) {

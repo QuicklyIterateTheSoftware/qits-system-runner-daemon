@@ -1217,6 +1217,7 @@ class EstateReconcileTest {
     assertEquals(
         List.of(
             new TeardownItem(TeardownItem.Type.VOLUME, "qits-system-runner-mirror-state-r1"),
+            new TeardownItem(TeardownItem.Type.VOLUME, "qits-system-runner-mirror-artifacts-r1"),
             new TeardownItem(TeardownItem.Type.VOLUME, NODE_GIT)),
         items.subList(leaseNet + 1, items.size()));
   }
