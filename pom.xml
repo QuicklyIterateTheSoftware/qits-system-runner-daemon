@@ -52,9 +52,13 @@
              lands only at this version (qits-1163) — newer than the one qits-runner-toolkit-contracts
              brings transitively. Pinned here, overriding the kit's, and added as an explicit test
              dependency in system-runner so this version wins resolution; moved by the maintenance
-             bump like any other released pin. qits-system-service, the register host, records no
-             golden masters yet: its pin joins here when it does. -->
+             bump like any other released pin. -->
         <qits.observability-golden-masters.version>2026.1126.34016</qits.observability-golden-masters.version>
+
+        <!-- qits-system-service, the register host: its recordings of the register door's states
+             "an unregistered runner" and "a registered runner", which ToolkitPactTest pacts the
+             toolkit's register call against. -->
+        <qits.system-golden-masters.version>2026.1205.213811</qits.system-golden-masters.version>
 
         <!-- qits-egress's recordings of its Claude credential doors (qits-2665): the states "a claude
              credential is held" and "no claude credential is held", which EgressCredentialPactTest
@@ -137,6 +141,12 @@
                 <groupId>eu.wohlben.qits</groupId>
                 <artifactId>qits-egress-golden-masters</artifactId>
                 <version>${qits.egress-golden-masters.version}</version>
+                <scope>test</scope>
+            </dependency>
+            <dependency>
+                <groupId>eu.wohlben.qits</groupId>
+                <artifactId>qits-system-golden-masters</artifactId>
+                <version>${qits.system-golden-masters.version}</version>
                 <scope>test</scope>
             </dependency>
         </dependencies>

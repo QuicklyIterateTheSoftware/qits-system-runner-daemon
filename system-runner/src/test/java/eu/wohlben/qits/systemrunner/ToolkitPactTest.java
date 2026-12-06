@@ -11,9 +11,8 @@ import org.junit.jupiter.api.TestFactory;
  * consumer pacts (qits-1163): the token mint at qits-idp, the log export to qits-observability and
  * the register door at qits-system-service, each through the real toolkit classes. Writes {@code
  * pacts/qits-system-runner-daemon_qits-runner-javalib_<provider>.json} under {@code
- * -Dgolden.update=true}; a provider whose states are not recorded yet is skipped, naming them —
- * qits-system-service's register door ({@link #SYSTEM}, {@code registerTarget}) until its golden
- * masters are published and pinned here.
+ * -Dgolden.update=true}. qits-system-service's register door ({@link #SYSTEM}, {@code
+ * registerTarget}) is pacted against its golden masters, pinned in the root pom.
  */
 class ToolkitPactTest {
 

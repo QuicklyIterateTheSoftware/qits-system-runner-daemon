@@ -22,9 +22,9 @@ artifacts:
 
 # THE CONSUMER PACTS (qits-1163): the REST calls qits-runner-toolkit makes on this daemon's behalf,
 # pacted as this daemon's own by ToolkitPactTest through eu.wohlben.qits:qits-runner-toolkit-contracts
-# and kept flat in `pacts/` as qits-system-runner-daemon_qits-runner-javalib_<provider>.json. Only
-# providers with a committed file are declared: qits-system-service (register, operation
-# `registerTarget`) joins once its recordings reach golden masters pinned here. The runner's own
+# and kept flat in `pacts/` as qits-system-runner-daemon_qits-runner-javalib_<provider>.json, one per
+# provider: qits-idp-service (token), qits-observability-service (log export) and
+# qits-system-service (register, operation `registerTarget`). The runner's own
 # calls are pacted too: qits-egress's Claude credential doors (qits-2665, EgressCredentialPactTest),
 # as the two-part qits-system-runner-daemon_qits-egress-service.json. The platform packs
 # each file as eu.wohlben.qits:qits-system-runner-daemon-pacts-<provider> and publishes it only when
@@ -35,6 +35,7 @@ contracts:
     qits-idp-service: { packages: [maven] }
     qits-observability-service: { packages: [maven] }
     qits-egress-service: { packages: [maven] }
+    qits-system-service: { packages: [maven] }
 
 # AN IMAGE AND A JAR FROM ONE TREE, WHICH NO ARCHETYPE PUBLISHES — qits-projects-desk-runner-daemon's
 # shape: `daemon` names the family (the repository is a daemon, a static musl binary), and both

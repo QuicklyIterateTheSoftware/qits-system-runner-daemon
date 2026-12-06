@@ -1,0 +1,235 @@
+{
+  "consumer": {
+    "name": "qits-system-runner-daemon"
+  },
+  "interactions": [
+    {
+      "comments": {
+        "references": {
+          "qits-call": {
+            "app": "qits-system-service",
+            "operationId": "registerTarget"
+          },
+          "qits-trigger": {
+            "app": "qits-system-runner-daemon",
+            "event": "the runner's start",
+            "kind": "event"
+          },
+          "qits-via": {
+            "artifact": "eu.wohlben.qits:qits-runner-toolkit",
+            "repository": "qits-runner-javalib",
+            "version": "2026.1206.80042"
+          }
+        }
+      },
+      "description": "the runner's start: registerTarget",
+      "key": "fe6dcec1",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "a registered runner",
+          "params": {
+            "authorization": "Bearer qits_tok_contract-registration",
+            "runnerId": "00000000-0000-4000-8000-000000000001"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "capabilities": {
+              "arch": "amd64",
+              "docker": true,
+              "labels": {},
+              "os": "linux"
+            }
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "header": {
+            "Authorization": {
+              "dataType": "RAW",
+              "expression": "${authorization}",
+              "type": "ProviderState"
+            }
+          },
+          "path": {
+            "dataType": "RAW",
+            "expression": "/system/api/targets/${runnerId}/register",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Authorization": [
+            "Bearer qits_tok_contract-registration"
+          ],
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/system/api/targets/00000000-0000-4000-8000-000000000001/register"
+      },
+      "response": {
+        "status": 409
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "comments": {
+        "references": {
+          "qits-call": {
+            "app": "qits-system-service",
+            "operationId": "registerTarget"
+          },
+          "qits-trigger": {
+            "app": "qits-system-runner-daemon",
+            "event": "the runner's start",
+            "kind": "event"
+          },
+          "qits-via": {
+            "artifact": "eu.wohlben.qits:qits-runner-toolkit",
+            "repository": "qits-runner-javalib",
+            "version": "2026.1206.80042"
+          }
+        }
+      },
+      "description": "the runner's start: registerTarget",
+      "key": "3e5c490e",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "an unregistered runner",
+          "params": {
+            "authorization": "Bearer qits_tok_contract-registration",
+            "runnerId": "00000000-0000-4000-8000-000000000001"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "capabilities": {
+              "arch": "amd64",
+              "docker": true,
+              "labels": {},
+              "os": "linux"
+            }
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "header": {
+            "Authorization": {
+              "dataType": "RAW",
+              "expression": "${authorization}",
+              "type": "ProviderState"
+            }
+          },
+          "path": {
+            "dataType": "RAW",
+            "expression": "/system/api/targets/${runnerId}/register",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Authorization": [
+            "Bearer qits_tok_contract-registration"
+          ],
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/system/api/targets/00000000-0000-4000-8000-000000000001/register"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "audience": "qits-platform",
+            "clientId": "target-runner-client-1",
+            "secret": "target-runner-s3cr3t-1",
+            "socketUrl": "wss://system.qits.wohlben.eu/system/targets/socket",
+            "tokenUrl": "https://idp.qits.wohlben.eu/idp/token"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.audience": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.clientId": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.secret": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.socketUrl": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.tokenUrl": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          },
+          "header": {
+            "Content-Type": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "application/json.*"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    }
+  ],
+  "metadata": {
+    "pactSpecification": {
+      "version": "4.0"
+    },
+    "plugins": []
+  },
+  "provider": {
+    "name": "qits-system-service"
+  }
+}

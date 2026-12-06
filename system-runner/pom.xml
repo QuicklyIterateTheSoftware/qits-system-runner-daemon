@@ -66,8 +66,7 @@
         <dependency>
             <!-- qits-1163: the toolkit's token, log-export and register calls, pacted as this
                  daemon's own consumer pacts (ToolkitPactTest). Brings qits-pact-consumer and
-                 qits-idp's and qits-observability's golden masters; qits-system's register door
-                 has none recorded yet, so its rows are skipped until it does. -->
+                 qits-idp's and qits-observability's golden masters. -->
             <groupId>eu.wohlben.qits</groupId>
             <artifactId>qits-runner-toolkit-contracts</artifactId>
             <scope>test</scope>
@@ -84,6 +83,12 @@
                  (EgressCredentialPactTest). -->
             <groupId>eu.wohlben.qits</groupId>
             <artifactId>qits-egress-golden-masters</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <!-- qits-system-service's register door (ToolkitPactTest's SYSTEM rows). -->
+            <groupId>eu.wohlben.qits</groupId>
+            <artifactId>qits-system-golden-masters</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>
