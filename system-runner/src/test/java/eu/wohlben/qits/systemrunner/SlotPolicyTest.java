@@ -130,12 +130,13 @@ class SlotPolicyTest {
     Map<String, String> platform = new LinkedHashMap<>(env());
     platform.put("QITS_MAVEN_REPOSITORY_URL", "https://registry.qits.example.eu/artifacts/maven/maven");
     platform.put("QITS_MAVEN_CENTRAL_URL", "https://mirror.qits.example.eu/mirror/maven/central");
-    platform.put(
-        "GOPROXY",
+    String platformGoproxy =
         "https://registry.qits.example.eu/artifacts/go/go,"
-            + "https://mirror.qits.example.eu/mirror/go/golang,off");
+            + "https://mirror.qits.example.eu/mirror/go/golang,off";
+    platform.put("GOPROXY", platformGoproxy);
     Map<String, String> node = NodeMirrorPlane.nodeArtifacts("172.30.0.1");
     assertEquals(NodeMirrorPlane.ARTIFACTS_VARIABLES, List.copyOf(node.keySet()));
+    assertFalse(node.containsKey("GOPROXY"), "Go is not routed through the node mirror");
 
     ContainerSpec ci =
         SlotPolicy.CI.containerSpec(
@@ -147,9 +148,10 @@ class SlotPolicyTest {
         "http://172.30.0.1:47380/artifacts/mirror/mirror/maven/central",
         ci.env().get("QITS_MAVEN_CENTRAL_URL"));
     assertEquals(
-        "http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,"
-            + "http://172.30.0.1:47380/artifacts/mirror/mirror/go/golang,off",
-        ci.env().get("GOPROXY"));
+        platformGoproxy,
+        ci.env().get("GOPROXY"),
+        "GOPROXY passes through unchanged from the spec: qits-ci's goModuleOriginCheck would"
+            + " fail a plain http node value");
     assertFalse(ci.env().containsKey("QITS_NPM_REGISTRY_URL"), "a key the spec lacks stays out");
     assertFalse(ci.env().containsKey("QITS_NPM_PROXY_URL"));
     assertEquals("qits_tok_X", ci.env().get("QITS_TOKEN"), "the rest is the spec's");

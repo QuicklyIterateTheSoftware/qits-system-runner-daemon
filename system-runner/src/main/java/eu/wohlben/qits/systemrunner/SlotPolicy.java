@@ -401,10 +401,13 @@ enum SlotPolicy {
    * {@link #containerSpec(String, LeaseSpec, Mounts, Build, String)}, with the node mirror's
    * artifacts values (qits-3004, {@link NodeMirrorPlane#ciArtifacts()}) in place of the spec's
    * own for a type that builds on the build plane (CI) — only a key the spec sets, so a spec that
-   * names no {@code GOPROXY} still names none. Every other type ignores them: it reads {@code
-   * /run/qits-node/artifacts.env} itself, so its environment stays the spec's. Never part of the
-   * spec-hash or mounts label, like {@link PrivateEdge}'s additions: a running lease keeps the URLs
-   * it was created with.
+   * names no {@code QITS_NPM_PROXY_URL} still names none. {@code GOPROXY} is never among the
+   * node's values and so always passes through unchanged from the spec (qits-3004): qits-ci's
+   * {@code goModuleOriginCheck} accepts only {@code https}, {@code direct} and {@code off}
+   * entries, and the node's plain {@code http://<gw>:47380} would fail every one. Every other
+   * type ignores the node's values: it reads {@code /run/qits-node/artifacts.env} itself, so its
+   * environment stays the spec's. Never part of the spec-hash or mounts label, like {@link
+   * PrivateEdge}'s additions: a running lease keeps the URLs it was created with.
    *
    * @param nodeArtifacts the node's values by plain variable name; empty passes the spec through
    */
