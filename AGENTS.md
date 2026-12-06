@@ -96,6 +96,15 @@ change to that table, reviewed as one, with the test cell beside it.
   (`SlotPolicy.Build`). Waiting at the gate does not count against the CI step's deadline
   (qits-1807); at the default width of one, a build no longer waits inside buildkitd's own
   per-operation semaphore instead.
+- **The builder pulls through the node's image cache first** (qits-3005): while the `Ack`'s
+  `nodeMirror.images` is on and `NodeMirrorPlane` has read the build network's gateway, the domain
+  hands the plane a `BuildPlane.NodeCache` (`withNodeCache`, under the domain's plan lock, after the
+  `Ack`'s merge — never a merge over a merge) and the toml lists `<gw>:47381/r|/m|/m/<slug>` before
+  each current mirror, plus `<gw>:47381` as an http registry. Hosts come from the `Ack`'s URLs, never
+  a hardcoded domain; not health-gated (BuildKit falls through); no forced builder restart — the
+  stamp moves and the idle-only replacement applies. Images off renders today's toml byte for byte
+  (`BuildPlaneTest`). The image cache has its own volume and reset; a git or artifacts reset never
+  touches it, nor an images reset theirs (`NodeMirrorPlaneTest`).
 - **The user is the spec's and never root** (`0`, `root`, with or without a group).
 - **The image must start with `Ack.slotImages.<type>`**.
 - **Policy-owned env keys** (`BUILDKIT_HOST`, `HOME`, `CLAUDE_CONFIG_DIR`) in a spec fail the lease
