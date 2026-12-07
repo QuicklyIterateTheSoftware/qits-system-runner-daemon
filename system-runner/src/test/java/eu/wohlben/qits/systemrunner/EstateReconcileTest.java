@@ -163,6 +163,9 @@ class EstateReconcileTest {
   /** Whether the node tunnel's DNS answers: not on this node unless a test says so. */
   private NodeTunnel.Probe tunnelProbe = NodeTunnel.NEVER;
 
+  /** Where the runner's log goes: nowhere unless a test reads what was shipped (qits-3206). */
+  private Telemetry telemetry = Telemetry.off();
+
   /** Run first in the domain's every {@code onAck}: nothing unless a test holds the Ack back. */
   private Runnable beforeAck = () -> {};
 
@@ -207,6 +210,101 @@ class EstateReconcileTest {
             true, "amd64", "linux", 2, "ENGINE-ID-1", "node-1", DOT_CLAUDE, true),
         SystemRunnerCapabilities.of(hello.capabilities()));
     assertFalse(CODEC.encode(hello).containsKey("heldLeases"), "absent on a first connection");
+  }
+
+  // ---- node records (qits-3206) -----------------------------------------------------------------
+
+  /**
+   * The node's docker events go to the target's own bucket — {@code service.name}
+   * {@code qits-target-<id>}, resource {@code qits.target.id} — and never into the runner's own
+   * log's; the stream that is started again after it ends ships nothing twice.
+   */
+  @Test
+  void dockerEventsAreShippedToTheTargetsOwnBucketAndNeverToTheRunnersLog() throws Exception {
+    String id = "4f6c1e0b2a9d4f6c1e0b2a9d4f6c1e0b2a9d4f6c1e0b2a9d4f6c1e0b2a9d0001";
+    long at = System.currentTimeMillis() * 1_000_000L;
+    String text = "die " + lease(L1) + " exit 137";
+    docker
+        .answer(
+            "events",
+            0,
+            "qits-event|" + at + "|die|" + id + "|" + lease(L1) + "|" + WS_IMAGE + "|137|\n",
+            "")
+        .holdOpen("events", 1);
+    telemetry =
+        new Telemetry(
+            vertx,
+            IDENTITY.logName(),
+            new eu.wohlben.qits.runner.toolkit.Http(vertx, 5_000),
+            host.base() + FakeRunnerHost.OTEL_PATH,
+            Map.of("service.name", IDENTITY.serviceName()),
+            SystemRunnerBinary.VERSION,
+            new Telemetry.Settings(4096, 512, 100),
+            System::nanoTime);
+    estateThenAck();
+    start();
+
+    awaitTrue(() -> shippedWith(text).size() == 1);
+    awaitTrue(() -> docker.calls("events").size() >= 2);
+    Thread.sleep(500);
+
+    List<byte[]> bodies = shippedWith(text);
+    assertEquals(1, bodies.size(), "shipped once, though the second stream printed it again");
+    byte[] body = bodies.getFirst();
+    assertEquals("qits-target-" + TARGET, resourceValue(body, "service.name"));
+    assertEquals(TARGET, resourceValue(body, "qits.target.id"));
+    for (String expected : List.of("docker-event", L1, "137")) {
+      assertTrue(contains(body, expected), expected);
+    }
+    assertTrue(
+        host.telemetryBodies.stream()
+            .filter(b -> IDENTITY.serviceName().equals(resourceValue(b, "service.name")))
+            .noneMatch(b -> contains(b, "docker-event")),
+        "nothing of it under the runner's own name");
+    assertTrue(
+        docker.calls("events").get(1).contains("--since"), docker.calls("events")::toString);
+  }
+
+  /** The bodies the collector got that hold {@code text}. */
+  private List<byte[]> shippedWith(String text) {
+    synchronized (host.telemetryBodies) {
+      return host.telemetryBodies.stream().filter(b -> contains(b, text)).toList();
+    }
+  }
+
+  private static boolean contains(byte[] body, String text) {
+    return indexOf(body, text.getBytes(java.nio.charset.StandardCharsets.UTF_8), 0) >= 0;
+  }
+
+  /**
+   * A resource attribute's string value, read off the OTLP protobuf by its shape: the key, then
+   * {@code AnyValue} (field 2) holding {@code string_value} (field 1), each with a one-byte length.
+   */
+  private static String resourceValue(byte[] body, String key) {
+    byte[] k = key.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    int at = indexOf(body, k, 0);
+    while (at >= 0) {
+      int p = at + k.length;
+      if (p + 4 <= body.length && body[p] == 0x12 && body[p + 2] == 0x0a) {
+        int length = body[p + 3];
+        return new String(body, p + 4, length, java.nio.charset.StandardCharsets.UTF_8);
+      }
+      at = indexOf(body, k, at + 1);
+    }
+    return null;
+  }
+
+  private static int indexOf(byte[] body, byte[] part, int from) {
+    outer:
+    for (int i = from; i <= body.length - part.length; i++) {
+      for (int j = 0; j < part.length; j++) {
+        if (body[i + j] != part[j]) {
+          continue outer;
+        }
+      }
+      return i;
+    }
+    return -1;
   }
 
   // ---- start ------------------------------------------------------------------------------------
@@ -2245,7 +2343,7 @@ class EstateReconcileTest {
             settings,
             domain,
             new HostFacts(true, "amd64", "linux"),
-            Telemetry.off(),
+            telemetry,
             new RunnerRuntime.NodeOptions(
                 Optional.of(SELF),
                 new SelfUpdate.Settings(100, 400, 3_000, 400, 50),

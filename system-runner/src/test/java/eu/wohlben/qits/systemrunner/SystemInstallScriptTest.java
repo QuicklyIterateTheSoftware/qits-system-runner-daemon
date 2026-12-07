@@ -102,6 +102,13 @@ class SystemInstallScriptTest {
       assertFalse(script.contains(ci), ci);
     }
 
+    assertTrue(
+        script.contains(
+            "  if [ -c /dev/kmsg ]; then\n"
+                + "    set -- \"$@\" --device /dev/kmsg:/dev/kmsg:r --cap-add SYSLOG\n"
+                + "  fi\n"),
+        "the kernel log is handed over where the host has the device (qits-3206): " + script);
+
     Path file = work.resolve("runner-install.sh");
     Files.writeString(file, script);
     assertEquals(0, sh(List.of("sh", "-n", file.toString()), Map.of("PATH", "/usr/bin:/bin"), null));
@@ -115,7 +122,7 @@ class SystemInstallScriptTest {
         docker, "#!/bin/sh\nW='" + work + "'\nID='" + ID + "'\n" + STUB, StandardCharsets.UTF_8);
     Files.setPosixFilePermissions(docker, PosixFilePermissions.fromString("rwxr-xr-x"));
     Path script = work.resolve("runner-install.sh");
-    Files.writeString(script, InstallScript.script(IDENTITY, PAGE, REGISTRY));
+    Files.writeString(script, script(PAGE, false));
 
     int exit =
         sh(
@@ -226,7 +233,7 @@ class SystemInstallScriptTest {
                 ExternalVolumes.CREDENTIAL_VOLUME,
                 ExternalVolumes.M2_VOLUME,
                 ExternalVolumes.PNPM_VOLUME));
-    Files.writeString(script, InstallScript.script(IDENTITY, page, REGISTRY));
+    Files.writeString(script, script(page, false));
     Map<String, String> env = new java.util.HashMap<>();
     env.put("PATH", stubs + ":/usr/bin:/bin");
     env.put("QITS_SYSTEM_RUNNER_URL", "https://system.qits.example.eu");
@@ -249,15 +256,88 @@ class SystemInstallScriptTest {
     }
   }
 
+  /**
+   * qits-3206: on a host with {@code /dev/kmsg} the install hands the runner's container the device
+   * and {@code CAP_SYSLOG} — exactly what a successor of a container that has the device carries
+   * on, so the kernel log survives every rollover. The host's answer is the suite's, never this
+   * machine's.
+   */
+  @Test
+  void onAHostWithTheKernelLogTheInstallHandsItOverAsASuccessorWould() throws Exception {
+    assertEquals(0, install(true));
+
+    List<String> run = Files.readAllLines(work.resolve("run-argv"));
+    int device = run.indexOf("--device");
+    assertTrue(device > 0, run::toString);
+    assertEquals(
+        List.of("--device", "/dev/kmsg:/dev/kmsg:r", "--cap-add", "SYSLOG"),
+        run.subList(device, device + 4));
+    assertEquals(
+        "/sys/fs/cgroup:/qits/host-cgroup:ro", run.get(device - 1), "right after the cgroup bind");
+    String name = "qits-system-runner-" + ID8 + "-" + VERSION;
+    String volume = "qits-system-runner-state-" + ID8;
+    String inspect =
+        """
+        [{"Id": "4f6c1e0b2a9d0000000000000000000000000000000000000000000000000000",
+          "Name": "/%1$s", "Image": "sha256:fixture",
+          "Config": {"Image": "%2$s",
+            "Env": ["QITS_SYSTEM_RUNNER_URL=https://system.qits.example.eu",
+                    "QITS_SYSTEM_RUNNER_ID=%3$s",
+                    "QITS_SYSTEM_RUNNER_SLOTS=2",
+                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+            "Labels": {"qits.system.runner.process": "%3$s",
+                       "qits.system.runner.version": "%4$s"}},
+          "HostConfig": {"Binds": ["/var/run/docker.sock:/var/run/docker.sock",
+                                   "%5$s:/var/lib/qits-system-runner",
+                                   "/sys/fs/cgroup:/qits/host-cgroup:ro"],
+                         "Devices": [{"PathOnHost": "/dev/kmsg",
+                                      "PathInContainer": "/dev/kmsg",
+                                      "CgroupPermissions": "r"}],
+                         "NetworkMode": "bridge",
+                         "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}}}]
+        """
+            .formatted(name, IMAGE, ID, VERSION, volume);
+    String image =
+        """
+        [{"Id": "sha256:fixture", "Config": {"Env":
+          ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]}}]
+        """;
+    SelfSpec self = SelfSpec.parse(inspect, image);
+    assertTrue(self.kernelLog(), "the running container has the device");
+    List<String> successor =
+        LifecycleArgv.runSuccessor(IDENTITY, "docker", ID, VERSION, IMAGE, self);
+    List<String> expected = new ArrayList<>(successor.subList(1, successor.size() - 1));
+    expected.add("-e");
+    expected.add("QITS_SYSTEM_RUNNER_REGISTRATION_TOKEN");
+    expected.add(successor.getLast());
+    assertEquals(expected, run, "the install and a successor differ");
+  }
+
   /** The install line, run against the stub docker: the script on stdin, the four values in env. */
   private int install() throws Exception {
+    return install(false);
+  }
+
+  /**
+   * The rendered script with its host-device test answered {@code hostHasKernelLog}, so what this
+   * machine has never decides an outcome (qits-3206).
+   */
+  private static String script(InstallScript.InstallPage page, boolean hostHasKernelLog) {
+    String rendered = InstallScript.script(IDENTITY, page, REGISTRY);
+    String test = "[ -c /dev/kmsg ]";
+    assertEquals(1, rendered.split(java.util.regex.Pattern.quote(test), -1).length - 1, rendered);
+    return rendered.replace(test, hostHasKernelLog ? "true" : "false");
+  }
+
+  /** The install line on a host that has, or lacks, {@code /dev/kmsg}. */
+  private int install(boolean hostHasKernelLog) throws Exception {
     Path stubs = Files.createDirectories(work.resolve("stubs"));
     Path docker = stubs.resolve("docker");
     Files.writeString(
         docker, "#!/bin/sh\nW='" + work + "'\nID='" + ID + "'\n" + STUB, StandardCharsets.UTF_8);
     Files.setPosixFilePermissions(docker, PosixFilePermissions.fromString("rwxr-xr-x"));
     Path script = work.resolve("runner-install.sh");
-    Files.writeString(script, InstallScript.script(IDENTITY, PAGE, REGISTRY));
+    Files.writeString(script, script(PAGE, hostHasKernelLog));
     return sh(
         List.of("sh"),
         Map.of(

@@ -37,6 +37,8 @@ class SystemRunnerIdentityTest {
     assertEquals("/system/api/targets/" + ID + "/register", IDENTITY.registerPath(ID));
     assertEquals("qits-system-runner", IDENTITY.serviceName());
     assertEquals(1, IDENTITY.capabilityVersion());
+    assertTrue(IDENTITY.readsHostCgroup());
+    assertTrue(IDENTITY.readsKernelLog(), "qits-3206: handed /dev/kmsg where the node has it");
     assertEquals("heldLeases", IDENTITY.vocabulary().heldField());
     assertEquals("adoptedLeases", IDENTITY.vocabulary().adoptedField());
   }
@@ -64,6 +66,22 @@ class SystemRunnerIdentityTest {
     assertFalse(names.isWorkVolume("qits-system-runner-work-ws-42-99999999"), "another target's");
     assertFalse(names.isWorkVolume("qits-system-runner-dot-claude-1a2b3c4d"));
     assertFalse(names.isWorkVolume("qits_shared_dot_claude"));
+    assertEquals(Optional.of(LEASE), names.leaseOf(names.container(LEASE)));
+    assertEquals(Optional.of("ci-1"), names.leaseOf("qits-system-runner-lease-ci-1-1a2b3c4d"));
+    for (String not :
+        new String[] {
+          "qits-system-runner-lease-" + LEASE + "-99999999",
+          "qits-system-runner-lease--1a2b3c4d",
+          "qits-system-runner-lease-1a2b3c4d",
+          "qits-system-runner-lease-A_B-1a2b3c4d",
+          "qits-system-runner-buildkitd-1a2b3c4d",
+          "qits-system-runner-work-ws-42-1a2b3c4d",
+          "postgres",
+          ""
+        }) {
+      assertEquals(Optional.empty(), names.leaseOf(not), not);
+    }
+    assertEquals(Optional.empty(), names.leaseOf(null));
     for (String bad : new String[] {"../x", "WS-1", "", "a b", "x;rm"}) {
       assertThrows(IllegalArgumentException.class, () -> names.container(bad), bad);
       assertThrows(IllegalArgumentException.class, () -> names.workVolume(bad), bad);
