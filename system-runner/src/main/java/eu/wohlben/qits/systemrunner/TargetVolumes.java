@@ -31,7 +31,8 @@ import java.util.regex.Pattern;
  *       qits-system-runner-pnpm-<id8>};
  *   <li>a lease's <b>work volume</b> ({@code /workspace}): {@code
  *       qits-system-runner-work-<workKey>-<id8>}, labelled {@code qits.system.runner=<id>} and
- *       {@code qits.system.runner.work-key=<workKey>}, kept when its lease ends — it is the work —
+ *       {@code qits.system.runner.work-key=<workKey>}, made for its lease or, held with no lease,
+ *       from {@code estate.workVolumes} (qits-3372), kept when its lease ends — it is the work —
  *       and removed only on an {@code estate.purges} entry or with the runner at decommission;
  *   <li>the <b>CI caches</b> ({@code /cache/git}, {@code /caches/m2}, {@code /caches/pnpm}, {@code
  *       /caches/ci-daemon}, {@code /caches/go/pkg/mod} of a CI lease): {@code
@@ -212,7 +213,8 @@ final class TargetVolumes {
 
   /**
    * {@link #mountsHash(String)} for a lease of {@code policy}: a CI lease's is over the CI caches
-   * it mounts, an agent type's over its work volume and the node's.
+   * it mounts, an agent type's over its work volume and the node's, a RELEASE lease's over its work
+   * volume alone.
    *
    * <p>{@code ciDaemon()} (qits-1809) is deliberately <b>not</b> in the CI branch. A CI container
    * belongs to one lease, so every new lease mounts the cache anyway; folding it in would only make
@@ -225,6 +227,10 @@ final class TargetVolumes {
    * lease without the mount downloads its modules into the container filesystem, as before.
    */
   String mountsHash(SlotPolicy policy, String workVolume) {
+    if (!policy.agentVolumes() && policy.workVolume) {
+      // qits-3372: a RELEASE lease mounts its work volume alone
+      return hash(String.join("\n", policy.type.name(), workVolume == null ? "-" : workVolume));
+    }
     if (!policy.agentVolumes()) {
       return hash(String.join("\n", "ci", ciGit(), ciM2(), ciPnpm()));
     }

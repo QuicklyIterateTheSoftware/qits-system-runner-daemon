@@ -21,23 +21,24 @@ import java.util.Set;
  * tenant's volume. {@code SlotPolicyTest} asserts every cell.
  *
  * <pre>
- *                     CI                              WORKSPACE                DESK                  AGENT
- *   image prefix      Ack.slotImages.ci               Ack.slotImages.workspace Ack.slotImages.desk   Ack.slotImages.agent
- *   user              spec, never 0                   spec, never 0            spec, never 0         spec, never 0
- *   /claude-home      never                           credential volume, rw    credential volume, rw credential volume, rw
- *   /workspace        container filesystem            work volume              work volume           work volume
- *   work volume       none                            ws-<rowId>               desk-<deskId>         agent-<agentId>
- *   caches            ci-git, ci-m2, ci-pnpm,         m2, pnpm                 m2, pnpm              m2, pnpm
+ *                     CI                              WORKSPACE                DESK                  AGENT                 RELEASE
+ *   image prefix      Ack.slotImages.ci               Ack.slotImages.workspace Ack.slotImages.desk   Ack.slotImages.agent  Ack.slotImages.release, a directory
+ *   user              spec, never 0                   spec, never 0            spec, never 0         spec, never 0         spec, never 0
+ *   /claude-home      never                           credential volume, rw    credential volume, rw credential volume, rw never
+ *   /workspace        container filesystem            work volume              work volume           work volume           work volume
+ *   work volume       none                            ws-<rowId>               desk-<deskId>         agent-<agentId>       rel-<request>
+ *   caches            ci-git, ci-m2, ci-pnpm,         m2, pnpm                 m2, pnpm              m2, pnpm              none
  *                     ci-daemon, ci-gomod
- *   /run/qits-node    never                           node-git volume          node-git volume       node-git volume
- *   artifacts (§)     the node's in the spec env      artifacts.env there      artifacts.env there   artifacts.env there
- *   networks          bridge + the build network      the lease network        the lease network     the lease network
- *                     + qits-private (*)              + qits-private (*)       + qits-private (*)    + qits-private (*)
- *   BUILDKIT_HOST     injected                        never                    never                 never
- *   QITS_CI_BUILDER_SLOTS injected                    never                    never                 never
- *   cap-drop / nnp    yes / yes                       no / no                  no / no               no / no
- *   --init            yes                             yes                      yes                   yes
- *   restart           no                              no                       unless-stopped        unless-stopped
+ *   /run/qits-node    never                           node-git volume          node-git volume       node-git volume       never
+ *   artifacts (§)     the node's in the spec env      artifacts.env there      artifacts.env there   artifacts.env there   the spec's
+ *   networks          bridge + the build network      the lease network        the lease network     the lease network     the lease network
+ *                     + qits-private (*)              + qits-private (*)       + qits-private (*)    + qits-private (*)    + qits-private (*)
+ *   BUILDKIT_HOST     injected                        never                    never                 never                 never
+ *   QITS_CI_BUILDER_SLOTS injected                    never                    never                 never                 never
+ *   command           the image's                     the image's              the image's           the image's           STEP_WRAPPER: QITS_RELEASE_STEP once
+ *   cap-drop / nnp    yes / yes                       no / no                  no / no               no / no               yes / yes
+ *   --init            yes                             yes                      yes                   yes                   yes
+ *   restart           no                              no                       unless-stopped        unless-stopped        no
  *   on ENDED          container removed               container removed, work volume kept
  *
  *   resolvers         the node's (+)                  the node's (+)           the node's (+)        the node's (+)
@@ -106,7 +107,8 @@ enum SlotPolicy {
       false,
       false,
       RunNetwork.BRIDGE,
-      null),
+      null,
+      false),
   WORKSPACE(
       SlotType.WORKSPACE,
       true,
@@ -121,7 +123,8 @@ enum SlotPolicy {
       false,
       true,
       RunNetwork.LEASE,
-      "ws-"),
+      "ws-",
+      false),
   DESK(
       SlotType.DESK,
       true,
@@ -136,7 +139,8 @@ enum SlotPolicy {
       true,
       true,
       RunNetwork.LEASE,
-      "desk-"),
+      "desk-",
+      false),
   /**
    * A long-running agent (qits-2519): DESK's policy in every cell, its work volume {@code
    * agent-<agentId>} alone different.
@@ -155,7 +159,30 @@ enum SlotPolicy {
       true,
       true,
       RunNetwork.LEASE,
-      "agent-");
+      "agent-",
+      false),
+  /**
+   * One release step (qits-3372): the request's work volume at {@code /workspace} and nothing else
+   * of the node's, on the lease network, CI's hardening, and a fixed command that runs the spec's
+   * {@link SystemRunnerProtocol#RELEASE_STEP} once ({@link #STEP_WRAPPER}). No build plane: an image
+   * build from a release step is not this policy's yet.
+   */
+  RELEASE(
+      SlotType.RELEASE,
+      true,
+      false,
+      true,
+      List.of(),
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      RunNetwork.LEASE,
+      SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX,
+      true);
 
   /** Where the credential volume lands. */
   static final String CLAUDE_HOME = "/claude-home";
@@ -171,6 +198,26 @@ enum SlotPolicy {
    * workspace image's {@code /etc/qits-gitconfig} includes ({@link NodeMirrorPlane}).
    */
   static final String NODE_GIT_TARGET = "/run/qits-node";
+
+  /**
+   * The command a RELEASE lease runs (qits-3372), as {@code /bin/sh -c <this>}: in {@code
+   * /workspace}, stderr joined to stdout so the log reads in order from one stream ({@link
+   * eu.wohlben.qits.systemrunner.protocol.DockerOp#LOG_PAGE}), then the step script from the
+   * environment with bash where the image has it, else sh — qits-ci-daemon's choice. The script is
+   * read from the environment by the shell, never spelled into the argv, and the shell is {@code
+   * exec}'d, so the container's exit code is the script's.
+   */
+  static final String STEP_WRAPPER =
+      "cd "
+          + WORKSPACE_TARGET
+          + " || exit\n"
+          + "exec 2>&1\n"
+          + "if command -v bash >/dev/null 2>&1; then exec bash -c \"$"
+          + SystemRunnerProtocol.RELEASE_STEP
+          + "\"; fi\n"
+          + "exec sh -c \"$"
+          + SystemRunnerProtocol.RELEASE_STEP
+          + "\"\n";
 
   /** Docker's default network: the one a CI lease runs on. */
   static final String NETWORK = "bridge";
@@ -291,6 +338,7 @@ enum SlotPolicy {
   final boolean nodeGit;
   final RunNetwork runNetwork;
   final String workKeyPrefix;
+  final boolean step;
 
   SlotPolicy(
       SlotType type,
@@ -306,7 +354,8 @@ enum SlotPolicy {
       boolean restartUnlessStopped,
       boolean nodeGit,
       RunNetwork runNetwork,
-      String workKeyPrefix) {
+      String workKeyPrefix,
+      boolean step) {
     this.type = type;
     this.enabled = enabled;
     this.credentialHome = credentialHome;
@@ -321,6 +370,7 @@ enum SlotPolicy {
     this.nodeGit = nodeGit;
     this.runNetwork = runNetwork;
     this.workKeyPrefix = workKeyPrefix;
+    this.step = step;
   }
 
   /** The policy of {@code type}. */
@@ -330,6 +380,7 @@ enum SlotPolicy {
       case WORKSPACE -> WORKSPACE;
       case DESK -> DESK;
       case AGENT -> AGENT;
+      case RELEASE -> RELEASE;
     };
   }
 
@@ -353,7 +404,7 @@ enum SlotPolicy {
     if (prefix == null || prefix.isBlank()) {
       return Optional.of("no " + type + " image is pinned for this target yet");
     }
-    if (!spec.image().startsWith(prefix)) {
+    if (!spec.image().startsWith(prefix) || (step && !underDirectory(spec.image(), prefix))) {
       return Optional.of(
           "image " + spec.image() + " is not a " + type + " image (" + prefix + "…)");
     }
@@ -367,6 +418,16 @@ enum SlotPolicy {
     for (String key : spec.env().keySet()) {
       if (OWNED_ENV.contains(key)) {
         return Optional.of("spec env " + key + " is set by the " + type + " slot policy");
+      }
+    }
+    if (step) {
+      String script = spec.env().get(SystemRunnerProtocol.RELEASE_STEP);
+      if (script == null || script.isBlank()) {
+        return Optional.of(
+            "a "
+                + type
+                + " lease needs its step script in spec env "
+                + SystemRunnerProtocol.RELEASE_STEP);
       }
     }
     if (workVolume) {
@@ -475,6 +536,9 @@ enum SlotPolicy {
     if (workVolume) {
       b.mount(mounts.workVolume(), WORKSPACE_TARGET);
     }
+    if (step) {
+      b.entrypoint("/bin/sh").args("-c", STEP_WRAPPER);
+    }
     if (credentialHome) {
       // The node's, not this lease's: the driver keeps the two apart for what a removal reads.
       b.shared(mounts.credential(), CLAUDE_HOME);
@@ -552,6 +616,23 @@ enum SlotPolicy {
       throw new IllegalStateException("a " + type + " lease needs its build plane");
     }
     return List.of(run, build.network());
+  }
+
+  /**
+   * Whether {@code image} is in the repository directory {@code prefix}, or is that repository
+   * itself: the next character after it is {@code /}, {@code :} or {@code @}. So {@code
+   * qits/build-images} admits {@code qits/build-images/ci-slot:1} and not {@code
+   * qits/build-images-other:1}.
+   */
+  static boolean underDirectory(String image, String prefix) {
+    if (prefix.endsWith("/")) {
+      return image.length() > prefix.length();
+    }
+    if (image.length() <= prefix.length()) {
+      return false;
+    }
+    char next = image.charAt(prefix.length());
+    return next == '/' || next == ':' || next == '@';
   }
 
   /** {@code 0}, {@code root}, or either with a group: the one user no lease may be. */

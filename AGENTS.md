@@ -35,6 +35,7 @@ in flight", never "holds nothing". Lease containers are node state that outlives
 
 **Nothing is removed before an `estate` has arrived on the current connection**, an absent list
 is malformed, never "holds nothing", and **a work volume goes only on an `estate.purges` entry**.
+`estate.workVolumes` only ever makes a volume (qits-3372), never removes one.
 
 ## The slot policy is the boundary
 
@@ -105,8 +106,14 @@ change to that table, reviewed as one, with the test cell beside it.
   stamp moves and the idle-only replacement applies. Images off renders today's toml byte for byte
   (`BuildPlaneTest`). The image cache has its own volume and reset; a git or artifacts reset never
   touches it, nor an images reset theirs (`NodeMirrorPlaneTest`).
+- **A RELEASE lease runs one step and exits** (qits-3372): its work volume `rel-<request>` alone at
+  `/workspace`, the lease network, cap-drop ALL and no-new-privileges, `--init`, no restart, no
+  build plane, no cache, no credential volume. Its command is the policy's `STEP_WRAPPER`, which
+  runs the spec's `QITS_RELEASE_STEP` with stderr joined to stdout; a spec without it is refused.
+  The exit code is the step's; the owner reads the log with `LOG_PAGE` and then ends the lease.
 - **The user is the spec's and never root** (`0`, `root`, with or without a group).
-- **The image must start with `Ack.slotImages.<type>`**.
+- **The image must start with `Ack.slotImages.<type>`**; RELEASE's prefix is a directory, so the
+  next character must be `/`, `:` or `@`.
 - **Policy-owned env keys** (`BUILDKIT_HOST`, `HOME`, `CLAUDE_CONFIG_DIR`) in a spec fail the lease
   with a detail naming the key. The policy sets `CLAUDE_CONFIG_DIR=/claude-home/.claude` for every
   type that mounts the credential volume; `HOME` stays the image's.

@@ -27,8 +27,9 @@ import java.util.UUID;
  * ({@code RunnerCodec} reports it as MALFORMED and the receiver drops the frame), and so is an enum
  * value this version does not know, and a missing {@code leases} on an {@link Estate} or an {@link
  * Inventory}: those lists are desired and observed state, and an absence read as "empty" would end
- * every lease on a node. {@code purges} and {@code warmImages} are the opposite: absent is empty,
- * because an empty one removes and pulls nothing. A login presence is the one tolerant enum: unknown reads as UNKNOWN. A
+ * every lease on a node. {@code purges}, {@code warmImages} and {@code workVolumes} are the
+ * opposite: absent is empty, because an empty one removes, pulls and makes nothing. A login
+ * presence is the one tolerant enum: unknown reads as UNKNOWN. A
  * sign-in frame without its {@code signInId} (and a {@code signIn} without its harness, a {@code
  * signInCode} without its code, a {@code signInProgress} without a known state) is refused too,
  * and so is a {@code docker} or {@code docker-result} without a uuid {@code requestId} or with an
@@ -74,6 +75,7 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         map.put(Field.LEASES, leases);
         map.put(Field.PURGES, new ArrayList<>(m.purges()));
         map.put(Field.WARM_IMAGES, new ArrayList<>(m.warmImages()));
+        map.put(Field.WORK_VOLUMES, new ArrayList<>(m.workVolumes()));
       }
       case ProbeLogin _ -> map.put(Field.TYPE, Type.PROBE_LOGIN);
       case HealthCheck m -> map.putAll(HealthWire.encodeCheck(m.requestId()));
@@ -177,7 +179,8 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
           new Estate(
               entries(map),
               WireMaps.stringList(map, Field.PURGES),
-              WireMaps.stringList(map, Field.WARM_IMAGES));
+              WireMaps.stringList(map, Field.WARM_IMAGES),
+              WireMaps.stringList(map, Field.WORK_VOLUMES));
       case Type.PROBE_LOGIN -> new ProbeLogin();
       case Type.HEALTH_CHECK -> new HealthCheck(HealthWire.decodeCheck(map));
       case Type.SIGN_IN ->

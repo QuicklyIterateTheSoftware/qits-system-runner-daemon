@@ -23,18 +23,29 @@ import java.util.List;
  * @param purges volume names to remove: a work volume of this runner, or an adopted legacy volume.
  *     A volume is removed only on such an entry
  * @param warmImages image references to keep pulled on this node; empty when the server names none
+ * @param workVolumes the work keys of every work volume this target holds (qits-3371, qits-3372):
+ *     the runner makes each one that is missing, so a volume held with no lease — a release
+ *     request's — exists before its first lease. Absent reads as empty, which makes nothing; a
+ *     volume still goes only on a {@code purges} entry
  */
-public record Estate(List<LeaseEntry> leases, List<String> purges, List<String> warmImages)
+public record Estate(
+    List<LeaseEntry> leases, List<String> purges, List<String> warmImages, List<String> workVolumes)
     implements SystemRunnerMessage {
 
   public Estate {
     leases = List.copyOf(leases);
     purges = purges == null ? List.of() : List.copyOf(purges);
     warmImages = warmImages == null ? List.of() : List.copyOf(warmImages);
+    workVolumes = workVolumes == null ? List.of() : List.copyOf(workVolumes);
+  }
+
+  /** An estate that names no work volume to hold: what every server before qits-3371 sends. */
+  public Estate(List<LeaseEntry> leases, List<String> purges, List<String> warmImages) {
+    this(leases, purges, warmImages, List.of());
   }
 
   /** An estate that names no image to keep warm: what every server before qits-1692 sends. */
   public Estate(List<LeaseEntry> leases, List<String> purges) {
-    this(leases, purges, List.of());
+    this(leases, purges, List.of(), List.of());
   }
 }

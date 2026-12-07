@@ -26,7 +26,17 @@ public enum DockerOp {
    */
   LIST_VOLUMES,
   /** {@code docker volume inspect} of one volume, labelled or mounted by an owned container. */
-  INSPECT_VOLUME;
+  INSPECT_VOLUME,
+  /**
+   * One page of a container's log, for reading it whole (qits-3372): {@code docker logs
+   * --timestamps --since <since>} (since {@code 0} when none is given), its secrets redacted, its
+   * head kept up to the runner's cap and cut back to whole lines. Each line starts with docker's
+   * RFC 3339 timestamp with nanoseconds. {@code truncated} means more follows: ask again with the
+   * last line's timestamp as {@code since} and drop the lines already read — docker's {@code
+   * --since} includes that instant. Only the container's stdout: a RELEASE step's shell writes its
+   * stderr there too. {@code tail} is ignored.
+   */
+  LOG_PAGE;
 
   /** Whether the op names one container or volume, so {@link Docker#name()} is required. */
   public boolean named() {

@@ -17,12 +17,13 @@ import java.util.Set;
  *
  * <pre>
  *   Hello{heldLeases, capabilities{…, slots, engineId, hostname, credentialVolume, buildkit}}
- *     → Ack{slots, adoptedLeases, slotImages{ci, workspace, desk}, probeImage, registryMirrors,
+ *     → Ack{slots, adoptedLeases, slotImages{ci, workspace, desk, agent?, release?}, probeImage,
+ *         registryMirrors,
  *         nodeMirror?{git, artifacts?, images?, image, clientId, clientSecret, tokenUrl,
  *         githostUrl, eventsUrl, projectsUrl, registryUrl?, mirrorUrl?, imageMirrorUrl?},
  *         nodeMirrorResets?{git, artifacts?, images?}}
  *   Estate{leases[{leaseId, slotType, desired, spec, specHash, workVolume, adopt}], purges[],
- *       warmImages[]}
+ *       warmImages[], workVolumes[]}
  *     ← Inventory{leases[{leaseId, state, specHash, exitCode, detail,
  *         oomKills?, oomEvents?, memoryPeakBytes?, oomKilled?}], volumes[],
  *         node?{nodeOomKills?, kernelOomKills?, memoryMaxBytes?}}
@@ -61,6 +62,16 @@ public final class SystemRunnerProtocol {
    * kept so a server can still read an old target's answer.
    */
   public static final String CI_NOT_ENABLED = "ci slots are not enabled on this runner version";
+
+  /**
+   * The environment key of a RELEASE lease's spec that holds its step script (qits-3372). The
+   * runner runs it once with {@code bash -c} (or {@code sh -c} when the image has no bash) in
+   * {@code /workspace}, stderr joined to stdout; the container's exit code is the step's.
+   */
+  public static final String RELEASE_STEP = "QITS_RELEASE_STEP";
+
+  /** The work key every RELEASE lease's volume starts with (qits-3372): {@code rel-<request>}. */
+  public static final String RELEASE_WORK_KEY_PREFIX = "rel-";
 
   /** An {@code adopt} naming something outside the retired runners' patterns. */
   public static final String ADOPT_NOT_ALLOWED = "adopt name not allowed";
@@ -146,6 +157,8 @@ public final class SystemRunnerProtocol {
     public static final String LEASES = "leases";
     public static final String PURGES = "purges";
     public static final String WARM_IMAGES = "warmImages";
+    // estate, qits-3371/qits-3372: the work keys of the volumes the target holds
+    public static final String WORK_VOLUMES = "workVolumes";
     // a lease entry
     public static final String LEASE_ID = "leaseId";
     public static final String SLOT_TYPE = "slotType";
@@ -233,6 +246,8 @@ public final class SystemRunnerProtocol {
     public static final String WORKSPACE = "workspace";
     public static final String DESK = "desk";
     public static final String AGENT = "agent";
+    // qits-3372: the release step images' prefix, left out while null
+    public static final String RELEASE = "release";
     public static final String PROBE_IMAGE = "probeImage";
     public static final String REGISTRY_MIRRORS = "registryMirrors";
     // the Ack extension, qits-3003: the node mirror, absent from a host before it (read as off);

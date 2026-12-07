@@ -3,7 +3,7 @@
 The **qits target runner**: a container you start on any Linux machine with docker so that machine
 becomes an **execution target** of qits-system — a host with typed slots that runs the **leases**
 qits-system allocates it: coding workspaces (qits-workspaces) and project front desks
-(qits-projects) and CI runs (qits-ci), one lease per run. It registers once, holds one outbound
+(qits-projects), CI runs (qits-ci) and release steps (qits-release), one lease per run. It registers once, holds one outbound
 connection to qits-system through the platform's public edge, and keeps every lease it is told
 about converged as a plain `docker run` container on this machine, under its slot type's fixed
 policy.
@@ -53,6 +53,10 @@ lease in it (`SystemRunnerDomain`, `LeaseLauncher`):
 - **ENDED** — stopped and removed; the work volume stays.
 - A lease container the estate no longer lists is stopped and removed — and nothing at all is
   removed before an estate has arrived on the current connection.
+- Every **`estate.workVolumes`** work key whose volume is not on the node is made, labelled as a
+  lease's work volume, before the leases are converged (qits-3372): a release request holds its
+  volume before its first step. One the same estate purges is never made, and a key that cannot be
+  part of a name is skipped with one WARN. A volume the list no longer names stays.
 - A **work volume is removed only on an `estate.purges` entry** naming it (one of this runner's
   own, or a retired runner's adopted volume), and never while a RUNNING lease of the estate mounts
   it.
@@ -160,21 +164,22 @@ Reading them:
 A spec carries an image, an environment, a user and limits — nothing else. Everything below is
 fixed in the runner (`SlotPolicy`, every cell asserted by `SlotPolicyTest`):
 
-| | CI | WORKSPACE | DESK | AGENT |
-|---|---|---|---|---|
-| image must start with | `Ack.slotImages.ci` | `Ack.slotImages.workspace` | `Ack.slotImages.desk` | `Ack.slotImages.agent` |
-| user | spec, never 0 | spec, never 0 | spec, never 0 | spec, never 0 |
-| `/claude-home` | never | credential volume, rw | credential volume, rw | credential volume, rw |
-| `/workspace` | container filesystem | work volume (`ws-<rowId>`) | work volume (`desk-<deskId>`) | work volume (`agent-<agentId>`) |
-| caches | `ci-git` → `/cache/git`, `ci-m2` → `/caches/m2`, `ci-pnpm` → `/caches/pnpm`, `ci-daemon` → `/caches/ci-daemon`, `ci-gomod` → `/caches/go/pkg/mod` | `m2` → `/caches/m2`, `pnpm` → `/caches/pnpm` | as WORKSPACE | as WORKSPACE |
-| `/run/qits-node` | never | the git routing volume (`node-git`), the lease's user can read it and not write it | as WORKSPACE | as WORKSPACE |
-| networks | `bridge` + the build network, + `qits-private` where a resolver edge is visible | the lease network, + `qits-private` where a resolver edge is visible | as WORKSPACE | as WORKSPACE |
-| resolvers | the node's; the preferred resolver edge's VIP first where one is visible, else `100.96.0.1` first where the node tunnel answers — and the builder the CI lease dials gets `100.96.0.1` first too where the node tunnel answers | as CI, without the builder | as WORKSPACE | as WORKSPACE |
-| `BUILDKIT_HOST` | injected | never | never | never |
-| cap-drop ALL, no-new-privileges | yes, yes | no, no | no, no | no, no |
-| `--init` | yes | no | yes | yes |
-| restart | no | no | unless-stopped | unless-stopped |
-| on ENDED | container removed | container removed, work volume kept | as WORKSPACE | as WORKSPACE |
+| | CI | WORKSPACE | DESK | AGENT | RELEASE |
+|---|---|---|---|---|---|
+| image must start with | `Ack.slotImages.ci` | `Ack.slotImages.workspace` | `Ack.slotImages.desk` | `Ack.slotImages.agent` | `Ack.slotImages.release`, as a directory: `…/qits/build-images` admits `…/qits/build-images/<name>:<tag>` |
+| user | spec, never 0 | spec, never 0 | spec, never 0 | spec, never 0 | spec, never 0 |
+| `/claude-home` | never | credential volume, rw | credential volume, rw | credential volume, rw | never |
+| `/workspace` | container filesystem | work volume (`ws-<rowId>`) | work volume (`desk-<deskId>`) | work volume (`agent-<agentId>`) | work volume (`rel-<request>`) |
+| caches | `ci-git` → `/cache/git`, `ci-m2` → `/caches/m2`, `ci-pnpm` → `/caches/pnpm`, `ci-daemon` → `/caches/ci-daemon`, `ci-gomod` → `/caches/go/pkg/mod` | `m2` → `/caches/m2`, `pnpm` → `/caches/pnpm` | as WORKSPACE | as WORKSPACE | none |
+| `/run/qits-node` | never | the git routing volume (`node-git`), the lease's user can read it and not write it | as WORKSPACE | as WORKSPACE | never |
+| networks | `bridge` + the build network, + `qits-private` where a resolver edge is visible | the lease network, + `qits-private` where a resolver edge is visible | as WORKSPACE | as WORKSPACE | as WORKSPACE |
+| resolvers | the node's; the preferred resolver edge's VIP first where one is visible, else `100.96.0.1` first where the node tunnel answers — and the builder the CI lease dials gets `100.96.0.1` first too where the node tunnel answers | as CI, without the builder | as WORKSPACE | as WORKSPACE | as WORKSPACE |
+| `BUILDKIT_HOST` | injected | never | never | never | never |
+| command | the image's | the image's | the image's | the image's | the step script, once (see "Release steps") |
+| cap-drop ALL, no-new-privileges | yes, yes | no, no | no, no | no, no | yes, yes |
+| `--init` | yes | no | yes | yes | yes |
+| restart | no | no | unless-stopped | unless-stopped | no |
+| on ENDED | container removed | container removed, work volume kept | as WORKSPACE | as WORKSPACE | as WORKSPACE |
 
 Only a CI lease is created on `bridge`; a WORKSPACE, DESK or AGENT lease is created on the **lease network**
 `qits-system-runner-leases-<id8>` (qits-2269, `LeaseNetwork`), a bridge of the runner's own,
@@ -318,6 +323,45 @@ from the policy; a spec env key the policy owns — `BUILDKIT_HOST`, `HOME`, `CL
 `desk-<deskId>`, an AGENT lease's `agent-<agentId>`. AGENT (qits-2519, qits-agents' long-running
 agent) is DESK's policy in every cell but its work key.
 
+### Release steps
+
+A RELEASE lease (qits-3372, epic qits-3367) runs **one step** of a qits-release request, once, on
+the request's work volume, which already holds its checkouts and dependencies. Nothing is cloned
+or cleaned up around it.
+
+- **The step**: the spec's environment carries the script as `QITS_RELEASE_STEP`; a spec without it
+  is `FAILED`. The container's command is fixed by the policy: `/bin/sh -c` a short wrapper
+  (`SlotPolicy.STEP_WRAPPER`) that goes to `/workspace`, joins stderr to stdout, and `exec`s `bash
+  -c "$QITS_RELEASE_STEP"` (`sh -c` where the image has no bash), as qits-ci-daemon picks its shell.
+  The script is read from the environment by the shell, never spelled into the argv.
+- **The volume**: work key `rel-<request>`, the volume `qits-system-runner-work-rel-<request>-<id8>`.
+  qits-system names it in `estate.workVolumes` from the moment the request holds it, so the runner
+  makes it before the first step; it goes only on a purge.
+- **The memory**: `limits.memory` exactly as the spec says it. qits-system writes it: the MB the
+  lease takes, or 1g for a checkout or dependency step.
+- **The result**: the container exits with the script's exit code. The `inventory` reports the
+  lease `EXITED` with that `exitCode` (and `oomKilled` when docker says so). The runner never
+  starts it again and never removes it while the lease is `RUNNING`, so its log stays readable.
+- **The log**: docker keeps it; the owner reads it page by page through qits-system with the
+  `docker` frame's `LOG_PAGE` op: `docker logs --timestamps --since <since>`, from `0` when none is
+  given, secrets redacted, at most 1 MiB, cut back to whole lines. `truncated: true` means more
+  follows: ask again from the last line's timestamp and drop the lines already read (`--since`
+  includes that instant). Only stdout is read, which holds stderr too.
+- **The end**: the owner ends the lease after it read the last page; the container is removed and
+  the volume stays.
+
+The known limits:
+
+- **The log is polled, not pushed.** A live step is followed by asking for pages; each page runs
+  `docker logs` over the log from `since` on.
+- **The log is docker's.** A node whose daemon rotates logs (`max-size`) keeps only the newest part
+  of a long step's log; a line longer than 1 MiB comes cut, as the only line of its page (ask on
+  from its timestamp plus 1 ns).
+- **A container removed by hand while its lease is still `RUNNING` is run again** at the next
+  convergence, as any lease is. A step is only as safe to repeat as its script.
+- **No image builds**: a RELEASE lease has no build plane and no `BUILDKIT_HOST`.
+- **No caches**: the request's volume holds its dependencies; nothing of the node's is shared.
+
 ### Legacy adoption
 
 A lease may carry `adopt{container, volume}`: the retired runner's container and work volume it
@@ -327,7 +371,7 @@ takes over. Only names matching the retired runners' own patterns are accepted
 - WORKSPACE: `^qits-workspaces-runner-ws-[0-9]+-[0-9a-f]{8}$` (the workspace row id, a plain
   decimal `long`, never a uuid)
 - DESK: `^qits-projects-desk-runner-desk-[0-9a-f-]{36}-[0-9a-f]{8}$`
-- CI and AGENT: none — no retired runner ever held them, so any `adopt` on them is refused
+- CI, AGENT and RELEASE: none — no retired runner ever held them, so any `adopt` on them is refused
 
 Before the lease starts, the runner stops and removes that container (if present) and mounts that
 volume as `/workspace`. It never creates such a volume, removes one only on a `purges` entry, and
@@ -483,7 +527,7 @@ the running leases by their label.
 | the runner | `qits-system-runner-<id8>-<version>` | `qits.system.runner.process=<id>`, `qits.system.runner.version=<version>` |
 | its state | volume `qits-system-runner-state-<id8>` | — |
 | a lease | container `qits-system-runner-lease-<leaseId>-<id8>` | `qits.system.runner=<id>`, `qits.system.runner.lease=<leaseId>`, `qits.system.runner.slot-type=<type>`, `qits.system.runner.spec-hash=<hash>`, `qits.system.runner.mounts=<hash of its volumes>` |
-| a work volume | `qits-system-runner-work-<workKey>-<id8>` (`ws-<rowId>` / `desk-<deskId>`) | `qits.system.runner=<id>`, `qits.system.runner.work-key=<workKey>` |
+| a work volume | `qits-system-runner-work-<workKey>-<id8>` (`ws-<rowId>` / `desk-<deskId>` / `agent-<agentId>` / `rel-<request>`), made for a lease or from `estate.workVolumes` | `qits.system.runner=<id>`, `qits.system.runner.work-key=<workKey>` |
 | the credential volume | `QITS_SYSTEM_RUNNER_CREDENTIAL_VOLUME` (external: must exist, never created or removed), else `qits-system-runner-dot-claude-<id8>`, created at the `Ack` | `qits.system.runner=<id>` (external: none) |
 | the agent caches | `…_M2_VOLUME` / `…_PNPM_VOLUME`, else `qits-system-runner-m2-<id8>` / `qits-system-runner-pnpm-<id8>` | as the credential volume |
 | the login probe | container `qits-system-runner-login-probe-<id8>` (`--rm`) | `qits.system.runner=<id>` |
@@ -770,13 +814,13 @@ frames are this repository's (`SystemRunnerCodec`).
 
     runner → hello{runnerVersion, capabilityVersion, slots, capabilities{docker, arch, os, labels,
              slots, engineId, hostname, credentialVolume, buildkit}, heldLeases}
-    ack{capabilityVersion, slots, slotImages{ci, workspace, desk, agent?}, probeImage, registryMirrors,
+    ack{capabilityVersion, slots, slotImages{ci, workspace, desk, agent?, release?}, probeImage, registryMirrors,
         nodeMirror?{git, artifacts?, images?, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?,
                     eventsUrl?, projectsUrl?, registryUrl?, mirrorUrl?, imageMirrorUrl?},
         nodeMirrorResets?{git, artifacts?, images?},
         adoptedLeases}
     estate{leases:[{leaseId, slotType, desired, spec, specHash, workVolume, adopt{container, volume}}], purges:[name],
-           warmImages:[image]}
+           warmImages:[image], workVolumes:[workKey]}
     runner → inventory{leases:[{leaseId, state, specHash, exitCode, detail,
                        oomKills?, oomEvents?, memoryPeakBytes?, oomKilled?}], volumes:[name],
                        node?{nodeOomKills?, kernelOomKills?, memoryMaxBytes?, memoryTotalBytes?,
@@ -786,13 +830,15 @@ frames are this repository's (`SystemRunnerCodec`).
     healthCheck{requestId} → healthChecked{ok, detail, requestId, checks:[{name, ok, detail, data}]}
     signIn{signInId, harness} → signInProgress{signInId, harness, state, url, userCode, detail} …
     signInCode{signInId, code}   signInCancel{signInId}          (loginState after SUCCEEDED)
+    docker{requestId, op, name, tail, since, argv, timeoutSeconds} → docker-result{requestId, status, body,
+           truncated, exitCode, stderr}
     upgrade{…} … retire{…} … quarantined{…} … reinstated{…}
 
-`slotType` is `CI|WORKSPACE|DESK|AGENT`, `desired` `RUNNING|ENDED`, `state`
+`slotType` is `CI|WORKSPACE|DESK|AGENT|RELEASE`, `desired` `RUNNING|ENDED`, `state`
 `STARTING|RUNNING|EXITED|FAILED|ENDED`, a sign-in's `state`
 `STARTING|AWAITING_CODE|AWAITING_BROWSER|SUCCEEDED|FAILED|EXPIRED|CANCELLED`. `spec` is `{image, env{}, user, limits{memory, memorySwap,
 pidsLimit, cpus, oomScoreAdj}}`; `workVolume` is the lease's **work key** (`ws-<rowId>`,
-`desk-<deskId>`, `agent-<agentId>`, null for CI), from which the runner derives the volume's name. `warmImages` is a
+`desk-<deskId>`, `agent-<agentId>`, `rel-<request>`, null for CI), from which the runner derives the volume's name. `warmImages` is a
 list of full image references (`registry…/qits/workspace:<version>`, or `…@sha256:<digest>`) to keep
 pulled; absent or null is empty, which is what a server before it sends, so it is not a capability
 bump — both codecs ignore a field they do not know. The `?` fields of an `inventory` (qits-1818) are
@@ -814,6 +860,13 @@ false, "artifacts": true, …}`, which a runner before qits-3004 reads as off �
 images-only object is `{"git": false, "images": true, …}`, the git URLs possibly absent. qits-system
 builds it with the thirteen-argument `new NodeMirror(git, artifacts, images, …, registryUrl,
 mirrorUrl, imageMirrorUrl)` and `new NodeMirrorResets(git, artifacts, images)`.
+
+qits-3372 adds, with no capability bump (a peer branches on nothing): `RELEASE` to `slotType`;
+`slotImages.release`, left out while null, so an `Ack` without it is spelled as before and refuses
+every RELEASE lease; the `estate`'s `workVolumes`, always written after `warmImages` and absent read
+as empty; and the `docker` op `LOG_PAGE`. A runner before qits-3372 refuses an estate that names
+RELEASE and a `docker` frame that asks `LOG_PAGE`, so qits-system grants RELEASE only on a target an
+operator gave release memory, and an operator does that only on a runner that runs them.
 
 ## Layout
 

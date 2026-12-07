@@ -149,6 +149,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   private final int slots;
   private final TargetNames names;
   private final TargetVolumes volumes;
+
+  /** The estate's work keys already logged as unnameable, so each is logged once (qits-3372). */
+  private final Set<String> unnameableWorkKeys = ConcurrentHashMap.newKeySet();
   private final LeaseContainers containers;
   private final LeaseLauncher launcher;
   private final LoginProbe loginProbe;
@@ -1363,6 +1366,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       if (stopOutside(listed, session)) {
         session.own().reconcile(listed);
       }
+      holdWorkVolumes(e, session);
       for (LeaseEntry entry : e.leases()) {
         if (closing) {
           return;
@@ -1405,6 +1409,50 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       session.taken(leaseId);
     } else if (!outcome.running() && held) {
       session.released(leaseId);
+    }
+  }
+
+  /**
+   * The estate's {@code workVolumes} (qits-3371, qits-3372): each work volume the target holds that
+   * is not on the node is made, labelled as a lease's work volume is, before any lease is converged
+   * — so a release request's volume exists before its first step. One the same estate purges is
+   * never made. A work key that cannot be part of a name is skipped with one WARN per key. Nothing
+   * is removed here: a volume goes only on a purge.
+   */
+  private void holdWorkVolumes(Estate e, RunnerSession session) {
+    if (e.workVolumes().isEmpty()) {
+      return;
+    }
+    Set<String> here;
+    try {
+      here = new LinkedHashSet<>(session.own().volumes());
+    } catch (RuntimeException listingFailed) {
+      LOG.warnf(
+          "system-runner could not list its volumes to hold the estate's work volumes: %s",
+          listingFailed.getMessage());
+      return;
+    }
+    Set<String> purged = new LinkedHashSet<>(e.purges());
+    for (String key : new LinkedHashSet<>(e.workVolumes())) {
+      String volume;
+      try {
+        volume = volumes.work(key);
+      } catch (IllegalArgumentException unnameable) {
+        if (unnameableWorkKeys.add(key)) {
+          LOG.warnf("system-runner holds no work volume for %s: %s", key, unnameable.getMessage());
+        }
+        continue;
+      }
+      if (here.contains(volume) || purged.contains(volume)) {
+        continue;
+      }
+      ContainersDriver.OpResult made =
+          volumes.ensureWork(session.driver(), key, docker.deadline());
+      if (made.ok()) {
+        LOG.infof("system-runner made the work volume %s", volume);
+      } else {
+        LOG.warnf("system-runner could not make the work volume %s: %s", volume, made.detail());
+      }
     }
   }
 

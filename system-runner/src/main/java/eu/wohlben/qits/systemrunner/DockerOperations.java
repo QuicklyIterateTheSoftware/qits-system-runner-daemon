@@ -112,6 +112,7 @@ final class DockerOperations {
         case STOP -> stop(request);
         case REMOVE -> remove(request);
         case INSPECT_VOLUME -> inspectVolume(request);
+        case LOG_PAGE -> logPage(request);
       };
     } catch (RuntimeException e) {
       LOG.warnf("system-runner's docker %s of %s failed: %s", request.op(), request.name(), e);
@@ -239,6 +240,42 @@ final class DockerOperations {
             || logs.stdoutTruncated()
             || stderr.length() >= ContainerProcess.STDERR_TAIL_CHARS;
     return new DockerResult(request.requestId(), DockerStatus.OK, body.text, truncated, null, null);
+  }
+
+  /**
+   * One page of a container's log (qits-3372): {@code docker logs --timestamps --since <since>},
+   * from {@code 0} when no since is given, so a reader gets a step's log whole, page by page. Its
+   * secrets redacted, its head kept up to {@link #OUTPUT_CAP} and, when cut, cut back to whole
+   * lines; {@code truncated} then says more follows. A single line longer than the cap comes cut,
+   * as the only line of its page. Only stdout: docker writes the container's stderr to its own
+   * stderr, which the runner keeps the tail of only, so a page of both would lose order. A RELEASE
+   * step joins its stderr to its stdout ({@link SlotPolicy#STEP_WRAPPER}).
+   */
+  private DockerResult logPage(Docker request) {
+    String since =
+        request.since() == null || request.since().isBlank() ? "0" : request.since();
+    if (!SINCE.matcher(since).matches()) {
+      return refused(request.requestId(), "since is not a time docker reads: " + since);
+    }
+    Lookup found = container(request);
+    if (found.answer != null) {
+      return found.answer;
+    }
+    RunnerDocker.Result logs =
+        docker.run(DockerArgv.logsSince(docker.binary(), request.name(), since));
+    if (!logs.ok()) {
+      return missingOrFailed(request, logs);
+    }
+    Capped body = cap(redact(logs.stdout(), found.secrets));
+    boolean more = body.truncated || logs.stdoutTruncated();
+    String page = more ? wholeLines(body.text) : body.text;
+    return new DockerResult(request.requestId(), DockerStatus.OK, page, more, null, null);
+  }
+
+  /** {@code text} up to and with its last newline; all of it when it has none. */
+  static String wholeLines(String text) {
+    int last = text.lastIndexOf('\n');
+    return last < 0 ? text : text.substring(0, last + 1);
   }
 
   /**
