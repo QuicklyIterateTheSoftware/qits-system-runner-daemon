@@ -7,6 +7,7 @@ import eu.wohlben.qits.runner.protocol.DomainCodec;
 import eu.wohlben.qits.runner.protocol.RunnerCapabilities;
 import eu.wohlben.qits.runner.toolkit.HostFacts;
 import eu.wohlben.qits.runner.toolkit.HousekeepingPass;
+import eu.wohlben.qits.runner.toolkit.NodeRecords;
 import eu.wohlben.qits.runner.toolkit.OwnResources;
 import eu.wohlben.qits.runner.toolkit.RunnerDocker;
 import eu.wohlben.qits.runner.toolkit.RunnerDomain;
@@ -124,6 +125,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   private static final Logger LOG = Logger.getLogger(SystemRunnerDomain.class);
 
   private static final SystemRunnerCodec CODEC = new SystemRunnerCodec();
+
+  /** The node records' bucket is {@code _service/qits-target-<target id>} (qits-3206). */
+  static final String NODE_RECORDS_PREFIX = "qits-target-";
+
+  /** The node records' one resource attribute of their own: the target id. */
+  static final String TARGET_ID = "qits.target.id";
 
   /**
    * The node's clocks: how often docker is looked at for a change to report, and the login probe's
@@ -320,6 +327,22 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   private ScheduledFuture<?> tick;
   private ScheduledFuture<?> nextProbe;
 
+  /** Where the kernel log is read from (qits-3206). */
+  private final KernelLogSettings kernelLogSettings;
+
+  private final Path stateDir;
+
+  /**
+   * The node readers (qits-3206), made and started at the first session and never again: they are
+   * the node's, not the connection's, so a lost socket stops neither. Guarded by {@link
+   * #nodeRecordsLock}.
+   */
+  private ContainerEvents containerEvents;
+
+  private KernelLog kernelLog;
+
+  private final Object nodeRecordsLock = new Object();
+
   /** Built by {@code RunnerLauncher} from the parsed settings, as every embedder's domain is. */
   public SystemRunnerDomain(RunnerSettings settings) {
     this(settings, ExternalVolumes.NONE);
@@ -373,8 +396,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   }
 
   /**
-   * {@link Main}'s: the same, with the Claude hand-over's kill switch ({@link
-   * ClaudeHandOver#enabled}, {@code QITS_SYSTEM_RUNNER_CLAUDE_HANDOVER}).
+   * The same, with the Claude hand-over's kill switch ({@link ClaudeHandOver#enabled}, {@code
+   * QITS_SYSTEM_RUNNER_CLAUDE_HANDOVER}) and no kernel log.
    */
   SystemRunnerDomain(
       RunnerSettings settings,
@@ -382,6 +405,20 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       BuildkitSettings buildkit,
       CgroupSettings cgroups,
       boolean claudeHandover) {
+    this(settings, external, buildkit, cgroups, claudeHandover, KernelLogSettings.OFF);
+  }
+
+  /**
+   * {@link Main}'s: the same, with where the node's kernel log is read ({@link KernelLogSettings},
+   * {@code QITS_SYSTEM_RUNNER_KMSG}, qits-3206).
+   */
+  SystemRunnerDomain(
+      RunnerSettings settings,
+      ExternalVolumes external,
+      BuildkitSettings buildkit,
+      CgroupSettings cgroups,
+      boolean claudeHandover,
+      KernelLogSettings kernelLog) {
     this(
         settings,
         external,
@@ -392,7 +429,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         SignInProcesses.FORKED,
         PrivateEdge.RESOLV_CONF,
         NodeTunnel.UDP,
-        claudeHandover);
+        claudeHandover,
+        kernelLog);
   }
 
   /** The same, with the runner's own resolv.conf, which {@link PrivateEdge} reads. */
@@ -471,7 +509,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   }
 
   /**
-   * The root, with the Claude hand-over's kill switch (qits-2665). On, and with a qits-egress URL
+   * The same, with the Claude hand-over's kill switch (qits-2665). On, and with a qits-egress URL
    * derived from the server's ({@code https://egress.qits.<domain>/egress}), the login probe hands
    * the node's Claude login to qits-egress and a sign-in sends its login there; otherwise both
    * keep the login on the credential volume, as before.
@@ -487,6 +525,38 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       Path resolvConf,
       NodeTunnel.Probe tunnelProbe,
       boolean claudeHandover) {
+    this(
+        settings,
+        external,
+        buildkit,
+        cgroups,
+        timing,
+        clock,
+        processes,
+        resolvConf,
+        tunnelProbe,
+        claudeHandover,
+        KernelLogSettings.OFF);
+  }
+
+  /**
+   * The root, with where the node's kernel log is read (qits-3206); every other constructor but
+   * {@link Main}'s passes {@link KernelLogSettings#OFF}, so no suite reads this machine's.
+   */
+  SystemRunnerDomain(
+      RunnerSettings settings,
+      ExternalVolumes external,
+      BuildkitSettings buildkit,
+      CgroupSettings cgroups,
+      Timing timing,
+      Clock clock,
+      SignInProcesses processes,
+      Path resolvConf,
+      NodeTunnel.Probe tunnelProbe,
+      boolean claudeHandover,
+      KernelLogSettings kernelLog) {
+    this.kernelLogSettings = kernelLog;
+    this.stateDir = settings.stateDir();
     // qits-2503: the node's facts carry the builder's cap, which only the build plane's settings know;
     // qits-2568: and the width of its gate, which placement caps the image-building CI leases by.
     this.memory =
@@ -756,10 +826,60 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   @Override
   public void onSessionStart(RunnerSession session, List<String> carried) {
     this.session = session;
+    startNodeRecords(session);
     live = false;
     estateThisSession = false;
     pulls.newSession();
     holdRunning(session, null);
+  }
+
+  /**
+   * The node's docker events and kernel log, shipped to the target's own bucket (qits-3206): {@code
+   * _service/qits-target-<target id>}, resource {@code qits.target.id=<target id>} — never the
+   * runner's own log's. Started once, the first time there is a session to ask for the shipper; on
+   * daemon threads of their own, so they never hold the process, never delay a rollover ({@link
+   * #quiescent()} does not count them) and are stopped only by {@link #close}.
+   */
+  private void startNodeRecords(RunnerSession session) {
+    synchronized (nodeRecordsLock) {
+      startNodeRecordsLocked(session);
+    }
+  }
+
+  private void startNodeRecordsLocked(RunnerSession session) {
+    if (containerEvents != null || closing || decommissioning) {
+      return;
+    }
+    NodeRecords records;
+    try {
+      records =
+          session.nodeRecords(
+              NODE_RECORDS_PREFIX + session.runnerId(), Map.of(TARGET_ID, session.runnerId()));
+    } catch (RuntimeException e) {
+      LOG.warnf("system-runner ships no docker events or kernel lines: %s", e.getMessage());
+      return;
+    }
+    containerEvents =
+        new ContainerEvents(
+            docker.binary(),
+            names,
+            stateDir,
+            records,
+            ContainerEvents.FORKED,
+            Clock.systemUTC(),
+            duration -> Thread.sleep(duration.toMillis()),
+            ContainerEvents.HOLD);
+    kernelLog =
+        new KernelLog(
+            kernelLogSettings,
+            stateDir,
+            records,
+            Clock.systemUTC(),
+            duration -> Thread.sleep(duration.toMillis()),
+            KernelLog.RETRY,
+            KernelLog.POLL);
+    containerEvents.start();
+    kernelLog.start();
   }
 
   /**
@@ -1090,6 +1210,14 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    */
   void close() {
     closing = true;
+    synchronized (nodeRecordsLock) {
+      if (containerEvents != null) {
+        containerEvents.close();
+      }
+      if (kernelLog != null) {
+        kernelLog.close();
+      }
+    }
     nodeTunnelUpdate.close();
     signIns.stopAll("the runner stops");
     synchronized (timer) {

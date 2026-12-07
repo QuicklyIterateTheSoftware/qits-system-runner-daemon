@@ -1,6 +1,7 @@
 package eu.wohlben.qits.systemrunner;
 
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
+import java.util.Optional;
 import java.util.regex.Pattern;
 
 /**
@@ -106,6 +107,25 @@ final class TargetNames {
         && name.endsWith(suffix)
         && name.length() > prefix.length() + suffix.length()
         && ID.matcher(name.substring(prefix.length(), name.length() - suffix.length())).matches();
+  }
+
+  /**
+   * The lease id {@link #container} spelled into {@code name}, or empty when {@code name} is not
+   * one of this runner's lease containers — another target's, a builder, anybody's (qits-3206: a
+   * docker event names the container, and the record says which lease it was). The reverse by the
+   * same spelling, so there is no second pattern of the name to drift from this one.
+   */
+  Optional<String> leaseOf(String name) {
+    String prefix = identity.namePrefix() + "-" + LEASE + "-";
+    String suffix = "-" + id8();
+    if (name == null
+        || !name.startsWith(prefix)
+        || !name.endsWith(suffix)
+        || name.length() <= prefix.length() + suffix.length()) {
+      return Optional.empty();
+    }
+    String leaseId = name.substring(prefix.length(), name.length() - suffix.length());
+    return ID.matcher(leaseId).matches() ? Optional.of(leaseId) : Optional.empty();
   }
 
   String id8() {

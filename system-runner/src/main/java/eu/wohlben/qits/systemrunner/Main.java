@@ -31,7 +31,8 @@ import org.jboss.logging.Logger;
  * the build plane's ({@link BuildkitSettings}: {@code …_BUILDKIT_IMAGE}, {@code
  * …_BUILDKIT_MAX_PARALLELISM}, {@code …_BUILDER_CONCURRENT_BUILDS}, {@code
  * …_BUILDKIT_HTTP_REGISTRIES}, {@code …_BUILDKIT_REGISTRY_MIRRORS}), where the node's memory
- * facts are read ({@link CgroupSettings}: {@code …_HOST_CGROUP}, {@code …_VMSTAT}) and the Claude
+ * facts are read ({@link CgroupSettings}: {@code …_HOST_CGROUP}, {@code …_VMSTAT}), where the
+ * kernel log is read ({@link KernelLogSettings}: {@code …_KMSG}, qits-3206) and the Claude
  * hand-over's kill switch ({@link ClaudeHandOver#enabled}: {@code …_CLAUDE_HANDOVER}) — are
  * parsed here from the same environment, in runner mode only, and an invalid one refuses to start
  * with {@link RunnerExit#MISCONFIGURED} and one sentence naming the variable, as the toolkit's own
@@ -91,12 +92,14 @@ public class Main {
     ExternalVolumes external = ExternalVolumes.NONE;
     BuildkitSettings buildkit = BuildkitSettings.DEFAULTS;
     CgroupSettings cgroups = CgroupSettings.DEFAULTS;
+    KernelLogSettings kmsg = KernelLogSettings.DEFAULTS;
     boolean claudeHandover = true;
     if (!answersBeforeQuarkus(args, env)) {
       try {
         external = NodeVolumeRecord.resolve(identity, RunnerSettings.parse(identity, env), env);
         buildkit = BuildkitSettings.parse(identity, env);
         cgroups = CgroupSettings.parse(identity, env);
+        kmsg = KernelLogSettings.parse(identity, env);
         claudeHandover = ClaudeHandOver.enabled(identity, env);
       } catch (RunnerSettings.Invalid invalid) {
         LOG.errorf("%s cannot start: %s. Exiting.", identity.logName(), invalid.getMessage());
@@ -107,9 +110,10 @@ public class Main {
     BuildkitSettings plane = buildkit;
     CgroupSettings memory = cgroups;
     boolean handover = claudeHandover;
+    KernelLogSettings kernelLog = kmsg;
     return RunnerLauncher.main(
         identity,
-        settings -> new SystemRunnerDomain(settings, volumes, plane, memory, handover),
+        settings -> new SystemRunnerDomain(settings, volumes, plane, memory, handover, kernelLog),
         vertx,
         args,
         env,
