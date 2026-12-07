@@ -15,7 +15,7 @@
          every <version> here to the tag it cuts. -->
     <groupId>eu.wohlben.qits</groupId>
     <artifactId>qits-system-runner</artifactId>
-    <version>2026.1207.203259</version>
+    <version>2026.1207.214912</version>
     <packaging>pom</packaging>
 
     <modules>
