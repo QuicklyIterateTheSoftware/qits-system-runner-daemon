@@ -27,8 +27,10 @@ import java.util.Set;
  *   /claude-home      never                           credential volume, rw    credential volume, rw credential volume, rw never
  *   /workspace        container filesystem            work volume              work volume           work volume           work volume
  *   work volume       none                            ws-<rowId>               desk-<deskId>         agent-<agentId>       rel-<request>
- *   caches            ci-git, ci-m2, ci-pnpm,         m2, pnpm                 m2, pnpm              m2, pnpm              none
- *                     ci-daemon, ci-gomod
+ *   caches            ci-git, ci-daemon; and ci-m2,   m2, pnpm                 m2, pnpm              m2, pnpm              none
+ *                     ci-pnpm, ci-gomod only while
+ *                     the node mirror's artifacts
+ *                     option is off (qits-3419)
  *   /run/qits-node    never                           node-git volume          node-git volume       node-git volume       never
  *   artifacts (§)     the node's in the spec env      artifacts.env there      artifacts.env there   artifacts.env there   the spec's
  *   networks          bridge + the build network      the lease network        the lease network     the lease network     the lease network
@@ -303,6 +305,17 @@ enum SlotPolicy {
         String ciPnpm,
         String ciDaemon) {
       this(workVolume, credential, m2, pnpm, ciGit, ciM2, ciPnpm, ciDaemon, null, null);
+    }
+
+    /**
+     * These mounts without CI's dependency caches ({@code ciM2}, {@code ciPnpm}, {@code ciGoMod}):
+     * what a CI lease gets where the node mirror serves its dependencies (qits-3419). Every CI lease
+     * on a node can write those volumes, so a branch build could plant a jar or module that a later
+     * release build reads unchecked; the node mirror is read-only for leases.
+     */
+    Mounts withoutCiDependencyCaches() {
+      return new Mounts(
+          workVolume, credential, m2, pnpm, ciGit, null, null, ciDaemon, nodeGit, null);
     }
   }
 

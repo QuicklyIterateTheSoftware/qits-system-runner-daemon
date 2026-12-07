@@ -19,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import org.jboss.logging.Logger;
 
@@ -137,6 +138,7 @@ final class LeaseLauncher {
   private final ClaudeFirstRun firstRun;
   private final Supplier<String> probeImage;
   private final Supplier<Map<String, String>> nodeArtifacts;
+  private final BooleanSupplier mirrorServesDependencies;
 
   /**
    * @param leaseNetwork the network WORKSPACE, DESK and AGENT leases run on (qits-2269)
@@ -145,6 +147,9 @@ final class LeaseLauncher {
    * @param probeImage the latest {@code Ack.probeImage}, null when the host named none
    * @param nodeArtifacts the node mirror's artifacts values a CI lease created now gets in place of
    *     its spec's (qits-3004, {@link NodeMirrorPlane#ciArtifacts()}); empty while not routed
+   * @param mirrorServesDependencies whether the node mirror's artifacts option is on now ({@link
+   *     NodeMirrorPlane#servesDependencies}): a CI lease created then mounts no dependency cache
+   *     (qits-3419)
    */
   LeaseLauncher(
       RunnerIdentity identity,
@@ -159,7 +164,8 @@ final class LeaseLauncher {
       LeaseNetwork leaseNetwork,
       ClaudeFirstRun firstRun,
       Supplier<String> probeImage,
-      Supplier<Map<String, String>> nodeArtifacts) {
+      Supplier<Map<String, String>> nodeArtifacts,
+      BooleanSupplier mirrorServesDependencies) {
     this.identity = identity;
     this.docker = docker;
     this.names = names;
@@ -173,6 +179,7 @@ final class LeaseLauncher {
     this.firstRun = firstRun;
     this.probeImage = probeImage;
     this.nodeArtifacts = nodeArtifacts;
+    this.mirrorServesDependencies = mirrorServesDependencies;
   }
 
   /**
@@ -384,13 +391,15 @@ final class LeaseLauncher {
           new SlotPolicy.Build(
               plane.names().network(), plane.names().address(), plane.concurrentBuilds());
     }
+    // qits-3419: read once, so the mounts and the volumes made below agree
+    boolean noDependencyCaches = policy.buildNetwork && mirrorServesDependencies.getAsBoolean();
     ContainerSpec container;
     try {
       container =
           policy.containerSpec(
               name,
               entry.spec(),
-              volumes.mounts(workVolume),
+              volumes.mounts(workVolume, noDependencyCaches),
               build,
               leaseNetwork.name(),
               policy.buildNetwork ? nodeArtifacts.get() : Map.of());
@@ -428,7 +437,7 @@ final class LeaseLauncher {
         new ArrayList<>(
             policy.agentVolumes()
                 ? volumes.owned()
-                : policy.caches.isEmpty() ? List.of() : volumes.ciCaches());
+                : policy.caches.isEmpty() ? List.of() : volumes.ciCaches(noDependencyCaches));
     if (policy.nodeGit) {
       // qits-3003: made here too, labelled, so the -v never makes it unlabelled
       nodeVolumes.add(volumes.nodeGit());

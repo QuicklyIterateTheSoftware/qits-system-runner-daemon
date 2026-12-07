@@ -34,6 +34,34 @@ class TargetVolumesTest {
     assertFalse(volumes.owned().contains(volumes.ciGoMod()), "never an agent type's node volume");
   }
 
+  /**
+   * qits-3419: the dependency caches are ci-m2, ci-pnpm and ci-gomod; where the node mirror serves
+   * dependencies a CI lease is given, and makes, only ci-git and ci-daemon; with it off, all five.
+   */
+  @Test
+  void whereTheNodeMirrorServesDependenciesNoCiDependencyCacheIsMountedOrMade() {
+    assertEquals(
+        java.util.List.of(
+            "qits-system-runner-ci-m2-r1",
+            "qits-system-runner-ci-pnpm-r1",
+            "qits-system-runner-ci-gomod-r1"),
+        volumes.ciDependencyCaches());
+    assertEquals(
+        java.util.List.of("qits-system-runner-ci-git-r1", "qits-system-runner-ci-daemon-r1"),
+        volumes.ciCaches(true));
+    assertEquals(volumes.ciCaches(), volumes.ciCaches(false));
+    SlotPolicy.Mounts routed = volumes.mounts("w", true);
+    assertEquals(null, routed.ciM2());
+    assertEquals(null, routed.ciPnpm());
+    assertEquals(null, routed.ciGoMod());
+    assertEquals(volumes.ciGit(), routed.ciGit());
+    assertEquals(volumes.ciDaemon(), routed.ciDaemon());
+    assertEquals(volumes.m2(), routed.m2(), "the agent caches are not this ticket's");
+    assertEquals(volumes.pnpm(), routed.pnpm());
+    assertEquals(volumes.nodeGit(), routed.nodeGit());
+    assertEquals(volumes.mounts("w"), volumes.mounts("w", false));
+  }
+
   /** Pinned to the value before ci-daemon (qits-1809) and ci-gomod (qits-3297) existed. */
   @Test
   void theCiMountsHashIsPinnedToItsValueBeforeTheLaterCiCaches() {

@@ -1044,6 +1044,16 @@ final class NodeMirrorPlane {
   }
 
   /**
+   * Whether {@code config} has the node mirror serve the node's dependencies: its artifacts option
+   * is on and the runner can run it (qits-3419). Read from the configuration, not from whether the
+   * routing is live now, so a mirror that restarts or is not ready yet never brings the shared CI
+   * dependency caches back; a CI lease created then reads from the platform until it is.
+   */
+  static boolean servesDependencies(NodeMirror config) {
+    return config != null && config.artifacts() && refusal(config).isEmpty();
+  }
+
+  /**
    * A Go module prefix the mirror accepts (qits-3357): a lower-case host name with a dot, then path
    * elements. The mirror refuses to start on anything else, so it is refused here first.
    */

@@ -239,6 +239,14 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** A mirror convergence is queued and has not started: a second ask joins it. */
   private final AtomicBoolean mirrorQueued = new AtomicBoolean();
 
+  /**
+   * CI's dependency caches are gone from the node (qits-3419): set once {@link
+   * #retireCiDependencyCaches} saw all three gone while the node mirror serves dependencies, cleared
+   * whenever it does not, since a CI lease then makes them again. Only {@link #mirrorWork} touches
+   * it.
+   */
+  private boolean ciDependencyCachesGone;
+
   private final HealthChecks healthChecks;
   private final Timing timing;
   private final Clock clock;
@@ -665,7 +673,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             leaseNetwork,
             loginProbe.firstRun(),
             () -> ack.probeImage(),
-            mirror::ciArtifacts);
+            mirror::ciArtifacts,
+            () -> NodeMirrorPlane.servesDependencies(ack.nodeMirrorOrOff()));
     this.nodeResolvers = new NodeResolvers(privateEdge, nodeTunnel, clock);
     this.healthChecks = new HealthChecks(docker.deadline().multipliedBy(3));
     TargetHealthChecks.registerDefaults(
@@ -992,11 +1001,50 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
                 if (!decommissioning) {
                   mirror.converge(ack.nodeMirrorOrOff(), ack.nodeMirrorResets());
                   recache();
+                  retireCiDependencyCaches();
                 }
               });
     } catch (RejectedExecutionException closed) {
       mirrorQueued.set(false);
     }
+  }
+
+  /**
+   * CI's dependency caches ({@link TargetVolumes#ciDependencyCaches()}) removed from the node while
+   * the node mirror serves dependencies (qits-3419), after each mirror convergence: no CI lease
+   * created then mounts them, and a CI lease created before keeps its volume until it ends, because
+   * docker refuses to remove a volume a container still uses — that one is tried again at the next
+   * look. Never while the mirror does not serve dependencies: CI leases use them then. Never
+   * throws.
+   */
+  private void retireCiDependencyCaches() {
+    if (!NodeMirrorPlane.servesDependencies(ack.nodeMirrorOrOff())) {
+      ciDependencyCachesGone = false;
+      return;
+    }
+    if (ciDependencyCachesGone) {
+      return;
+    }
+    boolean allGone = true;
+    for (String cache : volumes.ciDependencyCaches()) {
+      try {
+        switch (TargetVolumes.removeUnused(docker, cache)) {
+          case REMOVED ->
+              LOG.infof(
+                  "system-runner removed %s: the node mirror serves CI's dependencies (qits-3419)",
+                  cache);
+          case ABSENT -> {}
+          case KEPT -> {
+            allGone = false;
+            LOG.debugf("system-runner keeps %s while a container still uses it", cache);
+          }
+        }
+      } catch (RuntimeException e) {
+        allGone = false;
+        LOG.warnf("system-runner could not remove %s yet: %s", cache, e.getMessage());
+      }
+    }
+    ciDependencyCachesGone = allGone;
   }
 
   /**

@@ -784,6 +784,98 @@ class EstateReconcileTest {
     assertEquals(1, runsOf(lease(L1)).size(), "the same spec and mounts: left alone");
   }
 
+  /**
+   * qits-3419: with the node mirror's artifacts option on, a CI lease mounts and makes no
+   * dependency cache — only ci-git and ci-daemon — and the runner removes the old ci-m2, ci-pnpm
+   * and ci-gomod volumes, keeping one that a container still uses (docker refuses its rm) and
+   * asking again at a later look.
+   */
+  @Test
+  void withTheArtifactsMirrorOnACiLeaseGetsNoDependencyCacheAndTheOldOnesAreRemovedWhenUnused()
+      throws Exception {
+    NodeMirror artifacts =
+        new NodeMirror(
+            false,
+            true,
+            false,
+            REGISTRY + "qits-mirror-node:2026.1207.1",
+            "node-mirror-client",
+            "s3cr3t",
+            "https://idp.qits.example.eu/idp/token",
+            null,
+            null,
+            null,
+            "https://registry.qits.example.eu",
+            "https://mirror.qits.example.eu",
+            null);
+    SystemRunnerAck withArtifacts =
+        new SystemRunnerAck(ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), artifacts);
+    for (String cache : List.of(CI_GIT, CI_M2, CI_PNPM, CI_DAEMON, CI_GOMOD)) {
+      docker.volume(cache, Map.of("qits.system.runner", TARGET));
+    }
+    docker.answerFor(
+        "volume-rm",
+        CI_M2,
+        1,
+        "",
+        "Error response from daemon: remove " + CI_M2 + ": volume is in use - [c1]");
+    docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
+    docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
+    docker.answerFor("network-inspect", LEASE_NET, 0, "172.30.0.1 \n", "");
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, withArtifacts.extensions()));
+            h.send(new Estate(List.of(ci(L1, H1)), List.of()));
+          }
+        };
+    start();
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    List<String> run = runOf(lease(L1));
+    assertTrue(run.contains(CI_GIT + ":/cache/git"), run::toString);
+    assertTrue(run.contains(CI_DAEMON + ":/caches/ci-daemon"), run::toString);
+    for (String never : List.of(CI_M2, CI_PNPM, CI_GOMOD)) {
+      assertTrue(run.stream().noneMatch(e -> e.contains(never)), never + " in " + run);
+    }
+    assertTrue(
+        run.contains("qits.system.runner.mounts=" + ciMounts()),
+        "the CI mounts hash is unchanged, so no running CI lease is recreated: " + run);
+    awaitTrue(
+        () -> !docker.volumes().containsKey(CI_PNPM) && !docker.volumes().containsKey(CI_GOMOD));
+    assertTrue(docker.volumes().containsKey(CI_M2), "in use: kept");
+    assertTrue(docker.volumes().containsKey(CI_GIT));
+    assertTrue(docker.volumes().containsKey(CI_DAEMON));
+    assertTrue(
+        docker.calls().stream()
+            .noneMatch(c -> c.size() > 1 && c.get(0).equals("volume") && c.contains("-f")),
+        "never forced: " + docker.calls());
+    awaitTrue(
+        () ->
+            docker.calls().stream().filter(c -> c.equals(List.of("volume", "rm", CI_M2))).count()
+                >= 2);
+  }
+
+  /** qits-3419: with the artifacts option off, a CI lease keeps every cache and none is removed. */
+  @Test
+  void withTheArtifactsMirrorOffNoCiCacheIsRemoved() throws Exception {
+    docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
+    docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
+    estateThenAck(ci(L1, H1));
+    start();
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    List<String> run = runOf(lease(L1));
+    for (String cache : List.of(CI_M2, CI_PNPM, CI_GOMOD)) {
+      assertTrue(run.stream().anyMatch(e -> e.startsWith(cache + ":")), cache + " in " + run);
+      assertTrue(docker.volumes().containsKey(cache), cache);
+    }
+    assertTrue(
+        docker.calls().stream()
+            .noneMatch(c -> c.size() > 1 && c.get(0).equals("volume") && c.get(1).equals("rm")),
+        docker.calls()::toString);
+  }
+
   // ---- release steps (qits-3372) ----------------------------------------------------------------
 
   @Test

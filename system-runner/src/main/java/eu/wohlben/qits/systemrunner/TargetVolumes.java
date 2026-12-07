@@ -41,7 +41,10 @@ import java.util.regex.Pattern;
  *       per-version qits-ci-daemon binary qits-ci's lease bootstrap caches there, qits-1809), {@code
  *       qits-system-runner-ci-gomod-<id8>} (the Go module cache, {@code GOMODCACHE}, qits-3297; the
  *       build cache {@code GOCACHE} gets no volume), always the runner's own, created labelled on
- *       the first CI lease and never mounted into a WORKSPACE, DESK or AGENT lease;
+ *       the first CI lease and never mounted into a WORKSPACE, DESK or AGENT lease. While the node
+ *       mirror serves dependencies (its artifacts option is on), a CI lease mounts only {@code
+ *       ci-git} and {@code ci-daemon}, and the runner removes the dependency caches {@code ci-m2},
+ *       {@code ci-pnpm} and {@code ci-gomod} once no container uses them (qits-3419);
  *   <li>the <b>git routing volume</b> ({@code /run/qits-node} of a WORKSPACE, DESK or AGENT lease,
  *       qits-3003): {@code qits-system-runner-node-git-<id8>}, always the runner's own, holding the
  *       {@code gitconfig} {@link NodeMirrorPlane} keeps; never mounted into a CI lease.
@@ -132,6 +135,47 @@ final class TargetVolumes {
   }
 
   /**
+   * {@link #ciCaches()} for a CI lease created now: without {@link #ciDependencyCaches()} where the
+   * node mirror serves the node's dependencies (qits-3419).
+   */
+  List<String> ciCaches(boolean mirrorServesDependencies) {
+    return mirrorServesDependencies ? List.of(ciGit(), ciDaemon()) : ciCaches();
+  }
+
+  /**
+   * CI's dependency caches: {@code ci-m2}, {@code ci-pnpm} and {@code ci-gomod}. Every CI lease on
+   * the node can write them, so a branch build could plant a jar or module there that a later
+   * release build reads with no check. Where the node mirror serves dependencies, no CI lease mounts
+   * them and the runner removes them ({@link #removeUnused}, qits-3419).
+   */
+  List<String> ciDependencyCaches() {
+    return List.of(ciM2(), ciPnpm(), ciGoMod());
+  }
+
+  /** What {@link #removeUnused} did. */
+  enum Removal {
+    /** Docker removed the volume now. */
+    REMOVED,
+    /** The volume was not there. */
+    ABSENT,
+    /** The volume stays: a container still uses it, or docker failed or did not answer. */
+    KEPT
+  }
+
+  /**
+   * {@code docker volume rm} of {@code name}, one of the runner's own node volumes, never forced:
+   * docker refuses to remove a volume that any container mounts, running or stopped, so a lease
+   * that still mounts it keeps it ({@link Removal#KEPT}). Idempotent.
+   */
+  static Removal removeUnused(RunnerDocker docker, String name) {
+    RunnerDocker.Result gone = docker.run(DockerArgv.volumeRm(docker.binary(), name));
+    if (gone.ok()) {
+      return Removal.REMOVED;
+    }
+    return !gone.timedOut() && absent(gone.detail()) ? Removal.ABSENT : Removal.KEPT;
+  }
+
+  /**
    * The node's git routing volume (qits-3003): {@code qits-system-runner-node-git-<id8>}, always
    * the runner's own, made labelled with the other node volumes and mounted into every WORKSPACE,
    * DESK and AGENT lease at {@code /run/qits-node} ({@link NodeMirrorPlane}). Not in {@link
@@ -141,6 +185,15 @@ final class TargetVolumes {
    */
   String nodeGit() {
     return NodeMirrorPlane.nodeGitVolume(identity, targetId);
+  }
+
+  /**
+   * {@link #mounts(String)} for a lease created now: without CI's dependency caches where the node
+   * mirror serves the node's dependencies (qits-3419).
+   */
+  SlotPolicy.Mounts mounts(String workVolume, boolean mirrorServesDependencies) {
+    SlotPolicy.Mounts all = mounts(workVolume);
+    return mirrorServesDependencies ? all.withoutCiDependencyCaches() : all;
   }
 
   /** Every volume a lease of any type may mount, as {@link SlotPolicy.Mounts}. */
@@ -225,6 +278,10 @@ final class TargetVolumes {
    * <p>{@code ciGoMod()} (qits-3297) is kept out for the same reason: a CI container still running
    * at the upgrade keeps its run, and only a lease created after it mounts the Go module cache. A
    * lease without the mount downloads its modules into the container filesystem, as before.
+   *
+   * <p>The CI branch names its caches whether a lease mounts them or not (qits-3419): a CI lease
+   * created without the dependency caches carries the same hash, so turning the node mirror's
+   * artifacts option on or off never recreates a CI lease that runs.
    */
   String mountsHash(SlotPolicy policy, String workVolume) {
     if (!policy.agentVolumes() && policy.workVolume) {

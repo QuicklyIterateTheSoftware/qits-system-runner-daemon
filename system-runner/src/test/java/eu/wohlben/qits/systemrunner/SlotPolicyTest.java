@@ -370,6 +370,36 @@ class SlotPolicyTest {
     assertEquals(4, withoutGoMod.sharedMounts().size(), withoutGoMod.sharedMounts()::toString);
   }
 
+  /**
+   * qits-3419: where the node mirror serves dependencies, a CI lease mounts only the git and daemon
+   * caches — no maven repository, npm/pnpm store or Go module cache another lease can write — and
+   * the agent types' mounts are as they were.
+   */
+  @Test
+  void withoutCiDependencyCachesACiLeaseMountsOnlyTheGitAndDaemonCaches() {
+    SlotPolicy.Mounts mounts = ALL_MOUNTS.withoutCiDependencyCaches();
+    ContainerSpec ci =
+        SlotPolicy.CI.containerSpec(NAME, spec(CI_IMAGE, Map.of(), "1001"), mounts, BUILD, LEASES);
+    assertEquals(
+        List.of(
+            new ContainerSpec.SharedMount("qits-system-runner-ci-git-1a2b3c4d", "/cache/git"),
+            new ContainerSpec.SharedMount(
+                "qits-system-runner-ci-daemon-1a2b3c4d", "/caches/ci-daemon")),
+        ci.sharedMounts());
+    assertTrue(ci.volumeMounts().isEmpty(), ci.volumeMounts()::toString);
+    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+      SlotPolicy policy = SlotPolicy.of(type);
+      assertEquals(
+          policy
+              .containerSpec(NAME, spec(imageOf(type), env(), "1000"), ALL_MOUNTS, BUILD, LEASES)
+              .sharedMounts(),
+          policy
+              .containerSpec(NAME, spec(imageOf(type), env(), "1000"), mounts, BUILD, LEASES)
+              .sharedMounts(),
+          type + ": the agent caches stay");
+    }
+  }
+
   @Test
   void aWorkspaceOrDeskLeaseNeverMountsACiCacheOrGetsBuildkitHost() {
     for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
