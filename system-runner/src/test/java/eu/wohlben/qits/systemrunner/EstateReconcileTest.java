@@ -607,7 +607,10 @@ class EstateReconcileTest {
     assertTrue(stop >= 0 && removed > stop && run > removed, "stop, rm, run: " + calls);
     assertTrue(runOf(lease(L1)).contains("qits.system.runner.spec-hash=" + H1));
     assertEquals(labels, docker.volumes().get(work("ws-42")), "the volume is the work; it stays");
-    assertTrue(docker.calls("volume").stream().noneMatch(c -> c.contains("rm")), calls::toString);
+    assertTrue(
+        docker.calls("volume").stream()
+            .noneMatch(c -> c.contains("rm") && c.contains(work("ws-42"))),
+        calls::toString);
   }
 
   // ---- remove on ENDED, and on absence ----------------------------------------------------------
@@ -746,19 +749,20 @@ class EstateReconcileTest {
     assertTrue(run.contains("BUILDKIT_HOST=tcp://" + BUILDER + ":1234"), run::toString);
     assertTrue(run.contains("qits.system.runner.slot-type=CI"), run::toString);
     assertTrue(run.contains(CI_GIT + ":/cache/git"), run::toString);
-    assertTrue(run.contains(CI_M2 + ":/caches/m2"), run::toString);
-    assertTrue(run.contains(CI_PNPM + ":/caches/pnpm"), run::toString);
     assertTrue(run.contains(CI_DAEMON + ":/caches/ci-daemon"), run::toString);
-    assertTrue(run.contains(CI_GOMOD + ":/caches/go/pkg/mod"), run::toString);
     assertTrue(
-        run.stream().noneMatch(e -> e.endsWith(":/caches/go") || e.endsWith(":/caches/go/build")),
-        "GOCACHE stays per run (qits-3297): " + run);
+        run.stream().noneMatch(e -> e.contains(":/caches/m2") || e.contains(":/caches/pnpm")
+            || e.contains(":/caches/go")),
+        "no shared dependency cache (qits-3463): " + run);
     for (String never : List.of(DOT_CLAUDE, M2, PNPM, "/claude-home", "/workspace")) {
       assertTrue(run.stream().noneMatch(e -> e.contains(never)), never + " in " + run);
     }
     assertFalse(run.contains("CLAUDE_CONFIG_DIR=/claude-home/.claude"));
-    for (String cache : List.of(CI_GIT, CI_M2, CI_PNPM, CI_DAEMON, CI_GOMOD)) {
+    for (String cache : List.of(CI_GIT, CI_DAEMON)) {
       assertEquals(Map.of("qits.system.runner", TARGET), docker.volumes().get(cache), cache);
+    }
+    for (String cache : List.of(CI_M2, CI_PNPM, CI_GOMOD)) {
+      assertFalse(docker.volumes().containsKey(cache), cache + " made");
     }
     List<List<String>> calls = docker.calls();
     List<String> builder =
@@ -856,9 +860,22 @@ class EstateReconcileTest {
                 >= 2);
   }
 
-  /** qits-3419: with the artifacts option off, a CI lease keeps every cache and none is removed. */
+  /**
+   * qits-3463: with the artifacts option off, a CI lease mounts no dependency cache either, and the
+   * runner removes the old ones the same way — never forced, an in-use one kept and asked again.
+   */
   @Test
-  void withTheArtifactsMirrorOffNoCiCacheIsRemoved() throws Exception {
+  void withTheArtifactsMirrorOffACiLeaseGetsNoDependencyCacheEitherAndTheOldOnesAreRemoved()
+      throws Exception {
+    for (String cache : List.of(CI_GIT, CI_M2, CI_PNPM, CI_DAEMON, CI_GOMOD)) {
+      docker.volume(cache, Map.of("qits.system.runner", TARGET));
+    }
+    docker.answerFor(
+        "volume-rm",
+        CI_GOMOD,
+        1,
+        "",
+        "Error response from daemon: remove " + CI_GOMOD + ": volume is in use - [c1]");
     docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
     docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
     estateThenAck(ci(L1, H1));
@@ -866,14 +883,29 @@ class EstateReconcileTest {
 
     awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
     List<String> run = runOf(lease(L1));
-    for (String cache : List.of(CI_M2, CI_PNPM, CI_GOMOD)) {
-      assertTrue(run.stream().anyMatch(e -> e.startsWith(cache + ":")), cache + " in " + run);
-      assertTrue(docker.volumes().containsKey(cache), cache);
+    assertTrue(run.contains(CI_GIT + ":/cache/git"), run::toString);
+    assertTrue(run.contains(CI_DAEMON + ":/caches/ci-daemon"), run::toString);
+    for (String never : List.of(CI_M2, CI_PNPM, CI_GOMOD)) {
+      assertTrue(run.stream().noneMatch(e -> e.contains(never)), never + " in " + run);
     }
     assertTrue(
+        run.contains("qits.system.runner.mounts=" + ciMounts()),
+        "the CI mounts hash is unchanged, so no running CI lease is recreated: " + run);
+    awaitTrue(
+        () -> !docker.volumes().containsKey(CI_M2) && !docker.volumes().containsKey(CI_PNPM));
+    assertTrue(docker.volumes().containsKey(CI_GOMOD), "in use: kept");
+    assertTrue(docker.volumes().containsKey(CI_GIT));
+    assertTrue(docker.volumes().containsKey(CI_DAEMON));
+    assertTrue(
         docker.calls().stream()
-            .noneMatch(c -> c.size() > 1 && c.get(0).equals("volume") && c.get(1).equals("rm")),
-        docker.calls()::toString);
+            .noneMatch(c -> c.size() > 1 && c.get(0).equals("volume") && c.contains("-f")),
+        "never forced: " + docker.calls());
+    awaitTrue(
+        () ->
+            docker.calls().stream()
+                    .filter(c -> c.equals(List.of("volume", "rm", CI_GOMOD)))
+                    .count()
+                >= 2);
   }
 
   // ---- release steps (qits-3372) ----------------------------------------------------------------
@@ -1766,7 +1798,10 @@ class EstateReconcileTest {
         again::toString);
     assertTrue(labelsOf(again).contains("qits.system.runner.generation=1"), again::toString);
     assertTrue(docker.volumes().containsKey(work("ws-42")), "the work volume stays");
-    assertTrue(docker.calls("volume").stream().noneMatch(c -> c.contains("rm")), calls::toString);
+    assertTrue(
+        docker.calls("volume").stream()
+            .noneMatch(c -> c.contains("rm") && c.contains(work("ws-42"))),
+        calls::toString);
 
     created(lease(L1));
     inspected(L1, H1, "[\"100.96.0.1\",\"192.168.188.1\"]", "1");

@@ -10,9 +10,10 @@ import java.util.HexFormat;
 import org.junit.jupiter.api.Test;
 
 /**
- * The CI caches added by qits-1809 (ci-daemon) and qits-3297 (ci-gomod) are mounted into every new
- * CI lease, and leave the CI mounts hash as it was: a CI container still running when the runner is upgraded must read as current, not be
- * stopped and recreated mid-run.
+ * The CI cache added by qits-1809 (ci-daemon) is mounted into every new CI lease, and the
+ * dependency caches dropped by qits-3419 and qits-3463 are not; neither changes the CI mounts hash:
+ * a CI container still running when the runner is upgraded must read as current, not be stopped
+ * and recreated mid-run.
  */
 class TargetVolumesTest {
 
@@ -26,20 +27,12 @@ class TargetVolumesTest {
     assertEquals(volumes.ciDaemon(), volumes.mounts(null).ciDaemon());
   }
 
-  @Test
-  void theGoModuleCacheIsACiCache() {
-    assertEquals("qits-system-runner-ci-gomod-r1", volumes.ciGoMod());
-    assertTrue(volumes.ciCaches().contains(volumes.ciGoMod()));
-    assertEquals(volumes.ciGoMod(), volumes.mounts(null).ciGoMod());
-    assertFalse(volumes.owned().contains(volumes.ciGoMod()), "never an agent type's node volume");
-  }
-
   /**
-   * qits-3419: the dependency caches are ci-m2, ci-pnpm and ci-gomod; where the node mirror serves
-   * dependencies a CI lease is given, and makes, only ci-git and ci-daemon; with it off, all five.
+   * qits-3419, qits-3463: a CI lease is given, and makes, only ci-git and ci-daemon on every target;
+   * ci-m2, ci-pnpm and ci-gomod are the old dependency caches the runner removes.
    */
   @Test
-  void whereTheNodeMirrorServesDependenciesNoCiDependencyCacheIsMountedOrMade() {
+  void noCiDependencyCacheIsMountedOrMade() {
     assertEquals(
         java.util.List.of(
             "qits-system-runner-ci-m2-r1",
@@ -48,18 +41,16 @@ class TargetVolumesTest {
         volumes.ciDependencyCaches());
     assertEquals(
         java.util.List.of("qits-system-runner-ci-git-r1", "qits-system-runner-ci-daemon-r1"),
-        volumes.ciCaches(true));
-    assertEquals(volumes.ciCaches(), volumes.ciCaches(false));
-    SlotPolicy.Mounts routed = volumes.mounts("w", true);
-    assertEquals(null, routed.ciM2());
-    assertEquals(null, routed.ciPnpm());
-    assertEquals(null, routed.ciGoMod());
-    assertEquals(volumes.ciGit(), routed.ciGit());
-    assertEquals(volumes.ciDaemon(), routed.ciDaemon());
-    assertEquals(volumes.m2(), routed.m2(), "the agent caches are not this ticket's");
-    assertEquals(volumes.pnpm(), routed.pnpm());
-    assertEquals(volumes.nodeGit(), routed.nodeGit());
-    assertEquals(volumes.mounts("w"), volumes.mounts("w", false));
+        volumes.ciCaches());
+    SlotPolicy.Mounts mounts = volumes.mounts("w");
+    assertEquals(volumes.ciGit(), mounts.ciGit());
+    assertEquals(volumes.ciDaemon(), mounts.ciDaemon());
+    assertEquals(volumes.m2(), mounts.m2(), "the agent caches are not this ticket's");
+    assertEquals(volumes.pnpm(), mounts.pnpm());
+    assertEquals(volumes.nodeGit(), mounts.nodeGit());
+    for (String old : volumes.ciDependencyCaches()) {
+      assertFalse(volumes.owned().contains(old), "never an agent type's node volume");
+    }
   }
 
   /** Pinned to the value before ci-daemon (qits-1809) and ci-gomod (qits-3297) existed. */

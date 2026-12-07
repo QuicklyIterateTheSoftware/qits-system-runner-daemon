@@ -27,10 +27,7 @@ import java.util.Set;
  *   /claude-home      never                           credential volume, rw    credential volume, rw credential volume, rw never
  *   /workspace        container filesystem            work volume              work volume           work volume           work volume
  *   work volume       none                            ws-<rowId>               desk-<deskId>         agent-<agentId>       rel-<request>
- *   caches            ci-git, ci-daemon; and ci-m2,   m2, pnpm                 m2, pnpm              m2, pnpm              none
- *                     ci-pnpm, ci-gomod only while
- *                     the node mirror's artifacts
- *                     option is off (qits-3419)
+ *   caches            ci-git, ci-daemon (+)           m2, pnpm                 m2, pnpm              m2, pnpm              none
  *   /run/qits-node    never                           node-git volume          node-git volume       node-git volume       never
  *   artifacts (§)     the node's in the spec env      artifacts.env there      artifacts.env there   artifacts.env there   the spec's
  *   networks          bridge + the build network      the lease network        the lease network     the lease network     the lease network
@@ -47,6 +44,8 @@ import java.util.Set;
  *
  *   (*) where the private edge is visible on the node's daemon, its VIP the first resolver
  *   (+) the edge's VIP first with (*); else 100.96.0.1 first where the node tunnel's DNS answers
+ *   (+) no shared dependency cache: every CI lease could write one, so a branch build could plant
+ *       a jar or module a later release build reads unchecked (qits-3419, qits-3463)
  *   (§) qits-3004: while the node mirror's artifacts routing is live ({@link NodeMirrorPlane}), a
  *       CI lease created then has its spec's artifacts variables replaced by the node's; the agent
  *       types read the node's from {@code /run/qits-node/artifacts.env} themselves
@@ -100,7 +99,7 @@ enum SlotPolicy {
       true,
       false,
       false,
-      List.of(Cache.CI_GIT, Cache.CI_M2, Cache.CI_PNPM, Cache.CI_DAEMON, Cache.CI_GOMOD),
+      List.of(Cache.CI_GIT, Cache.CI_DAEMON),
       true,
       true,
       true,
@@ -241,25 +240,12 @@ enum SlotPolicy {
     PNPM("/caches/pnpm"),
     /** CI's git cache: {@code qits-system-runner-ci-git-<id8>}. */
     CI_GIT("/cache/git"),
-    /** CI's maven cache: {@code qits-system-runner-ci-m2-<id8>}. */
-    CI_M2("/caches/m2"),
-    /** CI's pnpm store: {@code qits-system-runner-ci-pnpm-<id8>}. */
-    CI_PNPM("/caches/pnpm"),
     /**
      * CI's qits-ci-daemon cache: {@code qits-system-runner-ci-daemon-<id8>}. qits-ci's lease
      * bootstrap caches the per-version daemon binary here instead of fetching it on every lease
      * (qits-1809); the ci-slot image already has a build-owned {@code /caches/ci-daemon} directory.
      */
-    CI_DAEMON("/caches/ci-daemon"),
-    /**
-     * CI's Go module cache ({@code GOMODCACHE}): {@code qits-system-runner-ci-gomod-<id8>}. Shared
-     * across runs and projects like the maven cache, because {@code go.sum} verifies every module a
-     * build reads from it, so a second Go run downloads no module it already has (qits-3297); the
-     * ci-slot image owns {@code /caches/go/pkg/mod} as {@code build}. {@code GOCACHE} ({@code
-     * /caches/go/build}) deliberately gets no volume and stays per run: build outputs are not
-     * verified, so a shared one would let one run's poisoned output into another's build.
-     */
-    CI_GOMOD("/caches/go/pkg/mod");
+    CI_DAEMON("/caches/ci-daemon");
 
     final String target;
 
@@ -274,8 +260,7 @@ enum SlotPolicy {
    * A type never mounts the others' — CI never the credential volume, the agent caches or a work
    * volume, and WORKSPACE, DESK and AGENT never a CI cache — whatever this record carries. {@code
    * nodeGit} (qits-3003) is the node's git routing volume, which WORKSPACE, DESK and AGENT mount at
-   * {@value #NODE_GIT_TARGET} and CI never; null mounts nothing there. {@code ciGoMod} (qits-3297)
-   * is CI's Go module cache, appended last so the constructors before it keep their meaning.
+   * {@value #NODE_GIT_TARGET} and CI never; null mounts nothing there.
    */
   record Mounts(
       String workVolume,
@@ -283,39 +268,12 @@ enum SlotPolicy {
       String m2,
       String pnpm,
       String ciGit,
-      String ciM2,
-      String ciPnpm,
       String ciDaemon,
-      String nodeGit,
-      String ciGoMod) {
+      String nodeGit) {
 
     /** The agent types' volumes alone. */
     Mounts(String workVolume, String credential, String m2, String pnpm) {
-      this(workVolume, credential, m2, pnpm, null, null, null, null, null, null);
-    }
-
-    /** Every volume but the routing volume, as before qits-3003. */
-    Mounts(
-        String workVolume,
-        String credential,
-        String m2,
-        String pnpm,
-        String ciGit,
-        String ciM2,
-        String ciPnpm,
-        String ciDaemon) {
-      this(workVolume, credential, m2, pnpm, ciGit, ciM2, ciPnpm, ciDaemon, null, null);
-    }
-
-    /**
-     * These mounts without CI's dependency caches ({@code ciM2}, {@code ciPnpm}, {@code ciGoMod}):
-     * what a CI lease gets where the node mirror serves its dependencies (qits-3419). Every CI lease
-     * on a node can write those volumes, so a branch build could plant a jar or module that a later
-     * release build reads unchecked; the node mirror is read-only for leases.
-     */
-    Mounts withoutCiDependencyCaches() {
-      return new Mounts(
-          workVolume, credential, m2, pnpm, ciGit, null, null, ciDaemon, nodeGit, null);
+      this(workVolume, credential, m2, pnpm, null, null, null);
     }
   }
 
@@ -562,13 +520,9 @@ enum SlotPolicy {
             case M2 -> mounts.m2();
             case PNPM -> mounts.pnpm();
             case CI_GIT -> mounts.ciGit();
-            case CI_M2 -> mounts.ciM2();
-            case CI_PNPM -> mounts.ciPnpm();
             case CI_DAEMON -> mounts.ciDaemon();
-            case CI_GOMOD -> mounts.ciGoMod();
           };
       if (volume != null) {
-        // A Mounts from a constructor older than a cache (ciGoMod, qits-3297) mounts nothing there.
         b.shared(volume, cache.target);
       }
     }

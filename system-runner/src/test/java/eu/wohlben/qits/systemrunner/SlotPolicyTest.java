@@ -58,11 +58,8 @@ class SlotPolicyTest {
           "qits_shared_m2",
           "qits_shared_pnpm",
           "qits-system-runner-ci-git-1a2b3c4d",
-          "qits-system-runner-ci-m2-1a2b3c4d",
-          "qits-system-runner-ci-pnpm-1a2b3c4d",
           "qits-system-runner-ci-daemon-1a2b3c4d",
-          null,
-          "qits-system-runner-ci-gomod-1a2b3c4d");
+          null);
   private static final SlotPolicy.Build BUILD =
       new SlotPolicy.Build(
           "qits-system-runner-build-1a2b3c4d",
@@ -78,14 +75,9 @@ class SlotPolicyTest {
     assertTrue(ci.enabled);
     assertFalse(ci.credentialHome, "/claude-home: never");
     assertFalse(ci.workVolume, "/workspace: the container filesystem");
-    assertEquals(
-        List.of(Cache.CI_GIT, Cache.CI_M2, Cache.CI_PNPM, Cache.CI_DAEMON, Cache.CI_GOMOD),
-        ci.caches);
+    assertEquals(List.of(Cache.CI_GIT, Cache.CI_DAEMON), ci.caches, "no dependency cache (qits-3463)");
     assertEquals("/cache/git", Cache.CI_GIT.target);
-    assertEquals("/caches/m2", Cache.CI_M2.target);
-    assertEquals("/caches/pnpm", Cache.CI_PNPM.target);
     assertEquals("/caches/ci-daemon", Cache.CI_DAEMON.target);
-    assertEquals("/caches/go/pkg/mod", Cache.CI_GOMOD.target);
     assertTrue(ci.buildNetwork, "bridge + the build network");
     assertTrue(ci.injectsBuildkitHost);
     assertTrue(ci.capDropAll);
@@ -116,12 +108,8 @@ class SlotPolicyTest {
     assertEquals(
         List.of(
             new ContainerSpec.SharedMount("qits-system-runner-ci-git-1a2b3c4d", "/cache/git"),
-            new ContainerSpec.SharedMount("qits-system-runner-ci-m2-1a2b3c4d", "/caches/m2"),
-            new ContainerSpec.SharedMount("qits-system-runner-ci-pnpm-1a2b3c4d", "/caches/pnpm"),
             new ContainerSpec.SharedMount(
-                "qits-system-runner-ci-daemon-1a2b3c4d", "/caches/ci-daemon"),
-            new ContainerSpec.SharedMount(
-                "qits-system-runner-ci-gomod-1a2b3c4d", "/caches/go/pkg/mod")),
+                "qits-system-runner-ci-daemon-1a2b3c4d", "/caches/ci-daemon")),
         c.sharedMounts());
     Map<String, String> expected = new LinkedHashMap<>(env());
     expected.put("BUILDKIT_HOST", "tcp://qits-system-runner-buildkitd-1a2b3c4d:1234");
@@ -246,11 +234,8 @@ class SlotPolicyTest {
                 "qits-system-runner-m2-1a2b3c4d",
                 "qits-system-runner-pnpm-1a2b3c4d",
                 "qits-system-runner-ci-git-1a2b3c4d",
-                "qits-system-runner-ci-m2-1a2b3c4d",
-                "qits-system-runner-ci-pnpm-1a2b3c4d",
                 "qits-system-runner-ci-daemon-1a2b3c4d",
-                null,
-                "qits-system-runner-ci-gomod-1a2b3c4d"))) {
+                null))) {
       ContainerSpec c =
           SlotPolicy.CI.containerSpec(
               NAME, spec(CI_IMAGE, Map.of(), "1001"), mounts, BUILD, LEASES);
@@ -261,10 +246,7 @@ class SlotPolicyTest {
           List.of(mounts.workVolume(), mounts.credential(), mounts.m2(), mounts.pnpm())) {
         assertFalse(mounted.contains(never), never + " in " + mounted);
       }
-      assertEquals(
-          List.of(
-              mounts.ciGit(), mounts.ciM2(), mounts.ciPnpm(), mounts.ciDaemon(), mounts.ciGoMod()),
-          mounted);
+      assertEquals(List.of(mounts.ciGit(), mounts.ciDaemon()), mounted);
       List<String> targets = new java.util.ArrayList<>();
       c.volumeMounts().forEach(m -> targets.add(m.containerPath()));
       c.sharedMounts().forEach(m -> targets.add(m.containerPath()));
@@ -287,11 +269,8 @@ class SlotPolicyTest {
             ALL_MOUNTS.m2(),
             ALL_MOUNTS.pnpm(),
             ALL_MOUNTS.ciGit(),
-            ALL_MOUNTS.ciM2(),
-            ALL_MOUNTS.ciPnpm(),
             ALL_MOUNTS.ciDaemon(),
-            nodeGit,
-            ALL_MOUNTS.ciGoMod());
+            nodeGit);
     ContainerSpec.SharedMount routing = new ContainerSpec.SharedMount(nodeGit, "/run/qits-node");
     for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
       SlotPolicy policy = SlotPolicy.of(type);
@@ -320,66 +299,16 @@ class SlotPolicyTest {
   }
 
   /**
-   * qits-3297: a CI lease mounts the shared Go module cache at GOMODCACHE, no agent type ever
-   * mounts it, and nothing mounts the per-run GOCACHE or /caches/go itself; a Mounts made by a
-   * constructor older than the cache mounts nothing there.
+   * qits-3419, qits-3463: a CI lease mounts no shared dependency cache — no maven repository,
+   * npm/pnpm store or Go module cache another lease can write — on any target, so nothing at
+   * /caches/m2, /caches/pnpm or /caches/go; only the git and daemon caches. No agent type mounts
+   * anything under /caches/go either.
    */
   @Test
-  void onlyCiMountsTheGoModuleCacheAndNothingMountsTheGoBuildCache() {
-    String goMod = "qits-system-runner-ci-gomod-1a2b3c4d";
+  void aCiLeaseMountsNoSharedDependencyCacheOnlyTheGitAndDaemonCaches() {
     ContainerSpec ci =
         SlotPolicy.CI.containerSpec(
             NAME, spec(CI_IMAGE, Map.of(), "1001"), ALL_MOUNTS, BUILD, LEASES);
-    assertTrue(
-        ci.sharedMounts().contains(new ContainerSpec.SharedMount(goMod, "/caches/go/pkg/mod")),
-        ci.sharedMounts()::toString);
-    for (SlotType type : List.of(SlotType.CI, SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
-      ContainerSpec c =
-          SlotPolicy.of(type)
-              .containerSpec(NAME, spec(imageOf(type), env(), "1000"), ALL_MOUNTS, BUILD, LEASES);
-      List<String> targets = new java.util.ArrayList<>();
-      c.volumeMounts().forEach(m -> targets.add(m.containerPath()));
-      c.sharedMounts().forEach(m -> targets.add(m.containerPath()));
-      assertFalse(targets.contains("/caches/go"), type + " " + targets);
-      assertFalse(targets.contains("/caches/go/build"), type + " " + targets);
-      if (type != SlotType.CI) {
-        assertTrue(
-            c.sharedMounts().stream()
-                .noneMatch(
-                    m -> m.sharedName().equals(goMod) || m.containerPath().startsWith("/caches/go")),
-            type + " " + c.sharedMounts());
-      }
-    }
-    SlotPolicy.Mounts older =
-        new SlotPolicy.Mounts(
-            ALL_MOUNTS.workVolume(),
-            ALL_MOUNTS.credential(),
-            ALL_MOUNTS.m2(),
-            ALL_MOUNTS.pnpm(),
-            ALL_MOUNTS.ciGit(),
-            ALL_MOUNTS.ciM2(),
-            ALL_MOUNTS.ciPnpm(),
-            ALL_MOUNTS.ciDaemon());
-    assertNull(older.ciGoMod());
-    ContainerSpec withoutGoMod =
-        SlotPolicy.CI.containerSpec(NAME, spec(CI_IMAGE, Map.of(), "1001"), older, BUILD, LEASES);
-    assertTrue(
-        withoutGoMod.sharedMounts().stream()
-            .noneMatch(m -> m.containerPath().startsWith("/caches/go")),
-        withoutGoMod.sharedMounts()::toString);
-    assertEquals(4, withoutGoMod.sharedMounts().size(), withoutGoMod.sharedMounts()::toString);
-  }
-
-  /**
-   * qits-3419: where the node mirror serves dependencies, a CI lease mounts only the git and daemon
-   * caches — no maven repository, npm/pnpm store or Go module cache another lease can write — and
-   * the agent types' mounts are as they were.
-   */
-  @Test
-  void withoutCiDependencyCachesACiLeaseMountsOnlyTheGitAndDaemonCaches() {
-    SlotPolicy.Mounts mounts = ALL_MOUNTS.withoutCiDependencyCaches();
-    ContainerSpec ci =
-        SlotPolicy.CI.containerSpec(NAME, spec(CI_IMAGE, Map.of(), "1001"), mounts, BUILD, LEASES);
     assertEquals(
         List.of(
             new ContainerSpec.SharedMount("qits-system-runner-ci-git-1a2b3c4d", "/cache/git"),
@@ -387,16 +316,15 @@ class SlotPolicyTest {
                 "qits-system-runner-ci-daemon-1a2b3c4d", "/caches/ci-daemon")),
         ci.sharedMounts());
     assertTrue(ci.volumeMounts().isEmpty(), ci.volumeMounts()::toString);
-    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
-      SlotPolicy policy = SlotPolicy.of(type);
-      assertEquals(
-          policy
-              .containerSpec(NAME, spec(imageOf(type), env(), "1000"), ALL_MOUNTS, BUILD, LEASES)
-              .sharedMounts(),
-          policy
-              .containerSpec(NAME, spec(imageOf(type), env(), "1000"), mounts, BUILD, LEASES)
-              .sharedMounts(),
-          type + ": the agent caches stay");
+    for (SlotType type : List.of(SlotType.CI, SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+      ContainerSpec c =
+          SlotPolicy.of(type)
+              .containerSpec(NAME, spec(imageOf(type), env(), "1000"), ALL_MOUNTS, BUILD, LEASES);
+      for (ContainerSpec.SharedMount m : c.sharedMounts()) {
+        assertFalse(m.containerPath().startsWith("/caches/go"), type + " " + m);
+        assertFalse(
+            m.sharedName().matches(".*-ci-(m2|pnpm|gomod)-.*"), type + " " + c.sharedMounts());
+      }
     }
   }
 
@@ -779,11 +707,8 @@ class SlotPolicyTest {
             "qits_shared_m2",
             "qits_shared_pnpm",
             "qits-system-runner-ci-git-1a2b3c4d",
-            "qits-system-runner-ci-m2-1a2b3c4d",
-            "qits-system-runner-ci-pnpm-1a2b3c4d",
             "qits-system-runner-ci-daemon-1a2b3c4d",
-            "qits-system-runner-node-git-1a2b3c4d",
-            "qits-system-runner-ci-gomod-1a2b3c4d");
+            "qits-system-runner-node-git-1a2b3c4d");
     LeaseSpec spec =
         new LeaseSpec(RELEASE_IMAGE, stepEnv(), "1001", new Limits("4000m", null, null, null, null));
     ContainerSpec c = release.containerSpec(NAME, spec, mounts, null, LEASES);
