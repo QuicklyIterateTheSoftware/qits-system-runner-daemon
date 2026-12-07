@@ -358,6 +358,14 @@ final class NodeMirrorPlane {
   static final String ENV_ARTIFACTS_DIR = "QITS_MIRROR_NODE_ARTIFACTS_DIR";
 
   /**
+   * The platform's Go module prefix (qits-3357), set only while artifacts is on and the host sent
+   * one: the mirror then answers hosted Go lookups for any other module itself. A host before
+   * qits-3357 sends none, and the variable is left out, so the environment and the stamp are the
+   * ones before it.
+   */
+  static final String ENV_GO_MODULE_PREFIX = "QITS_MIRROR_NODE_GO_MODULE_PREFIX";
+
+  /**
    * The image part's keys (qits-3005), set only while images is on — with {@link #ENV_GIT} and
    * {@link #ENV_REGISTRY_URL}, which it shares with the artifacts part.
    */
@@ -1025,9 +1033,22 @@ final class NodeMirrorPlane {
                   + base.getValue());
         }
       }
+      if (config.goModulePrefix() != null
+          && !GO_MODULE_PREFIX.matcher(config.goModulePrefix()).matches()) {
+        return Optional.of(
+            "the Ack's nodeMirror.goModulePrefix is not a Go module path such as qits.example.org: "
+                + config.goModulePrefix());
+      }
     }
     return Optional.empty();
   }
+
+  /**
+   * A Go module prefix the mirror accepts (qits-3357): a lower-case host name with a dot, then path
+   * elements. The mirror refuses to start on anything else, so it is refused here first.
+   */
+  private static final Pattern GO_MODULE_PREFIX =
+      Pattern.compile("[a-z0-9-]+(\\.[a-z0-9-]+)+(/[A-Za-z0-9._~-]+)*/?");
 
   /**
    * Why the image part of {@code config} cannot run (qits-3005): its {@code registryUrl} and {@code
@@ -1158,6 +1179,9 @@ final class NodeMirrorPlane {
       env.put(ENV_REGISTRY_URL, trimSlash(config.registryUrl()));
       env.put(ENV_MIRROR_URL, trimSlash(config.mirrorUrl()));
       env.put(ENV_ARTIFACTS_DIR, ARTIFACTS_DIR);
+      if (config.goModulePrefix() != null) {
+        env.put(ENV_GO_MODULE_PREFIX, config.goModulePrefix());
+      }
     }
     if (config.images()) {
       env.put(ENV_GIT, String.valueOf(config.git()));

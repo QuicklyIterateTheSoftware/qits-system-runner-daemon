@@ -21,7 +21,7 @@ import java.util.Map;
  *    "githostUrl": "https://githost.qits.&lt;d&gt;/git", "eventsUrl": "https://events.qits.&lt;d&gt;",
  *    "projectsUrl": "https://projects.qits.&lt;d&gt;",
  *    "registryUrl": "https://registry.qits.&lt;d&gt;", "mirrorUrl": "https://mirror.qits.&lt;d&gt;",
- *    "imageMirrorUrl": "https://mirror.qits.&lt;d&gt;"}
+ *    "imageMirrorUrl": "https://mirror.qits.&lt;d&gt;", "goModulePrefix": "qits.&lt;d&gt;"}
  * </pre>
  *
  * <p>Strictly additive (qits-3004): {@code artifacts}, {@code registryUrl} and {@code mirrorUrl}
@@ -34,6 +34,10 @@ import java.util.Map;
  * while false or null, an absent {@code images} read as false, an images-only object {@code {"git":
  * false, "images": true, …}} with the git addresses possibly absent. {@code registryUrl} is shared:
  * the host sends it while artifacts or images is on.
+ *
+ * <p>{@code goModulePrefix} (qits-3357) is additive the same way: left out while null, an absent
+ * one read as null. A runner before it ignores the key, as a decoder reads only the keys it knows;
+ * a runner after it, talking to a host before it, gets null and leaves the mirror's variable unset.
  *
  * <p>All off carries nothing else, and a decoded off is always {@link #OFF}, whatever else the
  * object held. {@link #toString()} never prints the client secret: a record's own would, and an
@@ -57,6 +61,9 @@ import java.util.Map;
  *     or off
  * @param imageMirrorUrl qits-mirror's public base for the image part (qits-3005), {@code
  *     https://mirror.qits.<d>}; null when unknown or images is off
+ * @param goModulePrefix the platform's Go module prefix (qits-3357), {@code qits.<d>}, which the
+ *     mirror answers hosted Go lookups for other modules without the platform by; null when
+ *     unknown or artifacts is off
  */
 public record NodeMirror(
     boolean git,
@@ -71,12 +78,45 @@ public record NodeMirror(
     String projectsUrl,
     String registryUrl,
     String mirrorUrl,
-    String imageMirrorUrl) {
+    String imageMirrorUrl,
+    String goModulePrefix) {
 
   /** Off: {@code {"git": false}}. What an {@code Ack} without the key means too. */
   public static final NodeMirror OFF =
       new NodeMirror(
-          false, false, false, null, null, null, null, null, null, null, null, null, null);
+          false, false, false, null, null, null, null, null, null, null, null, null, null, null);
+
+  /** Every option and address, without a Go module prefix: the object before qits-3357. */
+  public NodeMirror(
+      boolean git,
+      boolean artifacts,
+      boolean images,
+      String image,
+      String clientId,
+      String clientSecret,
+      String tokenUrl,
+      String githostUrl,
+      String eventsUrl,
+      String projectsUrl,
+      String registryUrl,
+      String mirrorUrl,
+      String imageMirrorUrl) {
+    this(
+        git,
+        artifacts,
+        images,
+        image,
+        clientId,
+        clientSecret,
+        tokenUrl,
+        githostUrl,
+        eventsUrl,
+        projectsUrl,
+        registryUrl,
+        mirrorUrl,
+        imageMirrorUrl,
+        null);
+  }
 
   /** Git alone, as before qits-3004: no artifacts, no images, no registry or mirror url. */
   public NodeMirror(
@@ -99,6 +139,7 @@ public record NodeMirror(
         githostUrl,
         eventsUrl,
         projectsUrl,
+        null,
         null,
         null,
         null);
@@ -124,8 +165,8 @@ public record NodeMirror(
 
   /**
    * The wire object: {@code {"git": false}} when both options are off, else every key in the order
-   * above — {@code artifacts}, {@code images}, {@code registryUrl}, {@code mirrorUrl} and {@code
-   * imageMirrorUrl} only when true or set.
+   * above — {@code artifacts}, {@code images}, {@code registryUrl}, {@code mirrorUrl}, {@code
+   * imageMirrorUrl} and {@code goModulePrefix} only when true or set.
    */
   public Map<String, Object> toWire() {
     Map<String, Object> map = new LinkedHashMap<>();
@@ -154,6 +195,9 @@ public record NodeMirror(
     }
     if (imageMirrorUrl != null) {
       map.put(Field.IMAGE_MIRROR_URL, imageMirrorUrl);
+    }
+    if (goModulePrefix != null) {
+      map.put(Field.GO_MODULE_PREFIX, goModulePrefix);
     }
     return map;
   }
@@ -185,7 +229,8 @@ public record NodeMirror(
         WireMaps.str(wire, Field.PROJECTS_URL),
         WireMaps.str(wire, Field.REGISTRY_URL),
         WireMaps.str(wire, Field.MIRROR_URL),
-        WireMaps.str(wire, Field.IMAGE_MIRROR_URL));
+        WireMaps.str(wire, Field.IMAGE_MIRROR_URL),
+        WireMaps.str(wire, Field.GO_MODULE_PREFIX));
   }
 
   private static boolean flag(Map<String, Object> wire, String key) {
@@ -226,6 +271,8 @@ public record NodeMirror(
         + mirrorUrl
         + ", imageMirrorUrl="
         + imageMirrorUrl
+        + ", goModulePrefix="
+        + goModulePrefix
         + "]";
   }
 }

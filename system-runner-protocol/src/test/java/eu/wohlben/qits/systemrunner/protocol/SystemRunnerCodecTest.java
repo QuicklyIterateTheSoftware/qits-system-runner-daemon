@@ -1276,4 +1276,71 @@ class SystemRunnerCodecTest {
       }
     }
   }
+
+  // --- the Go module prefix (qits-3357) -----------------------------------------------------------
+
+  private static final NodeMirror WITH_PREFIX =
+      new NodeMirror(
+          true,
+          true,
+          true,
+          "registry.qits.example.eu/qits/qits-mirror-node:2026.1206.1",
+          "node-mirror-client",
+          "s3cr3t-value",
+          "https://idp.qits.example.eu/idp/token",
+          "https://githost.qits.example.eu/git",
+          "https://events.qits.example.eu",
+          "https://projects.qits.example.eu",
+          "https://registry.qits.example.eu",
+          "https://mirror.qits.example.eu",
+          "https://mirror.qits.example.eu",
+          "qits.example.eu");
+
+  @Test
+  void theGoModulePrefixRoundTripsThroughTheAckAsTheLastKey() {
+    SystemRunnerAck ext = new SystemRunnerAck(SlotImages.NONE, null, null, WITH_PREFIX);
+    Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), ext.extensions()));
+    SystemRunnerAck decoded = SystemRunnerAck.of((Ack) CODEC.decode(ackWire));
+    assertEquals(ext, decoded);
+    assertEquals("qits.example.eu", decoded.nodeMirrorOrOff().goModulePrefix());
+    assertTrue(
+        Json.write(ackWire)
+            .contains(
+                "\"imageMirrorUrl\":\"https://mirror.qits.example.eu\","
+                    + "\"goModulePrefix\":\"qits.example.eu\"}"),
+        Json.write(ackWire));
+    assertTrue(WITH_PREFIX.toString().contains("goModulePrefix=qits.example.eu"));
+  }
+
+  @Test
+  void aHostBeforeTheGoModulePrefixSendsNoneAndANewRunnerReadsNull() {
+    // ALL_ON is built with the thirteen-argument constructor, as a host before qits-3357 builds it.
+    Map<String, Object> wire = ALL_ON.toWire();
+    assertFalse(wire.containsKey("goModulePrefix"), "null is left out: the spelling before it");
+    NodeMirror decoded = NodeMirror.of(wire);
+    assertEquals(null, decoded.goModulePrefix());
+    assertEquals(ALL_ON, decoded);
+  }
+
+  @Test
+  void aRunnerReadsOnlyTheKeysItKnowsSoAnOldRunnerIgnoresTheGoModulePrefix() {
+    // An old runner's decoder is this decoder without the new key: every other field is read the
+    // same with or without it, and a key no decoder knows is ignored, as the new one is by old code.
+    Map<String, Object> wire = new LinkedHashMap<>(WITH_PREFIX.toWire());
+    wire.remove("goModulePrefix");
+    assertEquals(ALL_ON, NodeMirror.of(wire));
+    Map<String, Object> unknown = new LinkedHashMap<>(WITH_PREFIX.toWire());
+    unknown.put("aKeyFromALaterHost", "x");
+    assertEquals(WITH_PREFIX, NodeMirror.of(unknown));
+  }
+
+  @Test
+  void anOffMirrorCarriesNoGoModulePrefix() {
+    Map<String, Object> stray = new LinkedHashMap<>(WITH_PREFIX.toWire());
+    stray.put("git", false);
+    stray.put("artifacts", false);
+    stray.put("images", false);
+    assertEquals(NodeMirror.OFF, NodeMirror.of(stray));
+    assertEquals(Map.of("git", false), NodeMirror.OFF.toWire());
+  }
 }

@@ -255,6 +255,9 @@ public final class SystemRunnerProtocol {
     // nodeMirrorResets' images key
     public static final String IMAGES = "images";
     public static final String IMAGE_MIRROR_URL = "imageMirrorUrl";
+    // qits-3357: the platform's Go module prefix, qits.<d>, for the artifacts part; left out while
+    // null like the keys above, and a runner before it ignores it
+    public static final String GO_MODULE_PREFIX = "goModulePrefix";
     // the Ack extension, qits-3021: each node mirror option's reset generation, absent while none
     // was ever asked; its git key is GIT above
     public static final String NODE_MIRROR_RESETS = "nodeMirrorResets";

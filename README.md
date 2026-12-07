@@ -636,7 +636,8 @@ new install line: qits-system re-sends its `Ack`, and the runner converges at on
 - The `Ack`'s `githostUrl` must be an `https` URL of host, port and plain path characters — it goes
   into a git config file every lease reads — and every other key git needs must be there; with
   artifacts on, `registryUrl` and `mirrorUrl` must be plain `https` URLs too, and with images on
-  `registryUrl` and `imageMirrorUrl`. One that is not
+  `registryUrl` and `imageMirrorUrl`. A `goModulePrefix`, when sent with artifacts on, must be a Go
+  module path such as `qits.example.org` (the mirror refuses to start on any other). One that is not
   runs no mirror (one WARN per `Ack` that says so) and routes nothing.
 
 **The routing file.** The runner keeps `gitconfig` in the git routing volume, which every
@@ -772,7 +773,8 @@ frames are this repository's (`SystemRunnerCodec`).
              slots, engineId, hostname, credentialVolume, buildkit}, heldLeases}
     ack{capabilityVersion, slots, slotImages{ci, workspace, desk, agent?}, probeImage, registryMirrors,
         nodeMirror?{git, artifacts?, images?, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?,
-                    eventsUrl?, projectsUrl?, registryUrl?, mirrorUrl?, imageMirrorUrl?},
+                    eventsUrl?, projectsUrl?, registryUrl?, mirrorUrl?, imageMirrorUrl?,
+                    goModulePrefix?},
         nodeMirrorResets?{git, artifacts?, images?},
         adoptedLeases}
     estate{leases:[{leaseId, slotType, desired, spec, specHash, workVolume, adopt{container, volume}}], purges:[name],
@@ -813,7 +815,13 @@ false, "artifacts": true, …}`, which a runner before qits-3004 reads as off �
 `registryUrl` with artifacts) and `images` to `nodeMirrorResets`, additive the same way: an
 images-only object is `{"git": false, "images": true, …}`, the git URLs possibly absent. qits-system
 builds it with the thirteen-argument `new NodeMirror(git, artifacts, images, …, registryUrl,
-mirrorUrl, imageMirrorUrl)` and `new NodeMirrorResets(git, artifacts, images)`.
+mirrorUrl, imageMirrorUrl)` and `new NodeMirrorResets(git, artifacts, images)`. qits-3357 adds
+`goModulePrefix` (`qits.<d>`, the platform's Go module prefix) to `nodeMirror`, additive the same
+way: left out while null, absent read as null, ignored by a runner before it. While artifacts is on
+and it is set, the runner passes it to the mirror as `QITS_MIRROR_NODE_GO_MODULE_PREFIX`; a changed
+value moves the stamp and replaces the mirror like any other environment change, routing emptied
+first. qits-system builds it with the fourteen-argument constructor, `goModulePrefix` last; the
+thirteen-argument one stays and sends none.
 
 ## Layout
 

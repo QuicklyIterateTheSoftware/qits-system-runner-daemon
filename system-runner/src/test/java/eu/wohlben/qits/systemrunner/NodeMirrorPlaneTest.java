@@ -1607,4 +1607,85 @@ class NodeMirrorPlaneTest {
     }
     return -1;
   }
+
+  // --- the Go module prefix (qits-3357) -----------------------------------------------------------
+
+  private static NodeMirror withPrefix(NodeMirror base, String prefix) {
+    return new NodeMirror(
+        base.git(), base.artifacts(), base.images(), base.image(), base.clientId(),
+        base.clientSecret(), base.tokenUrl(), base.githostUrl(), base.eventsUrl(),
+        base.projectsUrl(), base.registryUrl(), base.mirrorUrl(), base.imageMirrorUrl(), prefix);
+  }
+
+  @Test
+  void theGoModulePrefixIsPassedOnlyWhileArtifactsIsOnAndOnlyWhenSent() {
+    String key = "QITS_MIRROR_NODE_GO_MODULE_PREFIX";
+    assertEquals(
+        "qits.example.eu",
+        NodeMirrorPlane.environment(withPrefix(BOTH, "qits.example.eu"), GATEWAY).get(key));
+    assertEquals(
+        "qits.example.eu",
+        NodeMirrorPlane.environment(withPrefix(ARTIFACTS_ONLY, "qits.example.eu"), GATEWAY).get(key));
+    assertFalse(NodeMirrorPlane.environment(BOTH, GATEWAY).containsKey(key), "a host before it");
+    assertFalse(
+        NodeMirrorPlane.environment(withPrefix(ON, "qits.example.eu"), GATEWAY).containsKey(key),
+        "artifacts off");
+    assertFalse(
+        NodeMirrorPlane.environment(withPrefix(GIT_AND_IMAGES, "qits.example.eu"), GATEWAY, BUILD_GW)
+            .containsKey(key),
+        "images without artifacts");
+  }
+
+  @Test
+  void theStampMovesWithTheGoModulePrefixAndHoldsWithoutIt() {
+    String before = plane.desired(BOTH, GATEWAY).stamp();
+    assertEquals(before, plane.desired(withPrefix(BOTH, null), GATEWAY).stamp(), "absent: unchanged");
+    String with = plane.desired(withPrefix(BOTH, "qits.example.eu"), GATEWAY).stamp();
+    assertNotEquals(before, with);
+    assertNotEquals(with, plane.desired(withPrefix(BOTH, "qits.example.org"), GATEWAY).stamp());
+    assertEquals(
+        plane.desired(ON, GATEWAY).stamp(),
+        plane.desired(withPrefix(ON, "qits.example.eu"), GATEWAY).stamp(),
+        "artifacts off: the prefix shapes nothing");
+  }
+
+  @Test
+  void aMalformedGoModulePrefixIsRefused() {
+    for (String bad : List.of("", "localhost", "Qits.example.eu", "qits.example.eu\nX=1", "https://qits.example.eu")) {
+      assertTrue(NodeMirrorPlane.refusal(withPrefix(BOTH, bad)).isPresent(), bad);
+    }
+    assertTrue(NodeMirrorPlane.refusal(withPrefix(BOTH, "qits.example.eu")).isEmpty());
+    assertTrue(NodeMirrorPlane.refusal(withPrefix(ON, "not checked while artifacts is off")).isEmpty());
+  }
+
+  @Test
+  void aNewGoModulePrefixReplacesTheMirrorWithTheRoutingEmptiedFirst() throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    docker.volume(ARTIFACTS_VOLUME, Map.of("qits.system.runner.mirror", "artifacts"));
+    mirrorIs(plane.desired(BOTH, GATEWAY).stamp(), "running", "healthy");
+    plane.converge(BOTH);
+    assertEquals(ROUTING, plane.written());
+    int before = docker.calls().size();
+
+    NodeMirror prefixed = withPrefix(BOTH, "qits.example.eu");
+    plane.converge(prefixed);
+
+    List<List<String>> calls =
+        docker.calls().subList(before, docker.calls().size()).stream()
+            .map(FakeDocker::withoutConfig)
+            .toList();
+    int emptied =
+        indexOf(
+            calls,
+            c -> c.contains(NodeMirrorPlane.WRITER_ARG0)
+                && c.contains(NodeMirrorPlane.CONTENT_ENV + "="));
+    int stopped = indexOf(calls, c -> c.equals(List.of("stop", "-t", "10", MIRROR)));
+    assertTrue(emptied >= 0 && emptied < stopped, "routing emptied before the mirror stops: " + calls);
+    assertTrue(
+        calls.stream()
+            .anyMatch(
+                c -> c.contains(MIRROR)
+                    && c.contains("QITS_MIRROR_NODE_GO_MODULE_PREFIX=qits.example.eu")),
+        "the new mirror carries the prefix: " + calls);
+  }
 }
