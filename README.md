@@ -180,6 +180,22 @@ tried again by this process. The log names both digests and the served release:
 <version>)`. A host without the binary and its unit has not joined: one INFO line, and no more
 checks. The restart drops the tunnel for a few seconds.
 
+**The node's `tunnel.json` follows network-access** (qits-3259, `NodeTunnelFile`). The join writes
+`/etc/qits/node-tunnel/tunnel.json` once; after each round above, on a joined node, the runner asks
+`https://network-access.<parent>/network-access/api/nodes/<targetId>/tunnel` with its own bearer
+(network-access admits it once qits-idp states `context_id` on the runner's token). Any answer but
+a valid 200 leaves the node as it is: a 403, a 404, a 409 or no connection is logged once when it
+starts, and at DEBUG while it stays. The answer is validated as the access client validates it,
+and it may change only `edge.routedCidrs` and `edge.mtu`: a different peer, tunnel address, edge
+key, endpoint, tunnel network, DNS address or domain is refused, and such a node joins again with
+the install line. An answer equal to the file writes nothing. Otherwise the same helper (modes
+`tunnel-read`, `tunnel-install`, `tunnel-restore`) keeps the file as `tunnel.json.old`, swaps the
+new one in (0600) and restarts `qits-node-tunnel`; the unit must stay up as for a new binary, or
+the old file goes back. When the tunnel's DNS (`100.96.0.1`) answered the runner before the
+restart, it must answer again within 60 s, or the runner puts `tunnel.json.old` back and restarts
+the unit. An answer put back is not tried again by this process. The restart drops the tunnel for a
+few seconds, once per change.
+
 Off the platform host, a lease no resolver edge took may still resolve private names
 through the **node tunnel** (qits-2068, `NodeTunnel`): where the target's host runs the node
 tunnel, the runner's container — on `bridge`, like a CI lease — reaches the private edge's tunnel and

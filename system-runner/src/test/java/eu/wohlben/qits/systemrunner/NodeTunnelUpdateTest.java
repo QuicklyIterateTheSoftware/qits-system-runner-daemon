@@ -235,6 +235,54 @@ class NodeTunnelUpdateTest {
   }
 
   @Test
+  void theFileIsRefreshedAfterEachRoundOfAJoinedNodeOnly() throws Exception {
+    List<String> rounds = new ArrayList<>();
+    NodeTunnelFile.Host none =
+        new NodeTunnelFile.Host() {
+          @Override
+          public Optional<String> read() {
+            rounds.add("read");
+            return Optional.empty();
+          }
+
+          @Override
+          public RunnerDocker.Result installFile(String sha256) {
+            throw new AssertionError("nothing to install");
+          }
+
+          @Override
+          public RunnerDocker.Result restore() {
+            throw new AssertionError("nothing to restore");
+          }
+        };
+    for (Optional<String> digest : List.of(Optional.of(OLD_SHA), Optional.of("absent"))) {
+      rounds.clear();
+      NodeTunnelUpdate u =
+          update(digest, 0, new NodeTunnelUpdate.Answer(304, new byte[0], null, null))
+              .withFile(
+                  new NodeTunnelFile(
+                      "https://network-access.qits.example.eu/network-access",
+                      "28272007-0418-45c1-97f3-6505a89c6502",
+                      dir,
+                      none,
+                      (url, bearer, known) -> {
+                        rounds.add("fetch");
+                        return new NodeTunnelUpdate.Answer(403, new byte[0], null, null);
+                      },
+                      () -> () -> CompletableFuture.completedFuture("the-bearer"),
+                      NodeTunnel.NEVER,
+                      "system.qits.example.eu",
+                      d -> {}));
+      var round = NodeTunnelUpdate.class.getDeclaredMethod("checkSafely");
+      round.setAccessible(true);
+      round.invoke(u);
+      assertEquals(
+          digest.get().equals("absent") ? List.of() : List.of("fetch"), rounds, digest.get());
+      u.close();
+    }
+  }
+
+  @Test
   void anUnreadableHostIsAskedAgainNextRound() {
     NodeTunnelUpdate u = update(Optional.empty(), 0, served(NEW));
     assertTrue(u.check());

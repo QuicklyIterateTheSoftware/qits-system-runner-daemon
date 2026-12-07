@@ -52,6 +52,9 @@ import org.jboss.logging.Logger;
  *       the unit restarted again, and the digest is not tried again in this process.
  * </ol>
  *
+ * <p>After each round, while the node has joined, {@link NodeTunnelFile} refreshes the node's
+ * {@code tunnel.json} through the same helper (qits-3259).
+ *
  * <p>The log names both digests and the served release ({@code X-Qits-Version}). The helper is the
  * runner's own image, privileged with the host's PID namespace: it reaches the host's files through
  * {@code /proc/1/root} and its systemd through {@code nsenter -t 1}. Its fixed name makes a second
@@ -74,7 +77,9 @@ final class NodeTunnelUpdate {
   static final String VERSION_HEADER = "X-Qits-Version";
 
   /**
-   * The helper's script; {@code $1} is the mode, {@code $2} the staged binary's digest. {@code
+   * The helper's script; {@code $1} is the mode — {@code digest}, {@code install}, {@code
+   * tunnel-read}, {@code tunnel-install} or {@code tunnel-restore} — {@code $2} the staged file's
+   * digest. {@code
    * QITS_HOST_ROOT} and {@code QITS_STAGE} are unset in production and point the suite at a
    * directory.
    */
@@ -87,10 +92,15 @@ final class NodeTunnelUpdate {
       U=qits-node-tunnel
       if [ ! -f "$H/etc/systemd/system/$U.service" ] || [ ! -f "$B" ]; then
         echo absent
-        [ "$1" = digest ] && exit 0
+        case "$1" in digest|tunnel-read) exit 0 ;; esac
         exit 10
       fi
       if [ "$1" = digest ]; then sha256sum "$B" | cut -d' ' -f1; exit 0; fi
+      F=$H/etc/qits/node-tunnel/tunnel.json
+      if [ "$1" = tunnel-read ]; then
+        if [ -f "$F" ]; then cat "$F"; else echo absent; fi
+        exit 0
+      fi
       host() { nsenter -t 1 -m -u -i -n -p -- "$@"; }
       up() {
         host systemctl restart "$U" || return 1
@@ -98,6 +108,27 @@ final class NodeTunnelUpdate {
         sleep 7; b=$(host systemctl show -p MainPID --value "$U")
         [ "$(host systemctl is-active "$U")" = active ] && [ -n "$a" ] && [ "$a" != 0 ] && [ "$a" = "$b" ]
       }
+      if [ "$1" = tunnel-install ]; then
+        cp "$S/node-tunnel/tunnel.json" "$F.new" && chmod 0600 "$F.new" \\
+          || { rm -f "$F.new"; echo "could not stage $F.new"; exit 11; }
+        if [ "$(sha256sum "$F.new" | cut -d' ' -f1)" != "$2" ]; then
+          rm -f "$F.new"; echo "the staged file is not $2"; exit 11
+        fi
+        cp -p "$F" "$F.old" || { rm -f "$F.new"; echo "could not keep $F.old"; exit 11; }
+        mv -f "$F.new" "$F" || { rm -f "$F.new"; echo "could not swap $F"; exit 11; }
+        if up; then echo updated; exit 0; fi
+        cp -p "$F.old" "$F.new" && mv -f "$F.new" "$F"
+        if up; then echo "rolled back"; exit 20; fi
+        echo "rolled back, and the old file does not stay up either"; exit 21
+      fi
+      if [ "$1" = tunnel-restore ]; then
+        [ -f "$F.old" ] || { echo "no $F.old"; exit 11; }
+        cp -p "$F.old" "$F.new" && mv -f "$F.new" "$F" \\
+          || { rm -f "$F.new"; echo "could not restore $F"; exit 11; }
+        if up; then echo restored; exit 0; fi
+        echo "restored, and the unit does not stay up"; exit 21
+      fi
+      [ "$1" = install ] || { echo "unknown mode $1"; exit 2; }
       cp "$S/node-tunnel/qits-node-tunnel" "$B.new" && chmod 0755 "$B.new" \\
         || { rm -f "$B.new"; echo "could not stage $B.new"; exit 11; }
       if [ "$(sha256sum "$B.new" | cut -d' ' -f1)" != "$2" ]; then
@@ -143,6 +174,7 @@ final class NodeTunnelUpdate {
   private String hostDigest;
   private final List<String> refused = new ArrayList<>();
   private boolean started;
+  private NodeTunnelFile file;
 
   NodeTunnelUpdate(
       String url,
@@ -164,6 +196,12 @@ final class NodeTunnelUpdate {
               return t;
             });
     executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+  }
+
+  /** Refresh {@code file} after each round as well; before {@link #start}. */
+  NodeTunnelUpdate withFile(NodeTunnelFile file) {
+    this.file = file;
+    return this;
   }
 
   /** Begin the schedule; once per process, a later call changes nothing. */
@@ -195,10 +233,14 @@ final class NodeTunnelUpdate {
   }
 
   private void checkSafely() {
+    boolean joined = true;
     try {
-      check();
+      joined = check();
     } catch (RuntimeException e) {
       LOG.warnf("system-runner could not check qits-node-tunnel: %s", e.getMessage());
+    }
+    if (joined && file != null) {
+      file.roundSafely();
     }
   }
 
@@ -412,9 +454,12 @@ final class NodeTunnelUpdate {
             .build());
   }
 
+  /** Both sides of the node: the binary's and {@code tunnel.json}'s. */
+  interface NodeHost extends Host, NodeTunnelFile.Host {}
+
   /** The production node: helpers from the runner's own image, through {@code docker}. */
-  static Host dockerHost(RunnerIdentity identity, String runnerId, RunnerDocker docker) {
-    return new Host() {
+  static NodeHost dockerHost(RunnerIdentity identity, String runnerId, RunnerDocker docker) {
+    return new NodeHost() {
       private String image;
 
       private Optional<String> image() {
@@ -464,11 +509,53 @@ final class NodeTunnelUpdate {
         return docker.run(
             helperArgv(docker.binary(), identity, runnerId, own.get(), "install", sha256));
       }
+
+      @Override
+      public Optional<String> read() {
+        Optional<String> own = image();
+        if (own.isEmpty()) {
+          return Optional.empty();
+        }
+        RunnerDocker.Result read =
+            docker.run(
+                helperArgv(docker.binary(), identity, runnerId, own.get(), "tunnel-read", null));
+        String out = read.stdout() == null ? "" : read.stdout().strip();
+        if (!read.ok() || out.isEmpty()) {
+          LOG.debugf("system-runner could not read the node's tunnel.json: %s", read.detail());
+          return Optional.empty();
+        }
+        return Optional.of(out);
+      }
+
+      @Override
+      public RunnerDocker.Result installFile(String sha256) {
+        Optional<String> own = image();
+        if (own.isEmpty()) {
+          return new RunnerDocker.Result(1, "", "no image of its own", false, false);
+        }
+        return docker.run(
+            helperArgv(docker.binary(), identity, runnerId, own.get(), "tunnel-install", sha256));
+      }
+
+      @Override
+      public RunnerDocker.Result restore() {
+        Optional<String> own = image();
+        if (own.isEmpty()) {
+          return new RunnerDocker.Result(1, "", "no image of its own", false, false);
+        }
+        return docker.run(
+            helperArgv(docker.binary(), identity, runnerId, own.get(), "tunnel-restore", null));
+      }
     };
   }
 
   /** The production download: {@code java.net.http}, the bearer and the known digests. */
   static Fetch http() {
+    return http("application/octet-stream");
+  }
+
+  /** The production request, asking for {@code accept}. */
+  static Fetch http(String accept) {
     HttpClient client =
         HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
@@ -482,7 +569,7 @@ final class NodeTunnelUpdate {
           HttpRequest.newBuilder(URI.create(target))
               .timeout(Duration.ofMinutes(2))
               .header("Authorization", "Bearer " + token)
-              .header("Accept", "application/octet-stream");
+              .header("Accept", accept);
       if (!known.isEmpty()) {
         request.header(
             "If-None-Match", String.join(", ", known.stream().map(d -> "\"" + d + "\"").toList()));

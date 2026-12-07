@@ -498,13 +498,27 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.volumes = new TargetVolumes(identity, settings.runnerId(), external);
     this.containers = new LeaseContainers(identity, settings.runnerId(), docker);
     this.nodeTunnel = new NodeTunnel(tunnelProbe, NodeTunnel.hostOf(settings.url()), resolvConf);
+    NodeTunnelUpdate.NodeHost nodeHost =
+        NodeTunnelUpdate.dockerHost(identity, settings.runnerId(), docker);
+    String networkAccess = NodeTunnelUpdate.networkAccessUrl(settings.url());
     this.nodeTunnelUpdate =
         new NodeTunnelUpdate(
-            NodeTunnelUpdate.networkAccessUrl(settings.url()),
-            settings.stateDir(),
-            NodeTunnelUpdate.dockerHost(identity, settings.runnerId(), docker),
-            NodeTunnelUpdate.http(),
-            () -> session.bearer());
+                networkAccess,
+                settings.stateDir(),
+                nodeHost,
+                NodeTunnelUpdate.http(),
+                () -> session.bearer())
+            .withFile(
+                new NodeTunnelFile(
+                    networkAccess,
+                    settings.runnerId(),
+                    settings.stateDir(),
+                    nodeHost,
+                    NodeTunnelUpdate.http("application/json"),
+                    () -> session.bearer(),
+                    tunnelProbe,
+                    NodeTunnel.hostOf(settings.url()),
+                    duration -> Thread.sleep(duration.toMillis())));
     this.basePlane =
         new BuildPlane(
             identity,
