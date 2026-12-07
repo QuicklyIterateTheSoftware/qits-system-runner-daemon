@@ -816,6 +816,29 @@ final class NodeMirrorPlane {
     if (seen.presence() == BuildPlane.Presence.FOREIGN) {
       return Optional.of("a container named " + container + " is not this runner's node mirror");
     }
+    Optional<String> routed = unroute();
+    if (routed.isPresent()) {
+      return routed;
+    }
+    if (seen.presence() == BuildPlane.Presence.PRESENT && !remove()) {
+      return Optional.of(container + " could not be removed");
+    }
+    RunnerDocker.Result gone = docker.run(DockerArgv.volumeRm(docker.binary(), volume));
+    if (!gone.ok() && !TargetVolumes.absent(gone.detail())) {
+      return Optional.of(volume + " could not be removed: " + gone.detail());
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * Both routings sent back to the platform and new CI leases handed the platform's URLs: empty
+   * when done, else what stopped it. Called before the mirror container is removed for any reason
+   * (off, replaced, reset), since that container serves both parts: a lease must never be routed
+   * to a mirror that is not there. Without it a replace (an option switched, a new image) left both
+   * files naming the stopped mirror until the next look saw it unhealthy, about 20 s in which a
+   * cache miss or a git fetch failed (found verifying qits-3004).
+   */
+  private Optional<String> unroute() {
     ciArtifacts = Map.of();
     // Without an image of its own the runner never wrote the routing, so there is none to empty.
     if (helperImage.get().isPresent()) {
@@ -832,13 +855,6 @@ final class NodeMirrorPlane {
               "the artifacts routing could not be sent back to the platform: " + notRouted.get());
         }
       }
-    }
-    if (seen.presence() == BuildPlane.Presence.PRESENT && !remove()) {
-      return Optional.of(container + " could not be removed");
-    }
-    RunnerDocker.Result gone = docker.run(DockerArgv.volumeRm(docker.binary(), volume));
-    if (!gone.ok() && !TargetVolumes.absent(gone.detail())) {
-      return Optional.of(volume + " could not be removed: " + gone.detail());
     }
     return Optional.empty();
   }
@@ -879,6 +895,11 @@ final class NodeMirrorPlane {
       built = null;
       if (seen.presence() == BuildPlane.Presence.PRESENT) {
         LOG.infof("system-runner removes its node mirror %s: the option is off", container);
+        Optional<String> routed = unroute();
+        if (routed.isPresent()) {
+          LOG.warnf("system-runner keeps its node mirror until its routing is gone: %s", routed.get());
+          return;
+        }
         remove();
       }
       return;
@@ -942,6 +963,11 @@ final class NodeMirrorPlane {
             "system-runner replaces its node mirror: stamp %s, configured %s",
             seen.stamp(),
             built.stamp());
+        Optional<String> routed = unroute();
+        if (routed.isPresent()) {
+          LOG.warnf("system-runner keeps its node mirror until its routing is gone: %s", routed.get());
+          return;
+        }
         if (!remove()) {
           return;
         }

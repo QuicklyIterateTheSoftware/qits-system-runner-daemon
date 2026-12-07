@@ -384,6 +384,32 @@ class NodeMirrorPlaneTest {
     assertTrue(docker.calls("stop").isEmpty());
   }
 
+  @Test
+  void aReplaceEmptiesTheRoutingBeforeTheMirrorStops() throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written());
+    // a new image or a switched option moves the stamp: the running mirror is replaced
+    mirrorIs("0123456789abcdef", "running", "healthy");
+    int before = docker.calls().size();
+
+    plane.converge(ON);
+
+    List<List<String>> calls =
+        docker.calls().subList(before, docker.calls().size()).stream()
+            .map(FakeDocker::withoutConfig)
+            .toList();
+    int emptied =
+        indexOf(
+            calls,
+            c -> c.contains(NodeMirrorPlane.WRITER_ARG0)
+                && c.contains(NodeMirrorPlane.CONTENT_ENV + "="));
+    int stopped = indexOf(calls, c -> c.equals(List.of("stop", "-t", "10", MIRROR)));
+    assertTrue(emptied >= 0 && emptied < stopped, calls::toString);
+    assertEquals("", plane.written(), "no lease is routed to a mirror that is being replaced");
+  }
+
   // --- off ----------------------------------------------------------------------------------------
 
   @Test
@@ -394,8 +420,20 @@ class NodeMirrorPlaneTest {
     assertEquals(ROUTING, plane.written());
 
     mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    int before = docker.calls().size();
     plane.converge(NodeMirror.OFF);
 
+    List<List<String>> calls =
+        docker.calls().subList(before, docker.calls().size()).stream()
+            .map(FakeDocker::withoutConfig)
+            .toList();
+    int emptied =
+        indexOf(
+            calls,
+            c -> c.contains(NodeMirrorPlane.WRITER_ARG0)
+                && c.contains(NodeMirrorPlane.CONTENT_ENV + "="));
+    int stopped = indexOf(calls, c -> c.equals(List.of("stop", "-t", "10", MIRROR)));
+    assertTrue(emptied >= 0 && emptied < stopped, "routing emptied before the mirror stops: " + calls);
     assertTrue(has(List.of("stop", "-t", "10", MIRROR)), docker.calls()::toString);
     assertTrue(has(List.of("rm", "-f", MIRROR)), docker.calls()::toString);
     assertTrue(docker.volumes().containsKey(STATE), "turned off, the mirror keeps its clones");
