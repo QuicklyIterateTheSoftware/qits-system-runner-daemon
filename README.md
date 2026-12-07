@@ -106,6 +106,55 @@ read-only); without it every cgroup-derived fact is null, never an error.
 A change in any OOM counter sends an `inventory`; the peak does not, until it grew by 64 MiB from
 the value last reported — so a growing lease costs one frame per 64 MiB, not one per look.
 
+### Docker events and kernel lines
+
+The runner ships two kinds of record about its node to qits-observability (qits-3206,
+`ContainerEvents`, `KernelLog`), into a bucket of the target's own that holds nothing else:
+`_service/qits-target-<target id>`, resource `qits.target.id=<target id>`, never the runner's own
+log. `qits targets list -o json` maps a target's name to its id. Every record carries
+`qits.node.record`: `docker-event` or `kernel`.
+
+- **`docker-event`**: `start`, `die`, `oom`, `kill` and `restart` of every container on the node,
+  leases or not. Time is the event's own. The body is one line — `die <name> exit 137`, `kill
+  <name> signal 15`, `start <name>`, `oom <name>` — and the attributes are `docker.event`,
+  `container.id` (full), `container.name`, `container.image`, `exit.code` (die only), `signal`
+  (kill only) and `qits.lease.id` when the name is one of this runner's lease containers; no other
+  attribute or label of the container's. WARN for `oom` and a `die` with a non-zero exit code, INFO
+  otherwise. One `docker events` stream is held for an hour at a time and started again with
+  `--since` the last event seen; an event at or before it is skipped, so nothing is shipped twice.
+  The last event's time is kept in `<stateDir>/docker-events.cursor`, so a restarted runner (every
+  self-update is one) ships what happened while it was down; a time older than an hour is ignored
+  and the runner starts from now. A failing stream is one WARN with docker's reason, one INFO when
+  it is back, and a retry backing off from 1 s to 30 s.
+- **`kernel`**: the kernel log's OOM kills and fatal faults — lines containing `Out of memory`,
+  `oom-kill:`, `Killed process`, `invoked oom-killer`, `segfault at` or `general protection fault`,
+  nothing else. Always WARN. The body is the kernel's text; the attributes are `kernel.seq`,
+  `kernel.priority` (the syslog priority as the kernel wrote it, facility bits included: `3` is
+  `kern.err`, `6` `kern.info`) and `container.id` when the line names a docker cgroup
+  (`docker-<id>.scope` or `/docker/<id>`). Time is boot plus the record's timestamp; a record that
+  arrives live is stamped when it arrives, which also corrects the drift a suspended host leaves.
+  This boot's id and the last shipped sequence number are kept in `<stateDir>/kernel-log.cursor`,
+  so a restart skips what was shipped and a reboot starts afresh.
+
+**WARN at most**: qits-observability opens a stored error issue for every ERROR record, and what the
+node did — a workload killed for memory, a container that exited — is the node's news, not the
+runner's fault for a person to triage.
+
+**The kernel log is best effort.** It is read from `QITS_SYSTEM_RUNNER_KMSG` (`/dev/kmsg`), which
+the runner's container has only where the host has the device: the install line adds `--device
+/dev/kmsg:/dev/kmsg:r --cap-add SYSLOG` when `[ -c /dev/kmsg ]` on the host, and a successor keeps
+them. An existing target gets them at its **second** runner release after qits-3206: a successor is
+started by its predecessor's toolkit, so the first release that knows the device is started without
+it. Without the device — an unprivileged LXC, an older runner — the runner logs one INFO line naming
+the path and the reason, tries again every 10 minutes without logging again, and docker events are
+not affected.
+
+Reading them:
+
+    qits observe query --source _service/qits-target-<id> --filter 'attr.docker.event=die' --since 1h
+    qits observe query --source _service/qits-target-<id> --filter 'attr.qits.lease.id=<lease id>' --since 1h
+    qits observe query --source _service/qits-target-<id> --filter 'attr.qits.node.record=kernel' --since 1h
+
 ### Slot policies
 
 A spec carries an image, an environment, a user and limits — nothing else. Everything below is
@@ -705,6 +754,7 @@ while the mirror is healthy and the last probe from the lease network failed.
 | `QITS_SYSTEM_RUNNER_BUILDKIT_REGISTRY_MIRRORS` | Comma list of `from=to` (`to` may carry a path); the `Ack`'s `registryMirrors` win per host. | none |
 | `QITS_SYSTEM_RUNNER_HOST_CGROUP` | The node's cgroup v2 tree, bound read-only into the runner's container; the memory facts in the `inventory` are read from it. Not there: every cgroup-derived fact is null. | `/qits/host-cgroup` |
 | `QITS_SYSTEM_RUNNER_VMSTAT` | The kernel's counters, for the host-wide `oom_kill`. | `/proc/vmstat` |
+| `QITS_SYSTEM_RUNNER_KMSG` | The kernel log the OOM-kill and fault lines are read from (see "Docker events and kernel lines"). Empty switches the reader off; a device that is not there is one INFO line, never a refusal to start. | `/dev/kmsg` |
 
 ### Exit codes
 
@@ -773,7 +823,8 @@ mirrorUrl, imageMirrorUrl)` and `new NodeMirrorResets(git, artifacts, images)`.
   on `qits-runner-protocol` only.
 - `system-runner/` — the binary: `Main`, `SystemRunnerIdentity`, `SystemRunnerDomain`,
   `SlotPolicy`, `LeaseLauncher`, `LeaseContainers`, `TargetVolumes`, `LegacyAdoption`,
-  `LoginProbe`, `BuildPlane`, `BuildkitSettings`, `NodeMirrorPlane`, `TargetHealthChecks`, on
+  `LoginProbe`, `BuildPlane`, `BuildkitSettings`, `NodeMirrorPlane`, `TargetHealthChecks`,
+  `ContainerEvents`, `KernelLog`, on
   `qits-runner-toolkit`.
 - `docker/` — the native musl compile and the image (`Dockerfile`), and the toolchain
   (`Dockerfile.musl-builder`, a copy of qits-workspaces-runner-daemon's).

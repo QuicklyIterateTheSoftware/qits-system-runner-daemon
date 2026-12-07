@@ -129,7 +129,8 @@ environment (`QITS_SYSTEM_RUNNER_*`), and `Main` parses the runner's own beside 
 resolved against the state volume's `node-volumes.json` by `NodeVolumeRecord` so a reinstall keeps
 them — unset means recorded, `-` means the runner's own;
 `BuildkitSettings`: `…_BUILDKIT_IMAGE`, `…_BUILDKIT_MAX_PARALLELISM`, `…_BUILDER_CONCURRENT_BUILDS`,
-`…_BUILDKIT_HTTP_REGISTRIES`, `…_BUILDKIT_REGISTRY_MIRRORS`, likewise).
+`…_BUILDKIT_HTTP_REGISTRIES`, `…_BUILDKIT_REGISTRY_MIRRORS`, likewise;
+`KernelLogSettings`: `…_KMSG`, qits-3206, where empty means off).
 `…_BUILDKIT_MAX_PARALLELISM` defaults to the runner's own slot total. It only sets how far the
 builds the build gate admitted fan out their own stages; the gate (`…_BUILDER_CONCURRENT_BUILDS`),
 not buildkitd's semaphore, bounds how many builds — native-image builds included — run at once
