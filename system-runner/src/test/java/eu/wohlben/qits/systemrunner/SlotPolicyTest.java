@@ -14,6 +14,7 @@ import eu.wohlben.qits.systemrunner.protocol.LeaseSpec;
 import eu.wohlben.qits.systemrunner.protocol.Limits;
 import eu.wohlben.qits.systemrunner.protocol.SlotImages;
 import eu.wohlben.qits.systemrunner.protocol.SlotType;
+import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,11 +32,18 @@ class SlotPolicyTest {
   private static final String REGISTRY = "registry.qits.example.eu/qits/";
   private static final SlotImages IMAGES =
       new SlotImages(
-          REGISTRY + "ci-", REGISTRY + "workspace", REGISTRY + "project-agent", REGISTRY + "agent");
+          REGISTRY + "ci-",
+          REGISTRY + "workspace",
+          REGISTRY + "project-agent",
+          REGISTRY + "agent",
+          REGISTRY + "build-images");
   private static final String WS_IMAGE = REGISTRY + "workspace:2026.1023.1";
   private static final String DESK_IMAGE = REGISTRY + "project-agent:2026.1023.1";
   private static final String AGENT_IMAGE = REGISTRY + "agent:2026.1123.1";
   private static final String CI_IMAGE = REGISTRY + "ci-slot@sha256:abc";
+  private static final String RELEASE_IMAGE = REGISTRY + "build-images/ci-slot:2026.1207.1";
+  private static final String RELEASE_KEY = "rel-qrels-rr-1";
+  private static final String STEP = "./mvnw -B verify";
   private static final String NAME = "qits-system-runner-lease-l1-1a2b3c4d";
   private static final SlotPolicy.Mounts MOUNTS =
       new SlotPolicy.Mounts(
@@ -582,9 +590,9 @@ class SlotPolicyTest {
 
   @Test
   void aSpecEnvKeyThePolicyOwnsIsRefusedNamingIt() {
-    for (SlotType type : List.of(SlotType.CI, SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+    for (SlotType type : SlotType.values()) {
       for (String key : Set.of("BUILDKIT_HOST", "QITS_CI_BUILDER_SLOTS", "HOME", "CLAUDE_CONFIG_DIR")) {
-        Map<String, String> env = new LinkedHashMap<>(env());
+        Map<String, String> env = new LinkedHashMap<>(envOf(type));
         env.put(key, "/somewhere");
         Optional<String> refused =
             SlotPolicy.of(type).refusal(entry(type, spec(imageOf(type), env, "1000"), key(type)), IMAGES);
@@ -593,7 +601,8 @@ class SlotPolicyTest {
       }
       assertEquals(
           Optional.empty(),
-          SlotPolicy.of(type).refusal(entry(type, spec(imageOf(type), env(), "1000"), key(type)), IMAGES));
+          SlotPolicy.of(type)
+              .refusal(entry(type, spec(imageOf(type), envOf(type), "1000"), key(type)), IMAGES));
     }
   }
 
@@ -710,6 +719,176 @@ class SlotPolicyTest {
             IMAGES));
   }
 
+  // --- RELEASE (qits-3372) -----------------------------------------------------------------------
+
+  @Test
+  void releaseIsTheDossiersColumn() {
+    SlotPolicy release = SlotPolicy.of(SlotType.RELEASE);
+    assertTrue(release.enabled);
+    assertFalse(release.credentialHome, "/claude-home: never");
+    assertTrue(release.workVolume, "/workspace: the request's work volume");
+    assertEquals(List.of(), release.caches, "no cache: the volume holds the dependencies");
+    assertFalse(release.buildNetwork, "no build plane");
+    assertFalse(release.injectsBuildkitHost);
+    assertTrue(release.capDropAll);
+    assertTrue(release.noNewPrivileges);
+    assertTrue(release.init);
+    assertFalse(release.restartUnlessStopped);
+    assertFalse(release.lifecycle().restartsUnlessStopped(), "restart: no, it runs once");
+    assertFalse(release.nodeGit, "/run/qits-node: never");
+    assertFalse(release.agentVolumes(), "no external node volume is ever asked after");
+    assertEquals("rel-", release.workKeyPrefix);
+    assertTrue(release.step);
+    assertTrue(release.onLeaseNetwork(), "the lease network, as the agent types (qits-2269)");
+    assertEquals(List.of(LEASES), release.networks(null, LEASES));
+
+    SlotPolicy.Mounts mounts =
+        new SlotPolicy.Mounts(
+            "qits-system-runner-work-rel-qrels-rr-1-1a2b3c4d",
+            "qits_shared_dot_claude",
+            "qits_shared_m2",
+            "qits_shared_pnpm",
+            "qits-system-runner-ci-git-1a2b3c4d",
+            "qits-system-runner-ci-m2-1a2b3c4d",
+            "qits-system-runner-ci-pnpm-1a2b3c4d",
+            "qits-system-runner-ci-daemon-1a2b3c4d",
+            "qits-system-runner-node-git-1a2b3c4d",
+            "qits-system-runner-ci-gomod-1a2b3c4d");
+    LeaseSpec spec =
+        new LeaseSpec(RELEASE_IMAGE, stepEnv(), "1001", new Limits("4000m", null, null, null, null));
+    ContainerSpec c = release.containerSpec(NAME, spec, mounts, null, LEASES);
+    assertEquals(RELEASE_IMAGE, c.image());
+    assertEquals(NAME, c.explicitName());
+    assertEquals("1001", c.user());
+    assertTrue(c.init(), "--init: tini reaps the step's children and passes on a stop");
+    assertEquals(LEASES, c.network());
+    assertFalse(c.hostDockerSocket());
+    assertEquals(
+        List.of(
+            new ContainerSpec.VolumeMount(
+                "qits-system-runner-work-rel-qrels-rr-1-1a2b3c4d", "/workspace")),
+        c.volumeMounts(),
+        "the work volume, whatever else the node has");
+    assertEquals(List.of(), c.sharedMounts(), "no credential volume, cache or routing volume");
+    assertEquals(stepEnv(), c.env(), "the spec's environment as it is: no CLAUDE_CONFIG_DIR");
+    assertEquals(List.of("/bin/sh"), c.entrypoint());
+    assertEquals(List.of("-c", SlotPolicy.STEP_WRAPPER), c.args());
+    assertEquals(
+        new ContainerSpec.SecurityPosture(true, true, "4000m", null, null, null, null),
+        c.security(),
+        "CI's hardening, and the memory limit exactly as qits-system wrote it");
+  }
+
+  @Test
+  void theStepWrapperRunsTheScriptOnceInTheWorkspaceWithStderrJoinedAndItsExitCode(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path workspace) throws Exception {
+    assertTrue(
+        SlotPolicy.STEP_WRAPPER.startsWith("cd /workspace || exit\n"),
+        "the step starts in /workspace");
+    String wrapper = SlotPolicy.STEP_WRAPPER.replace("/workspace", workspace.toString());
+    ProcessBuilder pb = new ProcessBuilder("/bin/sh", "-c", wrapper);
+    pb.environment()
+        .put(
+            SystemRunnerProtocol.RELEASE_STEP,
+            "pwd; echo out; echo err >&2; touch made-here; exit 7");
+    Process p = pb.start();
+    String out = new String(p.getInputStream().readAllBytes());
+    String err = new String(p.getErrorStream().readAllBytes());
+    assertEquals(7, p.waitFor(), "the step's own exit code");
+    assertEquals(workspace + "\nout\nerr\n", out, "stderr joined to stdout, in order");
+    assertEquals("", err);
+    assertTrue(java.nio.file.Files.exists(workspace.resolve("made-here")));
+  }
+
+  @Test
+  void aReleaseLeaseNeedsItsStepScript() {
+    for (String none : new String[] {null, "", "  "}) {
+      Map<String, String> env = env();
+      if (none != null) {
+        env.put(SystemRunnerProtocol.RELEASE_STEP, none);
+      }
+      assertTrue(
+          SlotPolicy.RELEASE
+              .refusal(entry(SlotType.RELEASE, spec(RELEASE_IMAGE, env, "1001"), RELEASE_KEY), IMAGES)
+              .orElseThrow()
+              .contains("needs its step script in spec env QITS_RELEASE_STEP"),
+          String.valueOf(none));
+    }
+    assertEquals(
+        Optional.empty(),
+        SlotPolicy.WORKSPACE.refusal(
+            entry(SlotType.WORKSPACE, spec(WS_IMAGE, env(), "1000"), "ws-1"), IMAGES),
+        "no other type runs a step");
+    assertTrue(
+        SlotPolicy.WORKSPACE
+            .containerSpec(NAME, spec(WS_IMAGE, stepEnv(), "1000"), MOUNTS, LEASES)
+            .entrypoint()
+            .isEmpty(),
+        "and none gets the wrapper, whatever its environment says");
+  }
+
+  @Test
+  void aReleaseImageMustBeInTheBuildImagesDirectory() {
+    for (String image :
+        List.of(
+            REGISTRY + "build-images/ci-slot:1",
+            REGISTRY + "build-images/go@sha256:abc",
+            REGISTRY + "build-images:1")) {
+      assertEquals(
+          Optional.empty(),
+          SlotPolicy.RELEASE.refusal(
+              entry(SlotType.RELEASE, spec(image, stepEnv(), "1001"), RELEASE_KEY), IMAGES),
+          image);
+    }
+    for (String image :
+        List.of(
+            REGISTRY + "build-images-other/x:1",
+            REGISTRY + "build-images",
+            REGISTRY + "workspace:1",
+            "docker.io/library/alpine:3")) {
+      assertTrue(
+          SlotPolicy.RELEASE
+              .refusal(entry(SlotType.RELEASE, spec(image, stepEnv(), "1001"), RELEASE_KEY), IMAGES)
+              .orElseThrow()
+              .contains("is not a RELEASE image"),
+          image);
+    }
+    assertTrue(
+        SlotPolicy.RELEASE
+            .refusal(
+                entry(SlotType.RELEASE, spec(RELEASE_IMAGE, stepEnv(), "1001"), RELEASE_KEY),
+                new SlotImages(
+                    REGISTRY + "ci-", REGISTRY + "workspace", REGISTRY + "project-agent", REGISTRY + "agent"))
+            .orElseThrow()
+            .contains("no RELEASE image is pinned"),
+        "a host from before qits-3372 names no release prefix");
+    assertTrue(SlotPolicy.underDirectory("r/qits/build-images/x", "r/qits/build-images/"));
+    assertFalse(SlotPolicy.underDirectory("r/qits/build-images/", "r/qits/build-images/"));
+  }
+
+  @Test
+  void aReleaseLeaseNeedsARelWorkKeyAndRunsAsNoRoot() {
+    for (String wrong : java.util.Arrays.asList(null, "ws-1", "rr-1", "desk-1", "rel-../x", "rel-A")) {
+      assertTrue(
+          SlotPolicy.RELEASE
+              .refusal(entry(SlotType.RELEASE, spec(RELEASE_IMAGE, stepEnv(), "1001"), wrong), IMAGES)
+              .isPresent(),
+          String.valueOf(wrong));
+    }
+    for (String root : List.of("0", "root", "0:0")) {
+      assertTrue(
+          SlotPolicy.RELEASE
+              .refusal(entry(SlotType.RELEASE, spec(RELEASE_IMAGE, stepEnv(), root), RELEASE_KEY), IMAGES)
+              .isPresent(),
+          root);
+    }
+    assertTrue(
+        SlotPolicy.WORKSPACE
+            .refusal(entry(SlotType.WORKSPACE, spec(WS_IMAGE, env(), "1000"), RELEASE_KEY), IMAGES)
+            .isPresent(),
+        "a release request's volume is never a workspace's");
+  }
+
   // --- fixtures ----------------------------------------------------------------------------------
 
   private static Map<String, String> env() {
@@ -717,6 +896,18 @@ class SlotPolicyTest {
     env.put("QITS_TOKEN", "qits_tok_X");
     env.put("TZ", "UTC");
     return env;
+  }
+
+  /** {@link #env()} with the step a RELEASE lease runs. */
+  private static Map<String, String> stepEnv() {
+    Map<String, String> env = env();
+    env.put(SystemRunnerProtocol.RELEASE_STEP, STEP);
+    return env;
+  }
+
+  /** The environment a lease of {@code type} needs: a RELEASE lease's carries its step. */
+  private static Map<String, String> envOf(SlotType type) {
+    return type == SlotType.RELEASE ? stepEnv() : env();
   }
 
   private static LeaseSpec spec(String image, Map<String, String> env, String user) {
@@ -733,6 +924,7 @@ class SlotPolicyTest {
       case WORKSPACE -> WS_IMAGE;
       case DESK -> DESK_IMAGE;
       case AGENT -> AGENT_IMAGE;
+      case RELEASE -> RELEASE_IMAGE;
     };
   }
 
@@ -742,6 +934,7 @@ class SlotPolicyTest {
       case WORKSPACE -> "ws-42";
       case DESK -> "desk-7";
       case AGENT -> "agent-9";
+      case RELEASE -> RELEASE_KEY;
     };
   }
 }

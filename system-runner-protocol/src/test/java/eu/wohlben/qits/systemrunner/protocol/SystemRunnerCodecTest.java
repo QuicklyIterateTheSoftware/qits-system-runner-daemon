@@ -96,6 +96,23 @@ class SystemRunnerCodecTest {
             List.of("qits-system-runner-work-ws-9-1a2b3c4d"),
             List.of(WARM_TAG, WARM_DIGEST)),
         new Estate(List.of(), List.of()),
+        new Estate(
+            List.of(
+                new LeaseEntry(
+                    "l5",
+                    SlotType.RELEASE,
+                    DesiredState.RUNNING,
+                    new LeaseSpec(
+                        "registry.qits.example/qits/build-images/ci-slot:1",
+                        Map.of("QITS_RELEASE_STEP", "./mvnw -B verify"),
+                        "1001",
+                        new Limits("4000m", null, null, null, null)),
+                    "h",
+                    "rel-qrels-rr-1",
+                    null)),
+            List.of(),
+            List.of(),
+            List.of("rel-qrels-rr-1", "ws-9")),
         new ProbeLogin(),
         new HealthCheck("req-1"),
         new HealthCheck(null),
@@ -177,6 +194,8 @@ class SystemRunnerCodecTest {
         new SignInProgress(S1, null, SignInState.FAILED, null, null, "Login failed"),
         new Docker(R1, DockerOp.LIST_CONTAINERS, null, null, null, null, null),
         new Docker(R1, DockerOp.LOGS, LEASE_CONTAINER, 500, "10m", null, null),
+        new Docker(
+            R1, DockerOp.LOG_PAGE, LEASE_CONTAINER, null, "2026-12-07T16:00:00.1Z", null, null),
         new Docker(R1, DockerOp.EXEC, LEASE_CONTAINER, null, null, List.of("ls", "-la", "/"), 60),
         new DockerResult(R1, DockerStatus.OK, "[]", false, null, null),
         new DockerResult(R1, DockerStatus.OK, "total 0\n", true, 2, "ls: oops"),
@@ -685,6 +704,103 @@ class SystemRunnerCodecTest {
     assertEquals(SlotType.AGENT, decoded.leases().getFirst().slotType());
   }
 
+  // --- release steps (qits-3372) ----------------------------------------------------------------
+
+  @Test
+  void aReleaseLeaseAndTheEstatesWorkVolumesAreSpelledLastAndRoundTrip() {
+    LeaseEntry release =
+        new LeaseEntry(
+            L1,
+            SlotType.RELEASE,
+            DesiredState.RUNNING,
+            new LeaseSpec(
+                DESK_IMAGE,
+                Map.of(SystemRunnerProtocol.RELEASE_STEP, "make"),
+                "1001",
+                new Limits("1g", null, null, null, null)),
+            "h",
+            "rel-qrels-rr-1",
+            null);
+    Estate estate = new Estate(List.of(release), List.of(), List.of(), List.of("rel-qrels-rr-1"));
+    assertEquals(estate, CODEC.decode(CODEC.encode(estate)));
+    assertJson(
+        "{\"type\":\"estate\",\"leases\":[{\"leaseId\":\""
+            + L1
+            + "\",\"slotType\":\"RELEASE\",\"desired\":\"RUNNING\",\"spec\":{\"image\":\""
+            + DESK_IMAGE
+            + "\",\"env\":{\"QITS_RELEASE_STEP\":\"make\"},\"user\":\"1001\",\"limits\":"
+            + "{\"memory\":\"1g\",\"memorySwap\":null,\"pidsLimit\":null,\"cpus\":null,"
+            + "\"oomScoreAdj\":null}},\"specHash\":\"h\",\"workVolume\":\"rel-qrels-rr-1\","
+            + "\"adopt\":null}],\"purges\":[],\"warmImages\":[],"
+            + "\"workVolumes\":[\"rel-qrels-rr-1\"]}",
+        estate);
+  }
+
+  @Test
+  void anEstateWithoutWorkVolumesNamesNoneAsEveryServerBeforeItSends() {
+    Map<String, Object> old = new LinkedHashMap<>();
+    old.put("type", "estate");
+    old.put("leases", List.of());
+    old.put("purges", List.of());
+    old.put("warmImages", List.of());
+    assertEquals(List.of(), ((Estate) CODEC.decode(old)).workVolumes());
+    old.put("workVolumes", null);
+    assertEquals(List.of(), ((Estate) CODEC.decode(old)).workVolumes());
+    old.put("workVolumes", List.of("rel-qrels-rr-1"));
+    assertEquals(List.of("rel-qrels-rr-1"), ((Estate) CODEC.decode(old)).workVolumes());
+    assertMalformed(Map.of("type", "estate", "leases", List.of(), "workVolumes", "not-a-list"));
+    assertEquals(List.of(), new Estate(List.of(), List.of(), List.of()).workVolumes());
+  }
+
+  @Test
+  void theReleaseImagePrefixIsSpelledLastInSlotImagesAndAnAckWithoutItReadsAsNone() {
+    SystemRunnerAck ext =
+        new SystemRunnerAck(
+            new SlotImages(
+                "registry.qits.example.eu/qits/build-images/ci-slot",
+                "registry.qits.example.eu/qits/workspace",
+                "registry.qits.example.eu/qits/project-agent",
+                "registry.qits.example.eu/qits/agent",
+                "registry.qits.example.eu/qits/build-images"),
+            null,
+            null);
+    Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), ext.extensions()));
+    assertEquals(ext, SystemRunnerAck.of((Ack) CODEC.decode(ackWire)));
+    assertEquals(
+        "{\"type\":\"ack\",\"capabilityVersion\":1,\"slots\":4,\"slotImages\":{\"ci\":"
+            + "\"registry.qits.example.eu/qits/build-images/ci-slot\",\"workspace\":"
+            + "\"registry.qits.example.eu/qits/workspace\",\"desk\":"
+            + "\"registry.qits.example.eu/qits/project-agent\",\"agent\":"
+            + "\"registry.qits.example.eu/qits/agent\",\"release\":"
+            + "\"registry.qits.example.eu/qits/build-images\"},\"probeImage\":null,"
+            + "\"registryMirrors\":null,\"adoptedLeases\":[]}",
+        Json.write(ackWire));
+    SlotImages before =
+        new SlotImages(
+            "registry.qits.example.eu/qits/ci-",
+            "registry.qits.example.eu/qits/workspace",
+            "registry.qits.example.eu/qits/project-agent",
+            "registry.qits.example.eu/qits/agent");
+    SystemRunnerAck beforeAck = new SystemRunnerAck(before, null, null);
+    Map<String, Object> oldWire = CODEC.encode(new Ack(1, 4, List.of(), beforeAck.extensions()));
+    assertFalse(Json.write(oldWire).contains("release"), "no release key while there is none");
+    SlotImages decoded = SystemRunnerAck.of((Ack) CODEC.decode(oldWire)).slotImages();
+    assertEquals(before, decoded);
+    assertNull(decoded.of(SlotType.RELEASE), "no release prefix: every RELEASE lease is refused");
+  }
+
+  @Test
+  void aLogPageIsADockerOpSpelledByItsName() {
+    assertJson(
+        "{\"type\":\"docker\",\"requestId\":\""
+            + R1
+            + "\",\"op\":\"LOG_PAGE\",\"name\":\""
+            + LEASE_CONTAINER
+            + "\",\"tail\":null,\"since\":\"0\",\"argv\":null,\"timeoutSeconds\":null}",
+        new Docker(R1, DockerOp.LOG_PAGE, LEASE_CONTAINER, null, "0", null, null));
+    assertTrue(DockerOp.LOG_PAGE.named());
+  }
+
   // --- the golden spelling ---------------------------------------------------------------------
 
   private static final String FULL_SPEC_JSON =
@@ -716,13 +832,14 @@ class SystemRunnerCodecTest {
             + WARM_TAG
             + "\",\""
             + WARM_DIGEST
-            + "\"]}",
+            + "\"],\"workVolumes\":[]}",
         new Estate(
             List.of(workspace(), endedDesk()),
             List.of("qits-system-runner-work-ws-9-1a2b3c4d"),
             List.of(WARM_TAG, WARM_DIGEST)));
     assertJson(
-        "{\"type\":\"estate\",\"leases\":[],\"purges\":[],\"warmImages\":[]}",
+        "{\"type\":\"estate\",\"leases\":[],\"purges\":[],\"warmImages\":[],"
+            + "\"workVolumes\":[]}",
         new Estate(List.of(), null, null));
     assertJson("{\"type\":\"probeLogin\"}", new ProbeLogin());
     assertJson("{\"type\":\"healthCheck\",\"requestId\":\"req-1\"}", new HealthCheck("req-1"));
@@ -865,7 +982,7 @@ class SystemRunnerCodecTest {
             + "\"specHash\":null,\"workVolume\":\"desk-7\",\"adopt\":null,\"generation\":2},"
             + "{\"leaseId\":\"l2\",\"slotType\":\"DESK\",\"desired\":\"ENDED\",\"spec\":null,"
             + "\"specHash\":null,\"workVolume\":\"desk-7\",\"adopt\":null}],"
-            + "\"purges\":[],\"warmImages\":[]}",
+            + "\"purges\":[],\"warmImages\":[],\"workVolumes\":[]}",
         new Estate(
             List.of(
                 new LeaseEntry("l1", SlotType.DESK, DesiredState.ENDED, null, null, "desk-7", null, 2),

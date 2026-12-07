@@ -9,15 +9,22 @@ package eu.wohlben.qits.systemrunner.protocol;
  * @param workspace the workspace image's prefix
  * @param desk the project-agent image's prefix
  * @param agent the long-running agent image's prefix (qits-2519); null from a host that names none
+ * @param release the release step images' prefix (qits-3372), a repository directory such as
+ *     {@code registry.qits.<d>/qits/build-images}; null from a host that names none
  */
-public record SlotImages(String ci, String workspace, String desk, String agent) {
+public record SlotImages(String ci, String workspace, String desk, String agent, String release) {
 
   /** None known: every lease is refused until an {@code Ack} names them. */
-  public static final SlotImages NONE = new SlotImages(null, null, null, null);
+  public static final SlotImages NONE = new SlotImages(null, null, null, null, null);
+
+  /** Without a release prefix, as a host before qits-3372 names them: every RELEASE is refused. */
+  public SlotImages(String ci, String workspace, String desk, String agent) {
+    this(ci, workspace, desk, agent, null);
+  }
 
   /** Without an agent prefix, as a host before qits-2519 names them: every AGENT is refused. */
   public SlotImages(String ci, String workspace, String desk) {
-    this(ci, workspace, desk, null);
+    this(ci, workspace, desk, null, null);
   }
 
   /** {@code type}'s prefix, or null. */
@@ -27,6 +34,7 @@ public record SlotImages(String ci, String workspace, String desk, String agent)
       case WORKSPACE -> workspace;
       case DESK -> desk;
       case AGENT -> agent;
+      case RELEASE -> release;
     };
   }
 }

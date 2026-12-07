@@ -8,8 +8,8 @@ import java.util.Map;
 
 /**
  * The target runner's keys in the host's {@link Ack} — its {@link Ack#extensions()}: {@code
- * slotImages{ci, workspace, desk, agent}}, {@code probeImage}, {@code registryMirrors}, {@code
- * nodeMirror} (qits-3003) and {@code nodeMirrorResets} (qits-3021). The host writes them with {@link #extensions()}, the runner reads them
+ * slotImages{ci, workspace, desk, agent, release}}, {@code probeImage}, {@code registryMirrors},
+ * {@code nodeMirror} (qits-3003) and {@code nodeMirrorResets} (qits-3021). The host writes them with {@link #extensions()}, the runner reads them
  * with {@link #of(Ack)}; one spelling, here.
  *
  * <p>{@code nodeMirror} is strictly additive, no capability bump: a runner before it ignores the
@@ -84,6 +84,10 @@ public record SystemRunnerAck(
     if (slotImages.agent() != null) {
       images.put(Field.AGENT, slotImages.agent());
     }
+    // qits-3372, additive the same way
+    if (slotImages.release() != null) {
+      images.put(Field.RELEASE, slotImages.release());
+    }
     map.put(Field.SLOT_IMAGES, images);
     map.put(Field.PROBE_IMAGE, probeImage);
     map.put(Field.REGISTRY_MIRRORS, registryMirrors == null ? null : new LinkedHashMap<>(registryMirrors));
@@ -120,7 +124,8 @@ public record SystemRunnerAck(
                 WireMaps.str(images, Field.CI),
                 WireMaps.str(images, Field.WORKSPACE),
                 WireMaps.str(images, Field.DESK),
-                WireMaps.str(images, Field.AGENT));
+                WireMaps.str(images, Field.AGENT),
+                WireMaps.str(images, Field.RELEASE));
     Map<String, Object> mirror = WireMaps.object(extensions, Field.NODE_MIRROR);
     Map<String, Object> resets = WireMaps.object(extensions, Field.NODE_MIRROR_RESETS);
     return new SystemRunnerAck(

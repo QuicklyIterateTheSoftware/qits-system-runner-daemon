@@ -381,6 +381,87 @@ class DockerOperationsTest {
     assertTrue(ask(DockerOp.LOGS, LEASE).truncated(), "docker's own stdout cap");
   }
 
+  // ---- a page of the log (qits-3372) -------------------------------------------------------------
+
+  @Test
+  void aLogPageIsTheTimestampedLogSinceTheGivenTimeFromTheStartWhenNoneIsGiven() {
+    leaseContainer();
+    answer("docker logs", "2026-12-07T16:00:00.000000001Z one\n");
+
+    ops.answer(new Docker(ID, DockerOp.LOG_PAGE, LEASE, null, null, null, null));
+    ops.answer(
+        new Docker(ID, DockerOp.LOG_PAGE, LEASE, 42, "2026-12-07T16:00:00.000000001Z", null, null));
+
+    List<List<String>> logs = calls.stream().filter(c -> c.get(1).equals("logs")).toList();
+    assertEquals(
+        List.of(
+            List.of("docker", "logs", "--timestamps", "--since", "0", LEASE),
+            List.of(
+                "docker", "logs", "--timestamps", "--since", "2026-12-07T16:00:00.000000001Z",
+                LEASE)),
+        logs,
+        "no tail: a page reads on from its since");
+  }
+
+  @Test
+  void aLogPageIsStdoutAloneRedactedAndWholeWhenItFits() {
+    leaseContainer();
+    answer(
+        "docker logs",
+        0,
+        "2026-12-07T16:00:00.1Z token " + TOKEN + "\n2026-12-07T16:00:00.2Z done\n",
+        "2026-12-07T16:00:00.15Z from stderr\n");
+
+    DockerResult result = ask(DockerOp.LOG_PAGE, LEASE);
+
+    assertEquals(DockerStatus.OK, result.status());
+    assertEquals(
+        "2026-12-07T16:00:00.1Z token ***\n2026-12-07T16:00:00.2Z done\n",
+        result.body(),
+        "stdout only, so the lines keep their order; a release step joins its stderr to it");
+    assertFalse(result.truncated(), "nothing more to read");
+  }
+
+  @Test
+  void aLogPagePastTheCapEndsOnAWholeLineAndSaysMoreFollows() {
+    leaseContainer();
+    String line = "2026-12-07T16:00:00.000000001Z " + "x".repeat(1000) + "\n";
+    String log = line.repeat(DockerOperations.OUTPUT_CAP / line.length() + 5);
+    answers.put("docker logs", new RunnerDocker.Result(0, log, "", false, false));
+
+    DockerResult result = ask(DockerOp.LOG_PAGE, LEASE);
+
+    assertTrue(result.truncated(), "more follows");
+    assertTrue(result.body().endsWith("\n"), "cut back to the last whole line");
+    assertEquals(0, result.body().length() % line.length(), "only whole lines");
+    assertTrue(result.body().length() <= DockerOperations.OUTPUT_CAP);
+
+    answers.put(
+        "docker logs", new RunnerDocker.Result(0, line + "2026-12-07T16:00:01Z half", "", false, true));
+    DockerResult cut = ask(DockerOp.LOG_PAGE, LEASE);
+    assertEquals(line, cut.body(), "docker's own cap cut a line: it waits for the next page");
+    assertTrue(cut.truncated());
+  }
+
+  @Test
+  void wholeLinesEndsAtTheLastNewlineAndKeepsALineLongerThanThePageWhole() {
+    assertEquals("abc", DockerOperations.wholeLines("abc"));
+    assertEquals("a\n", DockerOperations.wholeLines("a\nbc"));
+    assertEquals("a\nb\n", DockerOperations.wholeLines("a\nb\n"));
+  }
+
+  @Test
+  void aLogPageWithASinceThatIsNotATimeIsRefusedAndOneOfAnotherTargetIsNotFound() {
+    leaseContainer();
+    assertEquals(
+        DockerStatus.REFUSED,
+        ops.answer(new Docker(ID, DockerOp.LOG_PAGE, LEASE, null, "--follow", null, null))
+            .status());
+    assertEquals(List.of(), calls);
+    assertEquals(DockerStatus.NOT_FOUND, ask(DockerOp.LOG_PAGE, "postgres").status());
+    assertTrue(calls.stream().noneMatch(c -> c.contains("postgres")), "never asked docker");
+  }
+
   @Test
   void theCapNeverSplitsACharacter() {
     DockerOperations.Capped capped = DockerOperations.cap("aé€", 4);

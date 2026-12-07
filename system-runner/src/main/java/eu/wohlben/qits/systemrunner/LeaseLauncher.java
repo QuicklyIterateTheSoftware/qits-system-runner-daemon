@@ -423,8 +423,12 @@ final class LeaseLauncher {
         return failed(leaseId, brief(noNetwork.get()));
       }
     }
+    // A RELEASE lease (qits-3372) mounts no node volume: its work volume is all it has.
     List<String> nodeVolumes =
-        new ArrayList<>(policy.agentVolumes() ? volumes.owned() : volumes.ciCaches());
+        new ArrayList<>(
+            policy.agentVolumes()
+                ? volumes.owned()
+                : policy.caches.isEmpty() ? List.of() : volumes.ciCaches());
     if (policy.nodeGit) {
       // qits-3003: made here too, labelled, so the -v never makes it unlabelled
       nodeVolumes.add(volumes.nodeGit());

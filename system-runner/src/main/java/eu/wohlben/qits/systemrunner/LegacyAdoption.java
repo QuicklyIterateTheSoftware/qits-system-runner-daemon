@@ -45,7 +45,8 @@ final class LegacyAdoption {
       case WORKSPACE -> Optional.of(WORKSPACE);
       case DESK -> Optional.of(DESK);
       // AGENT (qits-2519) never had a retired runner of its own: nothing to adopt, as for CI
-      case CI, AGENT -> Optional.empty();
+      // RELEASE (qits-3372) neither
+      case CI, AGENT, RELEASE -> Optional.empty();
     };
   }
 

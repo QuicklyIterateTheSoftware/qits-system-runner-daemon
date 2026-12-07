@@ -109,7 +109,12 @@ class EstateReconcileTest {
   private static final String WARM2 = REGISTRY + "workspace:2026.1027.2";
   private static final SystemRunnerAck ACK =
       new SystemRunnerAck(
-          new SlotImages(REGISTRY + "ci-", REGISTRY + "workspace", REGISTRY + "project-agent"),
+          new SlotImages(
+              REGISTRY + "ci-",
+              REGISTRY + "workspace",
+              REGISTRY + "project-agent",
+              null,
+              REGISTRY + "build-images"),
           WS_IMAGE,
           null);
 
@@ -136,6 +141,10 @@ class EstateReconcileTest {
   private static final String LEASE_NET = "qits-system-runner-leases-r1";
 
   private static final String OLD_WS = "qits-workspaces-runner-ws-42-0f0e0d0c";
+
+  private static final String RELEASE_IMAGE = REGISTRY + "build-images/ci-slot:2026.1207.1";
+  private static final String RR = "rel-qrels-rr-1";
+  private static final String STEP = "./mvnw -B verify";
 
   private final Vertx vertx = Vertx.vertx();
   private FakeRunnerHost host;
@@ -773,6 +782,112 @@ class EstateReconcileTest {
     assertEquals(LeaseState.RUNNING, report(inventory, L1).state());
     awaitTrue(() -> runner.session().held().equals(List.of(L1)));
     assertEquals(1, runsOf(lease(L1)).size(), "the same spec and mounts: left alone");
+  }
+
+  // ---- release steps (qits-3372) ----------------------------------------------------------------
+
+  @Test
+  void aReleaseLeaseRunsItsStepOnTheRequestsVolumeAloneAndMakesNoCiCache()
+      throws Exception {
+    estateThenAck(release(L1, H1));
+    start();
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    List<String> run = runOf(lease(L1));
+    assertEquals(List.of("create", "--init", "--name", lease(L1)), run.subList(0, 4));
+    assertEquals(LEASE_NET, run.get(run.indexOf("--network") + 1), "the lease network");
+    assertEquals("1001", run.get(run.indexOf("--user") + 1));
+    assertTrue(run.contains("--cap-drop=ALL"), run::toString);
+    assertTrue(run.contains("--security-opt=no-new-privileges"), run::toString);
+    assertFalse(run.contains("--restart"), "it runs once");
+    assertEquals("4000m", run.get(run.indexOf("--memory") + 1), "the limit as qits-system wrote it");
+    assertFalse(run.contains("--memory-swap"), "nothing the spec did not say");
+    assertTrue(run.contains("qits.system.runner.slot-type=RELEASE"), run::toString);
+    assertTrue(
+        run.contains("qits.system.runner.mounts=" + releaseMounts(work(RR))), run::toString);
+    List<String> volumes = new ArrayList<>();
+    for (int i = 0; i + 1 < run.size(); i++) {
+      if (run.get(i).equals("-v")) {
+        volumes.add(run.get(i + 1));
+      }
+    }
+    assertEquals(List.of(work(RR) + ":/workspace"), volumes, "the work volume and nothing else");
+    assertTrue(run.contains("QITS_RELEASE_STEP=" + STEP), run::toString);
+    assertFalse(run.contains("CLAUDE_CONFIG_DIR=/claude-home/.claude"));
+    assertTrue(run.stream().noneMatch(e -> e.startsWith("BUILDKIT_HOST")), run::toString);
+    assertEquals(
+        List.of("--entrypoint", "/bin/sh", RELEASE_IMAGE, "-c", SlotPolicy.STEP_WRAPPER),
+        run.subList(run.size() - 5, run.size()),
+        "the step script runs once, read from the environment by the shell");
+    assertEquals(
+        Map.of("qits.system.runner", TARGET, "qits.system.runner.work-key", RR),
+        docker.volumes().get(work(RR)));
+    // The agent volumes are the node's, made at the Ack; the CI caches only for a CI lease.
+    for (String never : List.of(CI_GIT, CI_M2, CI_PNPM, CI_DAEMON, CI_GOMOD)) {
+      assertFalse(docker.volumes().containsKey(never), never + " was made for a release step");
+    }
+    assertFalse(touched("run", BUILDER), "no build plane");
+    assertFalse(
+        has(docker.calls(), List.of("network", "connect", BUILD_NET, lease(L1))), "no build network");
+  }
+
+  @Test
+  void aFinishedReleaseStepIsReportedExitedWithItsExitCodeAndNeverRunAgain() throws Exception {
+    seen(L1, "exited", 3, "RELEASE", H1, releaseMounts(work(RR)));
+    estateThenAck(release(L1, H1));
+    start();
+
+    Inventory inventory =
+        awaitInventory(i -> i.leases().stream().anyMatch(r -> r.state() == LeaseState.EXITED));
+    assertEquals(new LeaseReport(L1, LeaseState.EXITED, H1, 3, null), report(inventory, L1));
+    assertFalse(touched("start", lease(L1)), "the step ran; its owner reads the log and ends it");
+    assertTrue(runsOf(lease(L1)).isEmpty());
+    assertFalse(touched("rm", lease(L1)), "kept, so its log can still be read");
+  }
+
+  @Test
+  void theEstatesWorkVolumesAreMadeLabelledBeforeItsLeasesAndOnlyAPurgeRemovesOne()
+      throws Exception {
+    docker.volume(
+        work("ws-42"), Map.of("qits.system.runner", TARGET, "qits.system.runner.work-key", "ws-42"));
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, ACK.extensions()));
+            h.send(
+                new Estate(
+                    List.of(),
+                    List.of(work("rel-gone")),
+                    List.of(),
+                    List.of(RR, "ws-42", "Not_A_Name", "rel-gone")));
+          }
+        };
+    start();
+
+    awaitTrue(() -> docker.volumes().containsKey(work(RR)));
+    assertEquals(
+        Map.of("qits.system.runner", TARGET, "qits.system.runner.work-key", RR),
+        docker.volumes().get(work(RR)),
+        "labelled as a lease's work volume");
+    Inventory inventory = awaitInventory(i -> i.volumes().contains(work(RR)));
+    assertTrue(inventory.volumes().contains(work("ws-42")));
+    assertFalse(docker.volumes().containsKey(work("rel-gone")), "never one the estate purges");
+    assertTrue(
+        docker.calls().stream()
+            .map(FakeDocker::withoutConfig)
+            .filter(c -> c.size() > 1 && c.get(0).equals("volume") && c.get(1).equals("create"))
+            .noneMatch(c -> c.contains(work("ws-42"))),
+        "one already there is not made again: " + docker.calls());
+    assertTrue(
+        docker.volumes().keySet().stream().noneMatch(v -> v.contains("Not_A_Name")),
+        "a work key that is no name makes nothing");
+
+    // An estate that no longer names it keeps it: only a purge removes a work volume.
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of()));
+    awaitTrue(() -> host.all(Inventory.class).size() >= 3);
+    assertTrue(docker.volumes().containsKey(work(RR)));
+    host.send(new Estate(List.of(), List.of(work(RR)), List.of(), List.of()));
+    awaitTrue(() -> !docker.volumes().containsKey(work(RR)));
   }
 
   // ---- the private edge (qits-2062) -------------------------------------------------------------
@@ -2432,6 +2547,24 @@ class EstateReconcileTest {
         hash,
         null,
         null);
+  }
+
+  private static LeaseEntry release(String leaseId, String hash) {
+    Map<String, String> env = env();
+    env.put("QITS_RELEASE_STEP", STEP);
+    return new LeaseEntry(
+        leaseId,
+        SlotType.RELEASE,
+        DesiredState.RUNNING,
+        new LeaseSpec(RELEASE_IMAGE, env, "1001", new Limits("4000m", null, null, null, null)),
+        hash,
+        RR,
+        null);
+  }
+
+  private static String releaseMounts(String workVolume) {
+    return new TargetVolumes(IDENTITY, TARGET, ExternalVolumes.NONE)
+        .mountsHash(SlotPolicy.RELEASE, workVolume);
   }
 
   private static String ciMounts() {
