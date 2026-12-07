@@ -122,7 +122,7 @@ import org.jboss.logging.Logger;
  *       #READY_GIT} with a 403 — still routes a git-only node once the runner upgrades ahead of
  *       the image's own pin;
  *   <li>{@value #ARTIFACTS_FILE} (qits-3004), which the workspace profile and npm shim read on
- *       every invocation, holds {@link #artifactsEnv} — four {@code QITS_NODE_*} lines through
+ *       every invocation, holds {@link #artifactsEnv} — five {@code QITS_NODE_*} lines through
  *       {@code http://<gateway>:47380/artifacts/} — only while artifacts is on, the mirror healthy
  *       and a probe from the lease network reached its artifacts part ({@value
  *       #READY_ARTIFACTS}).
@@ -144,9 +144,9 @@ import org.jboss.logging.Logger;
  * {@code bridge} and join the build network, where buildkitd runs (its only network; an image
  * build's {@code RUN} shares buildkitd's network namespace). So while {@value #ARTIFACTS_FILE} is
  * written and the artifacts part was also reached from {@code bridge} and from the build network,
- * {@link #ciArtifacts()} hands {@link LeaseLauncher} the node's values for the four plain variables
+ * {@link #ciArtifacts()} hands {@link LeaseLauncher} the node's values for the five plain variables
  * a CI lease's spec carries ({@link #ARTIFACTS_VARIABLES}), which replace the spec's at the lease's
- * create. A running CI lease keeps its URLs: a mirror that dies mid-run fails that run's cache
+ * create; with {@code GOPROXY} the lease also gets {@value #CI_GOPROXY} (qits-3308). A running CI lease keeps its URLs: a mirror that dies mid-run fails that run's cache
  * misses, and the next lease is created with the platform's.
  *
  * <p>Every call goes through {@link RunnerDocker} under its deadline; the pull under its pull
@@ -291,21 +291,32 @@ final class NodeMirrorPlane {
   }
 
   /**
-   * The four variables a lease resolves artifacts through, in {@value #ARTIFACTS_FILE}'s order:
+   * The five variables a lease resolves artifacts through, in {@value #ARTIFACTS_FILE}'s order:
    * the plain name a CI lease's spec carries, the {@code QITS_NODE_}-prefixed one {@value
    * #ARTIFACTS_FILE} spells it as, and the path under the mirror's {@code /artifacts/} — {@code
    * registry/…} for qits-artifacts, {@code mirror/…} for qits-mirror, the platform URL's own path
-   * after it (qits-ci's {@code CiSlotAddresses}, the workspace profile and npm shim). Never {@code
-   * GOPROXY}: qits-ci's {@code goModuleOriginCheck} accepts only {@code https}, {@code direct} and
-   * {@code off} entries, so the node's plain {@code http://<gw>:47380} value would fail every
-   * composed Go step — Go is simply not routed through the node mirror.
+   * after it (qits-ci's {@code CiSlotAddresses}, the workspace profile and npm shim).
+   *
+   * <p>{@code GOPROXY} since qits-3308: the node mirror's hosted Go path, then its proxy Go path,
+   * then {@code off}. qits-ci's {@code goModuleOriginCheck} accepts a plain {@code http} entry only
+   * when it is one of {@value #CI_GOPROXY}'s, which {@link SlotPolicy} sets to the same value on
+   * a CI lease it routes. Go falls through only on 404 or 410, so a mirror that fails mid-run fails
+   * that run's misses, exactly as for Maven and npm.
    */
   static final List<String> ARTIFACTS_VARIABLES =
       List.of(
           "QITS_MAVEN_REPOSITORY_URL",
           "QITS_MAVEN_CENTRAL_URL",
           "QITS_NPM_REGISTRY_URL",
-          "QITS_NPM_PROXY_URL");
+          "QITS_NPM_PROXY_URL",
+          "GOPROXY");
+
+  /**
+   * The variable a routed CI lease names the node's {@code GOPROXY} in, besides {@code GOPROXY}
+   * itself (qits-3308): the one plain-http value qits-ci's Go origin check accepts. Only the runner
+   * sets it; a spec's own is dropped.
+   */
+  static final String CI_GOPROXY = "QITS_NODE_GOPROXY";
 
   /** The prefix {@value #ARTIFACTS_FILE} spells each of {@link #ARTIFACTS_VARIABLES} with. */
   static final String NODE_PREFIX = "QITS_NODE_";
@@ -461,7 +472,7 @@ final class NodeMirrorPlane {
   private volatile String writtenArtifacts;
 
   /**
-   * The four artifacts variables a CI lease created now gets (qits-3004): empty unless the
+   * The five artifacts variables a CI lease created now gets (qits-3004): empty unless the
    * artifacts routing is written and the mirror was reached from {@code bridge} and the build
    * network. Read by {@link LeaseLauncher} on its own thread.
    */
@@ -1364,6 +1375,7 @@ final class NodeMirrorPlane {
     values.put("QITS_MAVEN_CENTRAL_URL", mirror + "/mirror/maven/central");
     values.put("QITS_NPM_REGISTRY_URL", registry + "/artifacts/npm/npm/");
     values.put("QITS_NPM_PROXY_URL", mirror + "/npm/npmjs/");
+    values.put("GOPROXY", registry + "/artifacts/go/go," + mirror + "/mirror/go/golang,off");
     return values;
   }
 

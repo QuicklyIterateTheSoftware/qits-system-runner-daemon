@@ -412,10 +412,11 @@ enum SlotPolicy {
    * {@link #containerSpec(String, LeaseSpec, Mounts, Build, String)}, with the node mirror's
    * artifacts values (qits-3004, {@link NodeMirrorPlane#ciArtifacts()}) in place of the spec's
    * own for a type that builds on the build plane (CI) — only a key the spec sets, so a spec that
-   * names no {@code QITS_NPM_PROXY_URL} still names none. {@code GOPROXY} is never among the
-   * node's values and so always passes through unchanged from the spec (qits-3004): qits-ci's
-   * {@code goModuleOriginCheck} accepts only {@code https}, {@code direct} and {@code off}
-   * entries, and the node's plain {@code http://<gw>:47380} would fail every one. Every other
+   * names no {@code QITS_NPM_PROXY_URL} still names none. When the node's {@code GOPROXY} replaces
+   * the spec's, the lease also gets {@link NodeMirrorPlane#CI_GOPROXY} with the same value
+   * (qits-3308): qits-ci's {@code goModuleOriginCheck} accepts a plain {@code http} entry only when
+   * it is one of that variable's, so only the runner may set it, and a spec's own is dropped on
+   * every type that builds. Every other
    * type ignores the node's values: it reads {@code /run/qits-node/artifacts.env} itself, so its
    * environment stays the spec's. Never part of the spec-hash or mounts label, like {@link
    * PrivateEdge}'s additions: a running lease keeps the URLs it was created with.
@@ -453,12 +454,17 @@ enum SlotPolicy {
                     spec.limits().oomScoreAdj()));
     spec.env()
         .forEach(
-            (key, value) ->
-                b.env(
-                    key,
-                    buildNetwork && nodeArtifacts.containsKey(key)
-                        ? nodeArtifacts.get(key)
-                        : value));
+            (key, value) -> {
+              if (buildNetwork && NodeMirrorPlane.CI_GOPROXY.equals(key)) {
+                return;
+              }
+              b.env(
+                  key,
+                  buildNetwork && nodeArtifacts.containsKey(key) ? nodeArtifacts.get(key) : value);
+            });
+    if (buildNetwork && spec.env().containsKey("GOPROXY") && nodeArtifacts.containsKey("GOPROXY")) {
+      b.env(NodeMirrorPlane.CI_GOPROXY, nodeArtifacts.get("GOPROXY"));
+    }
     if (credentialHome) {
       b.env(CLAUDE_CONFIG_DIR, CLAUDE_CONFIG_DIR_VALUE);
     }

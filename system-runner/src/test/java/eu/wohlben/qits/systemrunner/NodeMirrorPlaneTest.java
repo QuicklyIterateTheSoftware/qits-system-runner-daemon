@@ -848,13 +848,23 @@ class NodeMirrorPlaneTest {
       "QITS_NODE_MAVEN_REPOSITORY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven\n"
           + "QITS_NODE_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/mirror/mirror/maven/central\n"
           + "QITS_NODE_NPM_REGISTRY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npm/\n"
-          + "QITS_NODE_NPM_PROXY_URL=http://172.30.0.1:47380/artifacts/mirror/npm/npmjs/\n";
+          + "QITS_NODE_NPM_PROXY_URL=http://172.30.0.1:47380/artifacts/mirror/npm/npmjs/\n"
+          + "QITS_NODE_GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,"
+          + "http://172.30.0.1:47380/artifacts/mirror/mirror/go/golang,off\n";
 
   @Test
-  void theArtifactsFileNamesTheFourNodeUrlsAtTheLeaseGatewayNeverGoproxy() {
+  void theArtifactsFileNamesTheFiveNodeUrlsAtTheLeaseGatewayGoproxyLast() {
     assertEquals(ARTIFACTS_ENV, NodeMirrorPlane.artifactsEnv(GATEWAY));
-    assertFalse(ARTIFACTS_ENV.contains("GOPROXY"), "Go is not routed through the node mirror");
-    assertFalse(NodeMirrorPlane.ARTIFACTS_VARIABLES.contains("GOPROXY"));
+    assertTrue(NodeMirrorPlane.ARTIFACTS_VARIABLES.contains("GOPROXY"), "qits-3308");
+    assertEquals(
+        "http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,"
+            + "http://172.30.0.1:47380/artifacts/mirror/mirror/go/golang,off",
+        NodeMirrorPlane.nodeArtifacts(GATEWAY).get("GOPROXY"),
+        "hosted first, then the proxy cache, then off");
+    assertEquals(
+        NodeMirrorPlane.CI_GOPROXY,
+        NodeMirrorPlane.nodeName("GOPROXY"),
+        "the CI lease's variable is the one artifacts.env spells GOPROXY with");
     assertTrue(NodeMirrorPlane.ARTIFACTS_WRITE_SCRIPT.contains("chmod 0644 /node-git/artifacts.env.tmp"));
     assertTrue(
         NodeMirrorPlane.ARTIFACTS_WRITE_SCRIPT.contains(
