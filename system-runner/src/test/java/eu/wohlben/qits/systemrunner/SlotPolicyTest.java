@@ -143,7 +143,9 @@ class SlotPolicyTest {
     platform.put("GOPROXY", platformGoproxy);
     Map<String, String> node = NodeMirrorPlane.nodeArtifacts("172.30.0.1");
     assertEquals(NodeMirrorPlane.ARTIFACTS_VARIABLES, List.copyOf(node.keySet()));
-    assertFalse(node.containsKey("GOPROXY"), "Go is not routed through the node mirror");
+    String nodeGoproxy =
+        "http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,"
+            + "http://172.30.0.1:47380/artifacts/mirror/mirror/go/golang,off";
 
     ContainerSpec ci =
         SlotPolicy.CI.containerSpec(
@@ -154,11 +156,11 @@ class SlotPolicyTest {
     assertEquals(
         "http://172.30.0.1:47380/artifacts/mirror/mirror/maven/central",
         ci.env().get("QITS_MAVEN_CENTRAL_URL"));
+    assertEquals(nodeGoproxy, ci.env().get("GOPROXY"), "qits-3308: Go reads through the node");
     assertEquals(
-        platformGoproxy,
-        ci.env().get("GOPROXY"),
-        "GOPROXY passes through unchanged from the spec: qits-ci's goModuleOriginCheck would"
-            + " fail a plain http node value");
+        nodeGoproxy,
+        ci.env().get("QITS_NODE_GOPROXY"),
+        "the one plain-http value qits-ci's Go origin check accepts, set beside GOPROXY");
     assertFalse(ci.env().containsKey("QITS_NPM_REGISTRY_URL"), "a key the spec lacks stays out");
     assertFalse(ci.env().containsKey("QITS_NPM_PROXY_URL"));
     assertEquals("qits_tok_X", ci.env().get("QITS_TOKEN"), "the rest is the spec's");
@@ -178,6 +180,11 @@ class SlotPolicyTest {
             .containerSpec(NAME, spec(CI_IMAGE, platform, "1001"), ALL_MOUNTS, BUILD, LEASES)
             .env()
             .get("QITS_MAVEN_REPOSITORY_URL"));
+    ContainerSpec unrouted =
+        SlotPolicy.CI.containerSpec(
+            NAME, spec(CI_IMAGE, platform, "1001"), ALL_MOUNTS, BUILD, LEASES, Map.of());
+    assertEquals(platformGoproxy, unrouted.env().get("GOPROXY"), "off: GOPROXY is the spec's");
+    assertFalse(unrouted.env().containsKey("QITS_NODE_GOPROXY"), "off: no node GOPROXY");
 
     for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
       ContainerSpec other =
@@ -188,7 +195,36 @@ class SlotPolicyTest {
           platform.get("QITS_MAVEN_REPOSITORY_URL"),
           other.env().get("QITS_MAVEN_REPOSITORY_URL"),
           type + " reads artifacts.env itself");
+      assertEquals(platformGoproxy, other.env().get("GOPROXY"), type + " keeps the spec's");
+      assertFalse(other.env().containsKey("QITS_NODE_GOPROXY"), type.toString());
     }
+  }
+
+  /**
+   * qits-3308: only the runner names the node's GOPROXY. A CI spec that carries its own {@code
+   * QITS_NODE_GOPROXY} loses it, routed or not, so a spec can never widen what qits-ci's Go origin
+   * check accepts; and a spec with no {@code GOPROXY} gets none of the two.
+   */
+  @Test
+  void aCiSpecsOwnNodeGoproxyIsDroppedAndASpecWithoutGoproxyGetsNone() {
+    Map<String, String> node = NodeMirrorPlane.nodeArtifacts("172.30.0.1");
+    Map<String, String> forged = new LinkedHashMap<>(env());
+    forged.put("GOPROXY", "https://registry.qits.example.eu/artifacts/go/go,off");
+    forged.put("QITS_NODE_GOPROXY", "http://10.0.0.9:47380/artifacts/registry/evil,off");
+    ContainerSpec unrouted =
+        SlotPolicy.CI.containerSpec(
+            NAME, spec(CI_IMAGE, forged, "1001"), ALL_MOUNTS, BUILD, LEASES, Map.of());
+    assertFalse(unrouted.env().containsKey("QITS_NODE_GOPROXY"), "not routed: dropped");
+    ContainerSpec routed =
+        SlotPolicy.CI.containerSpec(
+            NAME, spec(CI_IMAGE, forged, "1001"), ALL_MOUNTS, BUILD, LEASES, node);
+    assertEquals(node.get("GOPROXY"), routed.env().get("QITS_NODE_GOPROXY"), "routed: the node's");
+
+    ContainerSpec noGo =
+        SlotPolicy.CI.containerSpec(
+            NAME, spec(CI_IMAGE, env(), "1001"), ALL_MOUNTS, BUILD, LEASES, node);
+    assertFalse(noGo.env().containsKey("GOPROXY"), "a key the spec lacks stays out");
+    assertFalse(noGo.env().containsKey("QITS_NODE_GOPROXY"));
   }
 
   @Test

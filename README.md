@@ -617,19 +617,22 @@ is `healthy` and a probe from the lease network reached `/ready/artifacts`, it h
     QITS_NODE_MAVEN_CENTRAL_URL=http://<gateway>:47380/artifacts/mirror/mirror/maven/central
     QITS_NODE_NPM_REGISTRY_URL=http://<gateway>:47380/artifacts/registry/artifacts/npm/npm/
     QITS_NODE_NPM_PROXY_URL=http://<gateway>:47380/artifacts/mirror/npm/npmjs/
+    QITS_NODE_GOPROXY=http://<gateway>:47380/artifacts/registry/artifacts/go/go,http://<gateway>:47380/artifacts/mirror/mirror/go/golang,off
 
 which the workspace profile, npm shim and jdtls wrapper read on every invocation; otherwise it is
-empty, and they keep the platform URLs. Never `GOPROXY`: qits-ci's `goModuleOriginCheck` accepts
-only `https`, `direct` and `off` entries, so the node's plain `http://<gateway>:47380` value would
-fail every composed Go step — Go is simply not routed through the node mirror, and a `GOPROXY` a
-spec carries passes through unchanged. **CI leases** mount neither file and are not on the lease
+empty, and they keep the platform URLs. The workspace image does not read `QITS_NODE_GOPROXY` yet:
+it sets no platform `GOPROXY` at all. **CI leases** mount neither file and are not on the lease
 network: they are created on `bridge` and join the build network, which is buildkitd's only network
 (an image build's `RUN` shares buildkitd's network namespace, `networkMode = "host"` in its toml).
 So while `artifacts.env` is written and the same `/ready/artifacts` probe also passed from `bridge`
 and from the build network, a CI lease **created** then gets the node's values in place of its
-spec's `QITS_MAVEN_REPOSITORY_URL`, `QITS_MAVEN_CENTRAL_URL`, `QITS_NPM_REGISTRY_URL` and
-`QITS_NPM_PROXY_URL` (only those the spec sets; never part of the spec-hash or mounts
-label). A running CI lease keeps the URLs it was created with: a mirror that dies mid-run fails that
+spec's `QITS_MAVEN_REPOSITORY_URL`, `QITS_MAVEN_CENTRAL_URL`, `QITS_NPM_REGISTRY_URL`,
+`QITS_NPM_PROXY_URL` and `GOPROXY` (only those the spec sets; never part of the spec-hash or mounts
+label). With `GOPROXY` the lease also gets `QITS_NODE_GOPROXY`, the same value (qits-3308):
+qits-ci's `goModuleOriginCheck` accepts a plain `http` entry only when it is one of that variable's,
+so only the runner sets it and a CI spec's own is dropped. A Go image build gets the node's
+`GOPROXY` through its build arg. Go falls through to the next entry only on 404 or 410, so, as for
+Maven and npm, a mirror that fails mid-run fails that run's misses; `off` stays last. A running CI lease keeps the URLs it was created with: a mirror that dies mid-run fails that
 run's cache misses, and the next lease is created with the platform's. The first CI lease on a node
 whose build network does not exist yet is created with the platform's URLs (the probe from the build
 network fails until it does). Publishing never reads these variables.
