@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 /**
  * The volumes a lease mounts, named from the runner's {@link RunnerIdentity} and never from a frame
@@ -325,11 +326,20 @@ final class TargetVolumes {
         new VolumeSpec(name), Map.of(identity.ownerLabel(), targetId), deadline);
   }
 
-  /** Docker's own words for "there is no such thing". */
+  /**
+   * Docker's own words for "there is no such thing". {@code docker volume rm} of a volume that was
+   * never created answers {@code volume <name> not found}, not {@code no such volume}: without it a
+   * node mirror reset on a node whose cache was never made retried forever and never recorded its
+   * generation (found verifying qits-3004).
+   */
   static boolean absent(String detail) {
     String text = detail == null ? "" : detail.toLowerCase(Locale.ROOT);
     return text.contains("no such container")
         || text.contains("no such object")
-        || text.contains("no such volume");
+        || text.contains("no such volume")
+        || VOLUME_NOT_FOUND.matcher(text).find();
   }
+
+  private static final Pattern VOLUME_NOT_FOUND =
+      Pattern.compile("\\bvolume \\S+ not found");
 }

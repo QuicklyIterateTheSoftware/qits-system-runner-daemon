@@ -66,4 +66,15 @@ class TargetVolumesTest {
     assertEquals(
         HexFormat.of().formatHex(digest, 0, 6), volumes.mountsHash(SlotPolicy.WORKSPACE, "w"));
   }
+
+  @Test
+  void dockersWordsForAMissingVolumeAreAbsent() {
+    assertTrue(
+        TargetVolumes.absent(
+            "Error response from daemon: volume qits-system-runner-mirror-state-d2616b57 not"
+                + " found"));
+    assertTrue(TargetVolumes.absent("Error: No such volume: qits-system-runner-m2-d2616b57"));
+    assertFalse(TargetVolumes.absent("Error response from daemon: volume is in use - [abc]"));
+    assertFalse(TargetVolumes.absent("Error response from daemon: image not found"));
+  }
 }
