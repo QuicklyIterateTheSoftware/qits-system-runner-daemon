@@ -13,23 +13,24 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /**
- * {@link NodeResolvers} over two scripted choices and a clock the suite moves (qits-2091): the
- * private edge's before the node tunnel's, the node asked at most once a minute, and a choice that
- * throws read as none.
+ * {@link NodeResolvers} over two scripted choices and a clock the suite moves (qits-2091): qits-dns's
+ * before the node tunnel's, no choice at all where the node has the overlay without qits-dns
+ * (qits-3261), the node asked at most once a minute, and a choice that throws read as none.
  */
 class NodeResolversTest {
 
-  private final AtomicInteger edgeAsked = new AtomicInteger();
+  private final AtomicInteger platformAsked = new AtomicInteger();
   private final AtomicInteger tunnelAsked = new AtomicInteger();
-  private final AtomicReference<Optional<String>> edge = new AtomicReference<>(Optional.empty());
+  private final AtomicReference<PlatformDns.Lookup> platform =
+      new AtomicReference<>(PlatformDns.Lookup.offOverlay());
   private final AtomicReference<Optional<String>> tunnel = new AtomicReference<>(Optional.empty());
   private final MovableClock clock = new MovableClock();
 
   private final NodeResolvers resolvers =
       new NodeResolvers(
           () -> {
-            edgeAsked.incrementAndGet();
-            return edge.get();
+            platformAsked.incrementAndGet();
+            return platform.get();
           },
           () -> {
             tunnelAsked.incrementAndGet();
@@ -46,7 +47,7 @@ class NodeResolversTest {
     tunnel.set(Optional.of(NodeTunnel.DNS_ADDRESS));
     clock.advance(Duration.ofSeconds(59));
     assertEquals(Optional.empty(), resolvers.choice(), "still the cached answer");
-    assertEquals(1, edgeAsked.get());
+    assertEquals(1, platformAsked.get());
     assertEquals(1, tunnelAsked.get());
 
     clock.advance(Duration.ofSeconds(1));
@@ -55,16 +56,27 @@ class NodeResolversTest {
     assertEquals(2, tunnelAsked.get());
     resolvers.choice();
     resolvers.choice();
-    assertEquals(2, edgeAsked.get(), "one ask per minute");
+    assertEquals(2, platformAsked.get(), "one ask per minute");
     assertEquals(2, tunnelAsked.get());
   }
 
   @Test
-  void thePrivateEdgeWinsAndTheTunnelIsThenNotAsked() {
-    edge.set(Optional.of("10.231.0.2"));
+  void qitsDnsWinsAndTheTunnelIsThenNotAsked() {
+    platform.set(
+        new PlatformDns.Lookup("10.231.0.110", java.util.List.of("185.12.64.1"), true, null));
     tunnel.set(Optional.of(NodeTunnel.DNS_ADDRESS));
 
-    assertEquals(Optional.of("10.231.0.2"), resolvers.choice());
+    assertEquals(Optional.of("10.231.0.110"), resolvers.choice());
+    assertEquals(0, tunnelAsked.get());
+  }
+
+  @Test
+  void theOverlayWithoutQitsDnsIsNoChoiceAndNeverTheTunnel() {
+    // No lease is created there, so none may be reported stale against the tunnel either.
+    platform.set(PlatformDns.Lookup.miss("no swarm service labelled for qits-dns"));
+    tunnel.set(Optional.of(NodeTunnel.DNS_ADDRESS));
+
+    assertEquals(Optional.empty(), resolvers.choice());
     assertEquals(0, tunnelAsked.get());
   }
 
@@ -73,7 +85,7 @@ class NodeResolversTest {
     NodeResolvers throwing =
         new NodeResolvers(
             () -> {
-              edgeAsked.incrementAndGet();
+              platformAsked.incrementAndGet();
               throw new IllegalStateException("docker is gone");
             },
             tunnel::get,
@@ -82,7 +94,7 @@ class NodeResolversTest {
     assertEquals(Optional.empty(), throwing.choice());
     clock.advance(NodeResolvers.CACHE_FOR);
     assertEquals(Optional.empty(), throwing.choice());
-    assertEquals(2, edgeAsked.get());
+    assertEquals(2, platformAsked.get());
   }
 
   /** A clock that stands still until the suite moves it. */

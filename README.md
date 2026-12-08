@@ -172,8 +172,8 @@ fixed in the runner (`SlotPolicy`, every cell asserted by `SlotPolicyTest`):
 | `/workspace` | container filesystem | work volume (`ws-<rowId>`) | work volume (`desk-<deskId>`) | work volume (`agent-<agentId>`) | work volume (`rel-<request>`) |
 | caches | `ci-git` → `/cache/git`, `ci-daemon` → `/caches/ci-daemon`; no shared dependency cache (qits-3419, qits-3463) | `m2` → `/caches/m2`, `pnpm` → `/caches/pnpm` | as WORKSPACE | as WORKSPACE | none |
 | `/run/qits-node` | never | the git routing volume (`node-git`), the lease's user can read it and not write it | as WORKSPACE | as WORKSPACE | never |
-| networks | `bridge` + the build network, + `qits-private` where a resolver edge is visible | the lease network, + `qits-private` where a resolver edge is visible | as WORKSPACE | as WORKSPACE | as WORKSPACE |
-| resolvers | the node's; the preferred resolver edge's VIP first where one is visible, else `100.96.0.1` first where the node tunnel answers — and the builder the CI lease dials gets `100.96.0.1` first too where the node tunnel answers | as CI, without the builder | as WORKSPACE | as WORKSPACE | as WORKSPACE |
+| networks | `bridge` + the build network, + `qits-private` on the platform host | the lease network, + `qits-private` on the platform host | as WORKSPACE | as WORKSPACE | as WORKSPACE |
+| resolvers | the node's; qits-dns's VIP first on the platform host (no list there: the lease fails), else `100.96.0.1` first where the node tunnel answers — and the builder the CI lease dials gets `100.96.0.1` first too where the node tunnel answers | as CI, without the builder | as WORKSPACE | as WORKSPACE | as WORKSPACE |
 | artifacts addresses | the node mirror's in place of the spec's, reached from `bridge` and the build network (see "The artifacts routing") | the spec's; the lease reads `/run/qits-node/artifacts.env` itself | as WORKSPACE | as WORKSPACE | the node mirror's in place of the spec's, reached from the lease network (qits-3377) |
 | `QITS_NODE_GOPROXY` | the runner's, with the node's `GOPROXY`; a spec's own dropped | the spec's | as WORKSPACE | as WORKSPACE | as CI |
 | `QITS_NODE_GIT_URL` | never; a spec's own dropped | the spec's; the lease reads `/run/qits-node/gitconfig` itself | as WORKSPACE | as WORKSPACE | `http://<gateway>:47380/git/` while the git routing is written, else none; a spec's own dropped (qits-3377) |
@@ -206,26 +206,26 @@ fallback to `bridge`. A running WORKSPACE, DESK or AGENT lease not on it (one fr
 `resolversStale` whatever its resolvers, with one WARN, until its owner refreshes it through the
 generation.
 
-Where a resolver edge is visible on the node's own docker daemon — the `qits-private` overlay
-exists, and one of `PrivateEdge.APPLICATIONS` (qits-2304: `qits-edge-overlay`, the start-first edge
-on `qits-private`, then `qits-edge-private`, the WireGuard tunnel edge, tried in that order) has
-exactly one swarm service with a VIP on it — and the runner's `/etc/resolv.conf` names at least one
-non-loopback upstream (its `# ExtServers:` line, else its `nameserver` lines) — the lease also joins
-`qits-private` and gets `--dns <vip>` followed by those upstreams, so private names resolve to that
-edge and every other name still resolves (qits-2062, `PrivateEdge`; the same questions
-qits-containers' `PrivateEdgeResolver` and qits-deployments' `SwarmDeploymentDriver.resolverVip`
-ask, in the same order). An application with no swarm service at all is skipped in favour of the
-next preference — `qits-edge-overlay` before it is ever deployed, the ordinary case today, so the
-lease falls through to `qits-edge-private` exactly as qits-2062 shipped; any other answer for an
-application stops the walk with no resolver rather than trying the next one, so a passing docker
-hiccup never flips a lease onto the fallback edge and back. It is all or nothing: any piece missing,
-or docker not answering, runs the lease without a resolver edge with one log line — DEBUG off the
-platform host, where there is no overlay, WARN on it. It is asked at every create and never hashed
-into the spec-hash or mounts label, so a running lease is not recreated when a preferred edge
-arrives, or its VIP moves — including when `qits-edge-overlay`'s first deployment takes over from
-`qits-edge-private` as every lease's first resolver. The runner joins `qits-private` after the
-`docker create` and before the `docker start`, and removes the container when that join fails,
-which fails the lease.
+On the platform host — the node's own docker daemon has the `qits-private` overlay — a lease also
+joins `qits-private` and gets `--dns <qits-dns VIP>` followed by the runner's upstreams (qits-3261,
+`PlatformDns`). The VIP is that of the one swarm service labelled
+`qits.platform.deployments.app-name=qits-dns`; the upstreams are the runner's `/etc/resolv.conf`
+(its `# ExtServers:` line, else its `nameserver` lines) less loopback, the VIP and every address in
+`qits-private`'s own subnets, since docker never ages a former resolver VIP out of that line. This is
+the list qits-deployments hands every private service and qits-bootstrap starts the first runner
+with. qits-dns answers REFUSED for names outside the platform, so the upstreams must follow it. No
+edge is in the list. When any piece is missing, or docker does not answer, the lease FAILS with the
+reason and one ERROR line: a lease that resolved platform names elsewhere could not reach them. It
+is asked at every create and never hashed into the spec-hash or mounts label, so a running lease is
+not recreated when qits-dns's VIP moves; it is reported `resolversStale` instead, and its owner
+recreates it when it is idle. The runner joins `qits-private` after the `docker create` and before
+the `docker start`, and removes the container when that join fails, which fails the lease.
+
+Off the platform host there is no overlay. Where the node tunnel's DNS at `100.96.0.1` answers, a
+lease gets that address first and the runner's upstreams after (`NodeTunnel`). qits-gateway holds
+`100.96.0.1` and forwards its port 53 to qits-dns's tunnel view, which answers a platform name with
+the service's `qits-private` address — routed through the tunnel (`edge.routedCidrs`) — and answers
+public names too.
 
 **The node tunnel's binary follows the release** (qits-2385, `NodeTunnelUpdate`). The install line
 downloads `/usr/local/bin/qits-node-tunnel` once, at the join; the runner keeps it current. One
@@ -261,25 +261,28 @@ restart, it must answer again within 60 s, or the runner puts `tunnel.json.old` 
 the unit. An answer put back is not tried again by this process. The restart drops the tunnel for a
 few seconds, once per change.
 
-Off the platform host, a lease no resolver edge took may still resolve private names
-through the **node tunnel** (qits-2068, `NodeTunnel`): where the target's host runs the node
-tunnel, the runner's container — on `bridge`, like a CI lease — reaches the private edge's tunnel and
-DNS address `100.96.0.1`. At every create the runner sends one UDP `A` query for the host of its
+Off the platform host a lease resolves private names through the **node tunnel** (qits-2068,
+`NodeTunnel`): where the target's host runs the node tunnel, the runner's container — on `bridge`,
+like a CI lease — reaches the tunnel's DNS address `100.96.0.1` (qits-gateway, forwarding to
+qits-dns). At every create the runner sends one UDP `A` query for the host of its
 own server URL (`QITS_SYSTEM_RUNNER_URL`) to `100.96.0.1:53`, waiting one second; only a NOERROR
 reply with the query's id counts. Then the lease stays on its run network alone (the lease network,
 or `bridge` for CI), with no extra network, and gets `--dns 100.96.0.1` followed by the runner's own
 upstreams, read exactly as above without
 `100.96.0.1` itself. Silence, REFUSED or any other answer runs the lease with the node's resolvers,
 as before, with a DEBUG line; an answering tunnel and no upstream is the same with a WARN. A lease
-that already got a resolver edge's VIP is never probed. Nothing of it is hashed into a lease.
+that already got qits-dns's VIP is never probed. Nothing of it is hashed into a lease.
 
 The same answer (`NodeTunnel.resolvers()`, qits-2090) is given to the runner's own two
 containers, each time asked afresh:
 
 - **The runner's own container**, from its next rollover: the toolkit asks
   `SystemRunnerDomain.successorNetworking()` each time it builds the successor, and each resolver
-  becomes one `--dns`. On the platform host (qits-2775) the answer is `PrivateEdge`'s, the one a
-  lease gets: the edge's VIP, then the runner's upstreams, and the network `qits-private`. The
+  becomes one `--dns`. On the platform host (qits-2775, qits-3261) the answer is `PlatformDns`'s,
+  the one a lease gets: qits-dns's VIP, then the runner's upstreams, and the network
+  `qits-private`. When that list cannot be made there, the successor gets no resolvers and no
+  network, with an ERROR line: the toolkit cannot refuse a rollover, and a successor that cannot
+  reach its server times out and is removed while the old runner stays. The
   toolkit then creates the successor on its own network, joins it to `qits-private`, and only then
   starts it, logged as `system-runner starts its successor on qits-private, resolvers [...]`.
   Elsewhere it is `successorDns()`, the tunnel's answer, logged as `system-runner starts its

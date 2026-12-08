@@ -18,33 +18,39 @@ import org.jboss.logging.Logger;
 
 /**
  * <b>A lease resolving through the node tunnel where the node has one</b> (qits-2068): a target off
- * the platform host whose host runs the node tunnel reaches the private edge's tunnel address
- * {@value #DNS_ADDRESS} from {@code bridge}, the runner's own container exactly like a lease. Such
+ * the platform host whose host runs the node tunnel reaches the tunnel's DNS address {@value
+ * #DNS_ADDRESS} from {@code bridge}, the runner's own container exactly like a lease. Such
  * a lease keeps its run network — the lease network for WORKSPACE, DESK and AGENT ({@link
  * LeaseNetwork}, qits-2269), {@code bridge} for CI — and no other, and gets {@code --dns
- * 100.96.0.1} followed by the runner's own upstreams, so private names resolve to the private edge
- * through the tunnel and every other name resolves there too: since qits-2262 the tunnel resolver
- * forwards it to its own upstream and relays the answer unchanged. The runner's own upstreams that
- * follow are the fallback for when the tunnel or the edge is down, answering with silence or
- * SERVFAIL.
+ * 100.96.0.1} followed by the runner's own upstreams. qits-gateway holds that address and forwards
+ * its port 53 to qits-dns's tunnel view (qits-3259), which answers a platform name with the
+ * service's address on {@code qits-private} — reached through the tunnel, whose {@code
+ * edge.routedCidrs} route that subnet — and answers every other name too. The runner's own
+ * upstreams that follow are the fallback for when the tunnel or qits-dns is down, answering with
+ * silence or SERVFAIL.
  *
- * <p>Asked at every create, after {@link PrivateEdge} and never cached:
+ * <p>Not qits-dns's overlay VIP: that answers REFUSED for public names, and only {@value
+ * #DNS_ADDRESS} is what the node's {@code tunnel.json} announces ({@code edge.dnsAddress}).
+ * Measured 2026-12-08 from the node: both answer {@code system.qits.<domain>} with the same
+ * {@code 10.231.x} address, only {@value #DNS_ADDRESS} answers a public name.
+ *
+ * <p>Asked at every create, after {@link PlatformDns} and never cached:
  *
  * <ol>
- *   <li>a spec that already has resolvers — {@link PrivateEdge} put it on {@code qits-private} —
+ *   <li>a spec that already has resolvers — {@link PlatformDns} put it on {@code qits-private} —
  *       is returned unchanged, without a probe: the overlay wins;
  *   <li>one UDP {@code A} query for the host of the runner's own server URL ({@code
  *       QITS_SYSTEM_RUNNER_URL}) to {@value #DNS_ADDRESS}:{@value #DNS_PORT}, within {@link
  *       #PROBE_TIMEOUT}. Only a NOERROR answer with the query's id counts — an empty answer
  *       section included; silence, REFUSED or anything else is "no tunnel", and the lease runs as
  *       before with a DEBUG line;
- *   <li>the upstreams from the runner's {@code /etc/resolv.conf}, read as {@link PrivateEdge}
+ *   <li>the upstreams from the runner's {@code /etc/resolv.conf}, read as {@link PlatformDns}
  *       reads them, without {@value #DNS_ADDRESS}. None is the spec unchanged with a WARN: a list
  *       holding only the tunnel would leave the lease with no resolver at all whenever the tunnel
- *       or the edge is down.
+ *       is down.
  * </ol>
  *
- * <p>Like {@link PrivateEdge}, the result is still not hashed into the spec-hash or mounts label,
+ * <p>Like {@link PlatformDns}, the result is still not hashed into the spec-hash or mounts label,
  * and a lease keeps the resolvers it was created with: when the tunnel goes down later, its public
  * lookups first wait out glibc's timeout on {@value #DNS_ADDRESS} until the tunnel is back or the
  * lease is recreated; when the tunnel comes up after the create, the lease goes on without it. Both
@@ -68,10 +74,10 @@ final class NodeTunnel {
   private static final Logger LOG = Logger.getLogger(NodeTunnel.class);
 
   /**
-   * The private edge's tunnel and DNS address: qits-edge-service's {@code TunnelDns} binds {@code
-   * qits.edge.dns.bind=100.96.0.1:53}, and {@code PrivateEdgeAnnounced.dnsAddress} carries it
-   * (qits-1976, qits-1977). Restated rather than configured: the owner rules out settings for
-   * values that are derivable.
+   * The tunnel's DNS address: qits-gateway's own tunnel address ({@code QITS_GATEWAY_ADDRESS},
+   * qits-3259), whose port 53 it forwards to qits-dns. qits-network-access announces it as the
+   * tunnel's {@code edge.dnsAddress}, which {@link NodeTunnelFile} never lets change. Restated
+   * rather than configured: the owner rules out settings for values that are derivable.
    */
   static final String DNS_ADDRESS = "100.96.0.1";
 
@@ -124,7 +130,7 @@ final class NodeTunnel {
    * The resolver this node would put first on a lease off the overlay created now: {@value
    * #DNS_ADDRESS} when the probe answers and the runner has an upstream to follow it — the very
    * answer {@link #apply} acts on — else empty (qits-2091). Asked without a spec, so it does not
-   * know whether {@link PrivateEdge} would have won; {@link NodeResolvers} asks that first. Logged
+   * know whether {@link PlatformDns} would have won; {@link NodeResolvers} asks that first. Logged
    * at DEBUG only, since the periodic look asks it. Never throws.
    */
   Optional<String> choice() {
@@ -156,7 +162,7 @@ final class NodeTunnel {
         new InetSocketAddress(DNS_ADDRESS, DNS_PORT), probeHost, PROBE_TIMEOUT)) {
       return new Lookup(false, List.of());
     }
-    List<String> upstreams = PrivateEdge.upstreamsBesides(resolvConf, DNS_ADDRESS);
+    List<String> upstreams = PlatformDns.upstreamsBesides(resolvConf, DNS_ADDRESS);
     if (upstreams.isEmpty()) {
       return new Lookup(true, List.of());
     }
@@ -185,7 +191,7 @@ final class NodeTunnel {
       return spec;
     }
     List<String> dns = lookup.dns();
-    ContainerSpec resolved = PrivateEdge.with(spec, dns, spec.extraNetworks());
+    ContainerSpec resolved = PlatformDns.with(spec, dns, spec.extraNetworks());
     LOG.debugf("system-runner puts %s on the node tunnel: resolvers %s", containerName, dns);
     return resolved;
   }
@@ -197,7 +203,7 @@ final class NodeTunnel {
    * {@link RuntimeException}. Asked for the runner's successor ({@link
    * SystemRunnerDomain#successorDns()}) and the builder ({@link BuildPlane}), each time afresh. Once
    * the runner itself runs with these resolvers its own resolv.conf lists {@value #DNS_ADDRESS}
-   * first; {@link PrivateEdge#upstreamsBesides} drops it, so the answer stays the same list. Never
+   * first; {@link PlatformDns#upstreamsBesides} drops it, so the answer stays the same list. Never
    * throws.
    */
   public List<String> resolvers() {
@@ -222,7 +228,7 @@ final class NodeTunnel {
 
   /**
    * The host of the runner's own server URL ({@code QITS_SYSTEM_RUNNER_URL}, {@code
-   * RunnerSettings.URL}) — the name the probe asks, one the private edge serves. Null when the URL
+   * RunnerSettings.URL}) — the name the probe asks, one qits-dns answers. Null when the URL
    * has none, and then the probe hears nothing.
    */
   static String hostOf(String url) {

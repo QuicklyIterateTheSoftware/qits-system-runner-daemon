@@ -113,9 +113,10 @@ import org.jboss.logging.Logger;
  * <p><b>Each lease's resolvers are reported, never acted on</b> (qits-2091): a lease container's
  * {@code --dns} servers ride its report, with {@code resolversStale} when the node's resolver
  * choice ({@link NodeResolvers}, asked from the periodic look off the converge lock and kept a
- * minute) is not the container's first one — a lease created before the overlay existed, or while
- * the node tunnel did not answer. A WORKSPACE, DESK or AGENT lease not on the lease network ({@link
- * LeaseNetwork}, qits-2269) — one created on {@code bridge} before it — is stale whatever its
+ * minute) is not the container's first one — a lease created before qits-dns was its first
+ * resolver (qits-3261: one created with a private edge's VIP), or while the node tunnel did not
+ * answer. A WORKSPACE, DESK or AGENT lease not on the lease network ({@link LeaseNetwork},
+ * qits-2269) — one created on {@code bridge} before it — is stale whatever its
  * resolvers, so the owner's refresh moves it over. One WARN per lease that turns stale, none per
  * look; the runner never recreates a lease for it. The owner does, by raising the entry's {@code
  * generation}.
@@ -209,11 +210,11 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   private final NodeTunnel nodeTunnel;
 
   /**
-   * The resolver edge on {@code qits-private}, where the node's daemon has one: a lease's at its
-   * create ({@link LeaseLauncher}) and the successor's at each rollover ({@link
-   * #successorNetworking()}, qits-2775).
+   * qits-dns on {@code qits-private}, where the node's daemon has the overlay: a lease's resolvers
+   * at its create ({@link LeaseLauncher}) and the successor's at each rollover ({@link
+   * #successorNetworking()}, qits-2775, qits-3261).
    */
-  private final PrivateEdge privateEdge;
+  private final PlatformDns platformDns;
 
   /** Keeps the node's {@code qits-node-tunnel} at the served one (qits-2385). */
   private final NodeTunnelUpdate nodeTunnelUpdate;
@@ -437,13 +438,13 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         Timing.defaults(),
         Clock.systemUTC(),
         SignInProcesses.FORKED,
-        PrivateEdge.RESOLV_CONF,
+        PlatformDns.RESOLV_CONF,
         NodeTunnel.UDP,
         claudeHandover,
         kernelLog);
   }
 
-  /** The same, with the runner's own resolv.conf, which {@link PrivateEdge} reads. */
+  /** The same, with the runner's own resolv.conf, which {@link PlatformDns} reads. */
   SystemRunnerDomain(
       RunnerSettings settings,
       ExternalVolumes external,
@@ -460,13 +461,13 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         timing,
         clock,
         processes,
-        PrivateEdge.RESOLV_CONF,
+        PlatformDns.RESOLV_CONF,
         NodeTunnel.UDP);
   }
 
   /**
    * The suite's: another resolv.conf, and a node without the node tunnel ({@link
-   * NodeTunnel#NEVER}), so a lease off the private edge runs with the node's resolvers.
+   * NodeTunnel#NEVER}), so a lease off the platform host runs with the node's resolvers.
    */
   SystemRunnerDomain(
       RunnerSettings settings,
@@ -491,7 +492,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /**
    * Every seam: the root every other constructor ends in. {@code resolvConf} is where {@link
-   * PrivateEdge} and {@link NodeTunnel} read the upstream resolvers a lease gets after the edge's
+   * PlatformDns} and {@link NodeTunnel} read the upstream resolvers a lease gets after qits-dns's
    * VIP or the tunnel's address, and {@code tunnelProbe} asks whether the node tunnel's DNS
    * answers — both another for the suite only.
    */
@@ -617,7 +618,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             unlessClosing(pullWork), unlessClosing(warmWork), this::reconvergeSoon, clock);
     this.dockerWork = daemonPool("system-runner-docker", DOCKER_THREADS);
     this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker);
-    this.privateEdge = new PrivateEdge(docker, resolvConf);
+    this.platformDns = new PlatformDns(docker, resolvConf);
     this.mirror =
         new NodeMirrorPlane(
             identity,
@@ -667,13 +668,13 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             containers,
             () -> buildPlane,
             pulls,
-            privateEdge,
+            platformDns,
             nodeTunnel,
             leaseNetwork,
             loginProbe.firstRun(),
             () -> ack.probeImage(),
             mirror::artifactsFor);
-    this.nodeResolvers = new NodeResolvers(privateEdge, nodeTunnel, clock);
+    this.nodeResolvers = new NodeResolvers(platformDns, nodeTunnel, clock);
     this.healthChecks = new HealthChecks(docker.deadline().multipliedBy(3));
     TargetHealthChecks.registerDefaults(
         healthChecks, identity, targetId, () -> lastLogin, () -> buildPlane, resolvConf);
@@ -752,7 +753,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /**
    * The resolvers the toolkit starts this runner's successor with, asked at each rollover on the
    * self-update thread (qits-2090): the node tunnel's ({@link NodeTunnel#resolvers()}) where it
-   * answers, so the next runner reaches the private edge's names through the tunnel as its leases
+   * answers, so the next runner reaches the platform's names through the tunnel as its leases
    * do; empty — the toolkit's default, no {@code --dns} — on the platform host and on a node
    * without the tunnel. Never throws.
    */
@@ -767,18 +768,25 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /**
    * Where the toolkit starts this runner's successor, asked at each rollover on the self-update
-   * thread (qits-2775). Where the node's daemon has the private edge — the platform host — the
-   * successor joins {@code qits-private} with the edge's VIP first and the runner's upstreams after
-   * ({@link PrivateEdge#successorResolvers()}), as its leases do. Elsewhere it is {@link
+   * thread (qits-2775). Where the node's daemon has the overlay — the platform host — the successor
+   * joins {@code qits-private} with qits-dns's VIP first and the runner's upstreams after ({@link
+   * PlatformDns#successorResolvers()}, qits-3261), as its leases do. When that list cannot be made
+   * there, it gets no resolvers and no network (logged at ERROR), never the node tunnel's or an
+   * edge's: the toolkit cannot refuse a rollover, and a successor that cannot reach its server
+   * times out and is removed while this runner stays. Off the platform host it is {@link
    * #successorDns()} and no network, the argv as before. Never throws.
    */
   @Override
   public SuccessorNetworking successorNetworking() {
-    Optional<List<String>> edge = privateEdge.successorResolvers();
-    if (edge.isPresent()) {
+    PlatformDns.Lookup platform = platformDns.successorResolvers();
+    if (platform.found()) {
       LOG.infof(
-          "system-runner starts its successor on %s, resolvers %s", PrivateEdge.NETWORK, edge.get());
-      return new SuccessorNetworking(edge.get(), List.of(PrivateEdge.NETWORK));
+          "system-runner starts its successor on %s, resolvers %s",
+          PlatformDns.NETWORK, platform.dns());
+      return new SuccessorNetworking(platform.dns(), List.of(PlatformDns.NETWORK));
+    }
+    if (platform.overlay()) {
+      return SuccessorNetworking.NONE;
     }
     return SuccessorNetworking.resolvers(successorDns());
   }
@@ -1992,7 +2000,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       return;
     }
     String address = choice.get();
-    String which = NodeTunnel.DNS_ADDRESS.equals(address) ? "node tunnel" : "private edge";
+    String which = NodeTunnel.DNS_ADDRESS.equals(address) ? "node tunnel" : PlatformDns.APPLICATION;
     for (String leaseId : stale) {
       if (staleWarned.add(leaseId)) {
         LOG.warnf(

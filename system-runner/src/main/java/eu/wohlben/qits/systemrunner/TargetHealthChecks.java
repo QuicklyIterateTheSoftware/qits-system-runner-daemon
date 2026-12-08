@@ -259,7 +259,7 @@ final class TargetHealthChecks {
   /**
    * The {@code nameserver <addr>} lines of {@code resolvConf}, verbatim and in order — no {@code #
    * ExtServers} comment, loopback kept, repeats kept: unlike {@link
-   * PrivateEdge#upstreams(String)}, this reports what the file literally says. Empty when it
+   * PlatformDns#upstreams(String)}, this reports what the file literally says. Empty when it
    * cannot be read.
    */
   private static List<String> ownResolvers(Path resolvConf) {

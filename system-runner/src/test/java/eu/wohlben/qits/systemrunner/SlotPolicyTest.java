@@ -483,8 +483,8 @@ class SlotPolicyTest {
     assertEquals(user, c.user());
     assertEquals(init, c.init());
     assertEquals(LEASES, c.network(), "the lease network, never bridge (qits-2269)");
-    assertTrue(c.extraNetworks().isEmpty(), "qits-private is PrivateEdge's");
-    assertTrue(c.dns().isEmpty(), "the resolvers are PrivateEdge's and NodeTunnel's");
+    assertTrue(c.extraNetworks().isEmpty(), "qits-private is PlatformDns's");
+    assertTrue(c.dns().isEmpty(), "the resolvers are PlatformDns's and NodeTunnel's");
     assertTrue(c.aliases().isEmpty());
     assertTrue(c.addHosts().isEmpty());
     assertFalse(c.hostDockerSocket(), "never the docker socket");

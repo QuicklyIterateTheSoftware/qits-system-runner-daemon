@@ -166,7 +166,7 @@ class EstateReconcileTest {
   @TempDir Path state;
   @TempDir Path dockerDir;
 
-  /** The runner's own resolv.conf as {@link PrivateEdge} reads it; written where a test needs it. */
+  /** The runner's own resolv.conf as {@link PlatformDns} reads it; written where a test needs it. */
   private Path resolvConf;
 
   /** Whether the node tunnel's DNS answers: not on this node unless a test says so. */
@@ -377,9 +377,9 @@ class EstateReconcileTest {
         run,
         "the lease network (qits-2269), no extra host, no docker socket, --init (qits-1598), no"
             + " restart, no sandbox flags");
-    assertTrue(docker.calls("service").isEmpty(), "no qits-private here: no edge asked after");
+    assertTrue(docker.calls("service").isEmpty(), "no qits-private here: no qits-dns asked after");
     assertFalse(
-        has(docker.calls(), List.of("network", "connect", PrivateEdge.NETWORK, lease(L1))),
+        has(docker.calls(), List.of("network", "connect", PlatformDns.NETWORK, lease(L1))),
         "and never joined to it");
     List<List<String>> calls = docker.calls();
     List<String> pull =
@@ -1014,28 +1014,23 @@ class EstateReconcileTest {
     awaitTrue(() -> !docker.volumes().containsKey(work(RR)));
   }
 
-  // ---- the private edge (qits-2062) -------------------------------------------------------------
+  // ---- qits-dns on the platform host (qits-2062, qits-3261) ------------------------------------
 
   private static final String EDGE_NET_ID = "0a1b2c3d4e5f";
-  private static final String EDGE_SERVICE = "svc9edge";
+  private static final String DNS_SERVICE = "svc9dns";
 
-  /**
-   * The platform host as the runner's own daemon answers it: the overlay, the tunnel edge, its
-   * VIP — qits-edge-overlay left unscripted, which {@code service ls} answers empty and absent
-   * (qits-2304), so the walk falls through to qits-edge-private exactly as it did before the
-   * preference existed.
-   */
-  private void privateEdgeVisible() throws Exception {
-    docker.answerFor("network-inspect", PrivateEdge.NETWORK, 0, EDGE_NET_ID + "\n", "");
+  /** The platform host as the runner's own daemon answers it: the overlay, qits-dns, its VIP. */
+  private void qitsDnsVisible() throws Exception {
+    docker.answerFor("network-inspect", PlatformDns.NETWORK, 0, EDGE_NET_ID + "\n", "");
     docker.answerFor(
         "service",
-        "label=" + PrivateEdge.APP_NAME_LABEL + "=" + PrivateEdge.APPLICATIONS.getLast(),
+        "label=" + PlatformDns.APP_NAME_LABEL + "=" + PlatformDns.APPLICATION,
         0,
-        EDGE_SERVICE + "\n",
+        DNS_SERVICE + "\n",
         "");
     docker.answerFor(
         "service",
-        EDGE_SERVICE,
+        DNS_SERVICE,
         0,
         "ingress00 10.0.0.7/24\n" + EDGE_NET_ID + " 10.231.0.2/16\n",
         "");
@@ -1045,9 +1040,9 @@ class EstateReconcileTest {
   }
 
   @Test
-  void whereThePrivateEdgeIsVisibleAWorkspaceLeaseRunsWithItsVipFirstAndJoinsQitsPrivateAfter()
+  void whereQitsDnsIsVisibleAWorkspaceLeaseRunsWithItsVipFirstAndJoinsQitsPrivateAfter()
       throws Exception {
-    privateEdgeVisible();
+    qitsDnsVisible();
     estateThenAck(workspace(L1, H1));
     start();
 
@@ -1061,7 +1056,7 @@ class EstateReconcileTest {
     assertEquals(
         LEASE_NET, run.get(run.indexOf("--network") + 1), "the lease network stays the run's");
     List<List<String>> calls = docker.calls();
-    int join = calls.indexOf(List.of("network", "connect", PrivateEdge.NETWORK, lease(L1)));
+    int join = calls.indexOf(List.of("network", "connect", PlatformDns.NETWORK, lease(L1)));
     int started = calls.indexOf(List.of("start", lease(L1)));
     assertTrue(
         calls.indexOf(run) < join && join < started,
@@ -1072,12 +1067,12 @@ class EstateReconcileTest {
     assertTrue(
         run.contains("qits.system.runner.spec-hash=" + H1)
             && run.contains("qits.system.runner.mounts=" + mounts(work("ws-42"))),
-        "the labels are the server's hash and the mounts, never the edge: " + run);
+        "the labels are the server's hash and the mounts, never the resolvers: " + run);
   }
 
   @Test
-  void whereThePrivateEdgeIsVisibleACiLeaseJoinsQitsPrivateThenItsBuildNetwork() throws Exception {
-    privateEdgeVisible();
+  void whereQitsDnsIsVisibleACiLeaseJoinsQitsPrivateThenItsBuildNetwork() throws Exception {
+    qitsDnsVisible();
     docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
     docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
     estateThenAck(ci(L1, H1));
@@ -1091,7 +1086,7 @@ class EstateReconcileTest {
         run.subList(dns, dns + 6),
         run::toString);
     List<List<String>> calls = docker.calls();
-    int edge = calls.indexOf(List.of("network", "connect", PrivateEdge.NETWORK, lease(L1)));
+    int edge = calls.indexOf(List.of("network", "connect", PlatformDns.NETWORK, lease(L1)));
     int build = calls.indexOf(List.of("network", "connect", BUILD_NET, lease(L1)));
     int started = calls.indexOf(List.of("start", lease(L1)));
     assertTrue(
@@ -1104,7 +1099,7 @@ class EstateReconcileTest {
 
   @Test
   void aFailedJoinToQitsPrivateRemovesTheContainerAndFailsTheLeaseSayingSo() throws Exception {
-    privateEdgeVisible();
+    qitsDnsVisible();
     docker.answerFor(
         "network-connect",
         lease(L1),
@@ -1120,7 +1115,7 @@ class EstateReconcileTest {
     assertTrue(detail.contains("and join it to qits-private"), detail);
     assertTrue(detail.contains("network qits-private not found"), detail);
     List<List<String>> calls = docker.calls();
-    int join = calls.indexOf(List.of("network", "connect", PrivateEdge.NETWORK, lease(L1)));
+    int join = calls.indexOf(List.of("network", "connect", PlatformDns.NETWORK, lease(L1)));
     assertTrue(
         join >= 0
             && calls.subList(join, calls.size()).stream()
@@ -1174,19 +1169,75 @@ class EstateReconcileTest {
         "create, start, then rm: " + calls);
   }
 
+  /**
+   * qits-3261: on the platform host without qits-dns, a lease is refused with the reason and never
+   * created — not run with the node's resolvers, the tunnel's or an edge's — even where the node
+   * tunnel answers.
+   */
   @Test
-  void anOverlayWithoutTheEdgesServiceRunsTheLeaseExactlyAsWithoutIt() throws Exception {
-    docker.answerFor("network-inspect", PrivateEdge.NETWORK, 0, EDGE_NET_ID + "\n", "");
-    Files.writeString(resolvConf, "nameserver 192.168.188.1\n");
+  void anOverlayWithoutQitsDnsFailsTheLeaseAndCreatesNothing() throws Exception {
+    nodeTunnelUp();
+    docker.answerFor("network-inspect", PlatformDns.NETWORK, 0, EDGE_NET_ID + "\n", "");
     estateThenAck(workspace(L1, H1));
     start();
 
-    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
-    List<String> run = runOf(lease(L1));
-    assertFalse(run.contains("--dns"), run::toString);
-    assertFalse(
-        has(docker.calls(), List.of("network", "connect", PrivateEdge.NETWORK, lease(L1))),
-        docker.calls()::toString);
+    Inventory inventory =
+        awaitInventory(i -> i.leases().stream().anyMatch(r -> r.state() == LeaseState.FAILED));
+    String detail = report(inventory, L1).detail();
+    assertTrue(detail.contains("this node has the qits-private network"), detail);
+    assertTrue(detail.contains("qits-dns"), detail);
+    assertTrue(runsOf(lease(L1)).isEmpty(), docker.calls()::toString);
+    assertTrue(tunnelAsked.isEmpty(), "the tunnel is no fallback, not even for the look: " + tunnelAsked);
+  }
+
+  /**
+   * qits-3261: a lease created with an edge's VIP first (before this runner) is reported stale
+   * against qits-dns's VIP, warned of once, and left running for its owner to refresh.
+   */
+  @Test
+  void onThePlatformHostALeaseResolvingThroughAnEdgeIsReportedStaleAndLeftRunning()
+      throws Exception {
+    qitsDnsVisible();
+    List<String> warnings = captureWarnings();
+    estateThenAck(workspace(L1, H1));
+    start();
+    awaitCall(calls -> has(calls, List.of("start", lease(L1))));
+    created(lease(L1));
+
+    inspectedOn(
+        L1,
+        "WORKSPACE",
+        mounts(work("ws-42")),
+        "[\"10.231.2.106\",\"185.12.64.1\"]",
+        LEASE_NET + " qits-private ");
+    awaitInventory(
+        i ->
+            leaseOf(
+                i,
+                L1,
+                r -> r.resolversStale() && r.resolvers().equals(List.of("10.231.2.106", "185.12.64.1"))));
+    Thread.sleep(1_000);
+    assertEquals(
+        List.of(
+            "system-runner's lease "
+                + L1
+                + " runs without the qits-dns resolver although 10.231.0.2 answers"),
+        warnings);
+    assertEquals(1, runsOf(lease(L1)).size(), "only reported: " + docker.calls());
+
+    int sent = host.all(Inventory.class).size();
+    inspectedOn(
+        L1,
+        "WORKSPACE",
+        mounts(work("ws-42")),
+        "[\"10.231.0.2\",\"192.168.188.1\",\"1.1.1.1\"]",
+        LEASE_NET + " qits-private ");
+    awaitTrue(
+        () ->
+            host.all(Inventory.class).stream()
+                .skip(sent)
+                .anyMatch(
+                    i -> leaseOf(i, L1, r -> !r.resolvers().isEmpty() && !r.resolversStale())));
   }
 
   // ---- the node tunnel (qits-2068) --------------------------------------------------------------
@@ -1264,7 +1315,7 @@ class EstateReconcileTest {
         run.subList(dns, dns + 4),
         run::toString);
     assertFalse(
-        has(docker.calls(), List.of("network", "connect", PrivateEdge.NETWORK, lease(L1))),
+        has(docker.calls(), List.of("network", "connect", PlatformDns.NETWORK, lease(L1))),
         docker.calls()::toString);
     // qits-2270: the lease starts only once it is on the build network, so its process never sees
     // the tunnel's resolver next to the public one in its resolv.conf.
@@ -1325,28 +1376,44 @@ class EstateReconcileTest {
   }
 
   /**
-   * qits-2775: on the platform host the successor joins qits-private with the edge's VIP first and
-   * the runner's upstreams after, as a lease does, and the tunnel is never asked.
+   * qits-2775, qits-3261: on the platform host the successor joins qits-private with qits-dns's VIP
+   * first and the runner's upstreams after, as a lease does, and the tunnel is never asked.
    */
   @Test
-  void whereThePrivateEdgeIsVisibleTheSuccessorJoinsQitsPrivateWithItsVipFirst()
+  void whereQitsDnsIsVisibleTheSuccessorJoinsQitsPrivateWithItsVipFirst()
       throws Exception {
     nodeTunnelUp();
-    privateEdgeVisible();
+    qitsDnsVisible();
     start();
 
     assertEquals(
         new SuccessorNetworking(
-            List.of("10.231.0.2", "192.168.188.1", "1.1.1.1"), List.of(PrivateEdge.NETWORK)),
+            List.of("10.231.0.2", "192.168.188.1", "1.1.1.1"), List.of(PlatformDns.NETWORK)),
         domain.successorNetworking());
     long asked = askedHere();
     domain.successorNetworking();
-    assertEquals(asked, askedHere(), "the tunnel is never asked where the edge answers");
+    assertEquals(asked, askedHere(), "the tunnel is never asked where qits-dns answers");
+  }
+
+  /**
+   * qits-3261: on the platform host without qits-dns the successor gets no resolvers and no
+   * network, never the tunnel's: the toolkit cannot refuse a rollover, and one that cannot reach
+   * its server times out.
+   */
+  @Test
+  void anOverlayWithoutQitsDnsGivesTheSuccessorNothingAndNeverTheTunnel() throws Exception {
+    nodeTunnelUp();
+    docker.answerFor("network-inspect", PlatformDns.NETWORK, 0, EDGE_NET_ID + "\n", "");
+    start();
+
+    long asked = askedHere();
+    assertEquals(SuccessorNetworking.NONE, domain.successorNetworking());
+    assertEquals(asked, askedHere(), "the tunnel is no fallback");
   }
 
   /** qits-2775: off the platform host the successor is the tunnel's resolvers and no network. */
   @Test
-  void withoutThePrivateEdgeTheSuccessorIsTheTunnelsResolversAndNoNetwork() throws Exception {
+  void offThePlatformHostTheSuccessorIsTheTunnelsResolversAndNoNetwork() throws Exception {
     nodeTunnelUp();
     start();
 
@@ -1365,14 +1432,14 @@ class EstateReconcileTest {
   }
 
   @Test
-  void whereThePrivateEdgeIsVisibleTheTunnelIsNeverAskedAndTheLeaseJoinsQitsPrivate()
+  void whereQitsDnsIsVisibleTheTunnelIsNeverAskedAndTheLeaseJoinsQitsPrivate()
       throws Exception {
     nodeTunnelUp();
-    privateEdgeVisible();
+    qitsDnsVisible();
     estateThenAck(workspace(L1, H1));
     start();
 
-    awaitCall(calls -> has(calls, List.of("network", "connect", PrivateEdge.NETWORK, lease(L1))));
+    awaitCall(calls -> has(calls, List.of("network", "connect", PlatformDns.NETWORK, lease(L1))));
     List<String> run = runOf(lease(L1));
     int dns = run.indexOf("--dns");
     assertEquals(

@@ -90,7 +90,7 @@ class NodeTunnelTest {
     assertEquals(List.of(), resolved.extraNetworks(), "no network joined");
     assertEquals(
         spec,
-        PrivateEdge.with(resolved, List.of(), resolved.extraNetworks()),
+        PlatformDns.with(resolved, List.of(), resolved.extraNetworks()),
         "every other component copied as it was");
     assertTrue(NodeTunnel.on(resolved));
   }
@@ -158,7 +158,7 @@ class NodeTunnelTest {
   }
 
   @Test
-  void theExtServersLineIsReadAsThePrivateEdgeReadsIt() throws Exception {
+  void theExtServersLineIsReadAsPlatformDnsReadsIt() throws Exception {
     answers = true;
     Files.writeString(
         resolvConf,
@@ -171,12 +171,12 @@ class NodeTunnelTest {
   @Test
   void aSpecWithResolversAlreadyIsTheOverlaysAndIsNeverProbed() {
     answers = true;
-    ContainerSpec onEdge =
-        PrivateEdge.with(spec(), List.of("10.231.0.2", "192.168.188.1"), List.of("qits-private"));
+    ContainerSpec onOverlay =
+        PlatformDns.with(spec(), List.of("10.231.0.2", "192.168.188.1"), List.of("qits-private"));
 
-    assertSame(onEdge, tunnel.apply(onEdge, LEASE));
+    assertSame(onOverlay, tunnel.apply(onOverlay, LEASE));
     assertTrue(asked.isEmpty(), "never probed: " + asked);
-    assertFalse(NodeTunnel.on(onEdge));
+    assertFalse(NodeTunnel.on(onOverlay));
   }
 
   @Test

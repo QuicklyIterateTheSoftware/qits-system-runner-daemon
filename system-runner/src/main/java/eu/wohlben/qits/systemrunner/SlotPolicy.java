@@ -43,8 +43,8 @@ import java.util.Set;
  *
  *   resolvers         the node's (+)                  the node's (+)           the node's (+)        the node's (+)
  *
- *   (*) where the private edge is visible on the node's daemon, its VIP the first resolver
- *   (+) the edge's VIP first with (*); else 100.96.0.1 first where the node tunnel's DNS answers
+ *   (*) where the node's daemon has qits-private, qits-dns's VIP the first resolver
+ *   (+) qits-dns's VIP first with (*); else 100.96.0.1 first where the node tunnel's DNS answers
  *   (+) no shared dependency cache: every CI lease could write one, so a branch build could plant
  *       a jar or module a later release build reads unchecked (qits-3419, qits-3463)
  *   (§) qits-3004: while the node mirror's artifacts routing is live ({@link NodeMirrorPlane}), a
@@ -86,9 +86,9 @@ import java.util.Set;
  * own {@code max-parallelism} (qits-1807).
  *
  * <p>The {@code qits-private} membership and its resolvers (*) are not this table's to decide:
- * they are a fact of the node's docker daemon, not of the slot type, so {@link PrivateEdge} adds
- * them to the spec this table built, just before the create, wherever the private edge is visible on
- * that daemon (qits-2062) — and off the platform host, nothing; there {@link NodeTunnel} puts the
+ * they are a fact of the node's docker daemon, not of the slot type, so {@link PlatformDns} adds
+ * them to the spec this table built, just before the create, wherever that daemon has the overlay
+ * (qits-2062, qits-3261) — and off the platform host, nothing; there {@link NodeTunnel} puts the
  * node tunnel's {@code 100.96.0.1} first among the resolvers where it answers (qits-2068), on
  * the run's network alone. {@link #containerSpec} itself never sets either, and neither enters the
  * spec-hash or mounts label, still: each lease's resolvers are reported, with whether they are
@@ -485,9 +485,9 @@ enum SlotPolicy {
    * AGENT (qits-2269), {@code bridge} for CI — the {@code docker create}'s {@code --network}, with
    * no extra network and no resolver: a CI lease's build network is {@link #networks}' and joined
    * by the runner's own connect ({@link BuildPlane#connect}) between the create and the start
-   * (qits-2270), and {@code qits-private} with the edge's VIP as first resolver is {@link
-   * PrivateEdge}'s, added to this spec just before the create where the node's daemon has the
-   * private edge (qits-2062).
+   * (qits-2270), and {@code qits-private} with qits-dns's VIP as first resolver is {@link
+   * PlatformDns}'s, added to this spec just before the create where the node's daemon has the
+   * overlay (qits-2062, qits-3261).
    *
    * @param leaseNetwork {@link LeaseNetwork#name()}; may be null for a type that does not run on it
    * @throws IllegalStateException for a policy this runner version does not run, a CI lease
@@ -511,7 +511,7 @@ enum SlotPolicy {
    * the git routing is written, qits-3377), and a spec's own is dropped on CI and RELEASE.
    * WORKSPACE, DESK and AGENT ignore the node's values: they read {@code /run/qits-node/*}
    * themselves, so their environment stays the spec's. Never part of the spec-hash or mounts label, like {@link
-   * PrivateEdge}'s additions: a running lease keeps the URLs it was created with.
+   * PlatformDns}'s additions: a running lease keeps the URLs it was created with.
    *
    * @param nodeArtifacts the node's values by plain variable name, as reached from the networks of
    *     this type ({@link NodeArtifacts}); empty passes the spec through
@@ -641,7 +641,7 @@ enum SlotPolicy {
   /**
    * The networks this policy puts a lease of this type on: the create's ({@link #runNetwork}, the
    * spec's at {@code docker create}) and for CI the build network joined before the start. {@code qits-private},
-   * where the node has the private edge, is {@link PrivateEdge}'s and not listed here.
+   * where the node has the overlay, is {@link PlatformDns}'s and not listed here.
    */
   List<String> networks(Build build, String leaseNetwork) {
     String run = runNetwork(leaseNetwork);
