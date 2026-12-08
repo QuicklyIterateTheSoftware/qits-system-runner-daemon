@@ -76,9 +76,11 @@ change to that table, reviewed as one, with the test cell beside it.
   before the start.
 - **Host-published UDP ports get their stale conntrack entries cleared** (`UdpConntrackSweep`,
   qits-3554): on each container start (and a sweep of running ones at first subscribe and after a
-  failed stream), a privileged host-network helper from the runner's own image runs `conntrack -D
-  -p udp --orig-port-src <port> -s <docker_gwbridge subnet>` now, at 10 s and at 60 s. No name or
-  port is special-cased; port and subnet are validated and passed as separate argv elements.
+  failed stream), one privileged host-network helper per slot from the runner's own image runs
+  `conntrack -D -p udp --orig-port-src <port> -s <docker_gwbridge subnet>` for each port, now, at
+  10 s and at 60 s. Capped at 16 ports per container, deduped per (port, subnet, slot), 32 slots
+  queued at most, one sweep per container id per 10 s. No name or port is special-cased; port and
+  subnet are validated and passed as separate argv elements after a fixed script.
 - **The build plane is the target's own** (`BuildPlane`): every name derived, none configurable,
   never `qits-buildkitd` / `qits-buildkitd-state` (`BuildPlaneNamesTest`). The builder carries the
   stamp label, never the owner label — the toolkit's reconcile removes every owner-labelled

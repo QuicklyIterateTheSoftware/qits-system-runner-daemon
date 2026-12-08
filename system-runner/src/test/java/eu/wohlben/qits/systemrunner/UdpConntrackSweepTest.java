@@ -74,8 +74,11 @@ class UdpConntrackSweepTest {
               tasks.add(task);
             },
             duration -> {},
-            () -> 1_765_000_000L);
+            () -> now);
   }
+
+  /** The clock the sweep reads, in millis; tests move it. */
+  private long now = 1_765_000_000_000L;
 
   private void answer(String part, int code, String out, String err) {
     answers.put(part, new RunnerDocker.Result(code, out, err, false, false));
@@ -87,13 +90,18 @@ class UdpConntrackSweepTest {
     answer(GATEWAY, 0, "47812/udp=47812 47812 ;8080/tcp=;", "");
     answer(OTHER, 0, "8080/tcp=8080 ;", "");
     answer("docker_gwbridge", 0, "172.18.0.0/16\n", "");
-    answer("conntrack", 0, "", "conntrack v1.4.9 (conntrack-tools): 2 flow entries have been deleted.");
+    answer(
+        "/bin/sh",
+        0,
+        "qits-conntrack 47812 0 conntrack v1.4.9 (conntrack-tools): 2 flow entries have been"
+            + " deleted.\n",
+        "");
   }
 
   // ---- the helper's argv -----------------------------------------------------------------------
 
   @Test
-  void theHelperIsTheRunnersImageOnTheHostNetworkWithPortAndSubnetAsSeparateArguments() {
+  void theHelperIsTheRunnersImageOnTheHostNetworkWithSubnetAndPortsAsSeparateArguments() {
     assertEquals(
         List.of(
             "docker",
@@ -107,42 +115,59 @@ class UdpConntrackSweepTest {
             "--network",
             "host",
             "--entrypoint",
-            "conntrack",
+            "/bin/sh",
             IMAGE,
-            "-D",
-            "-p",
-            "udp",
-            "--orig-port-src",
+            "-c",
+            UdpConntrackSweep.SCRIPT,
+            "sh",
+            "172.18.0.0/16",
             "47812",
-            "-s",
-            "172.18.0.0/16"),
+            "5353"),
         UdpConntrackSweep.helperArgv(
-            "docker", SystemRunnerIdentity.IDENTITY, RUNNER, IMAGE, 3, 47812, "172.18.0.0/16"));
+            "docker",
+            SystemRunnerIdentity.IDENTITY,
+            RUNNER,
+            IMAGE,
+            3,
+            List.of(47812, 5353),
+            "172.18.0.0/16"));
+    assertFalse(UdpConntrackSweep.SCRIPT.contains("172.18"), "values never enter the script");
   }
 
   @Test
   void theHelperRefusesAPortOrSubnetThatIsNotOne() {
-    for (int port : new int[] {0, -1, 65536}) {
+    for (List<Integer> ports :
+        List.of(List.of(0), List.of(-1), List.of(65536), List.<Integer>of(), range(1, 17))) {
       assertThrows(
           IllegalArgumentException.class,
           () ->
               UdpConntrackSweep.helperArgv(
-                  "docker", SystemRunnerIdentity.IDENTITY, RUNNER, IMAGE, 1, port, "10.0.0.0/8"));
+                  "docker", SystemRunnerIdentity.IDENTITY, RUNNER, IMAGE, 1, ports, "10.0.0.0/8"),
+          ports::toString);
     }
     for (String subnet :
         new String[] {
           null, "", "172.18.0.0", "172.18.0.0/33", "300.1.1.1/8", "172.18.0.0/16; rm -rf /",
-          "-F", "172.18.0.0/16 -D", "fd00::/129", "::::::::::/64"
+          "-F", "172.18.0.0/16 -D", "fd00::/129", "::::::::::/64", "$(id)/8"
         }) {
       assertThrows(
           IllegalArgumentException.class,
           () ->
               UdpConntrackSweep.helperArgv(
-                  "docker", SystemRunnerIdentity.IDENTITY, RUNNER, IMAGE, 1, 47812, subnet),
+                  "docker", SystemRunnerIdentity.IDENTITY, RUNNER, IMAGE, 1, List.of(47812),
+                  subnet),
           String.valueOf(subnet));
     }
     assertTrue(UdpConntrackSweep.cidr("fd00:1::/64"));
     assertTrue(UdpConntrackSweep.cidr("0.0.0.0/0"));
+  }
+
+  private static List<Integer> range(int from, int to) {
+    List<Integer> ports = new ArrayList<>();
+    for (int p = from; p <= to; p++) {
+      ports.add(p);
+    }
+    return ports;
   }
 
   // ---- reading the ports -----------------------------------------------------------------------
@@ -178,29 +203,28 @@ class UdpConntrackSweepTest {
   }
 
   @Test
-  void theDeletedCountIsReadAlsoFromConntracksExitOneForNone() {
-    assertEquals(
-        Optional.of(0),
-        UdpConntrackSweep.deleted(
+  void theOutcomeIsReadPerPortIncludingConntracksExitOneForNone() {
+    UdpConntrackSweep.Outcome outcome =
+        UdpConntrackSweep.outcome(
             new RunnerDocker.Result(
-                1, "", "conntrack v1.4.9 (conntrack-tools): 0 flow entries have been deleted.",
-                false, false)));
+                0,
+                "qits-conntrack 47812 0 conntrack v1.4.9 (conntrack-tools): 3 flow entries have"
+                    + " been deleted.\n"
+                    + "qits-conntrack 5353 1 conntrack v1.4.9 (conntrack-tools): 0 flow entries"
+                    + " have been deleted.\n"
+                    + "qits-conntrack 9999 1 conntrack v1.4.9: Operation failed: not permitted\n"
+                    + "qits-conntrack 1234 0 9 flow entries have been deleted\n",
+                "",
+                false,
+                false),
+            List.of(47812, 5353, 9999, 4444));
+    assertEquals(3, outcome.deleted(), "a port not asked about counts nothing");
+    assertEquals(List.of(47812, 5353), outcome.cleared());
+    assertEquals(List.of(9999, 4444), outcome.failed(), "a failure, and a port with no line");
     assertEquals(
-        Optional.of(3),
-        UdpConntrackSweep.deleted(
-            new RunnerDocker.Result(
-                0, "udp 17 29 src=172.18.0.5 ...\n",
-                "conntrack v1.4.9 (conntrack-tools): 3 flow entries have been deleted.", false,
-                false)));
-    assertEquals(
-        Optional.empty(),
-        UdpConntrackSweep.deleted(
-            new RunnerDocker.Result(
-                1, "", "conntrack v1.4.9: Operation failed: Operation not permitted", false,
-                false)));
-    assertEquals(
-        Optional.empty(),
-        UdpConntrackSweep.deleted(new RunnerDocker.Result(-1, "", "", true, false)));
+        List.of(47812),
+        UdpConntrackSweep.outcome(new RunnerDocker.Result(-1, "", "", true, false), List.of(47812))
+            .failed());
   }
 
   // ---- the schedule ----------------------------------------------------------------------------
@@ -213,13 +237,12 @@ class UdpConntrackSweepTest {
     assertEquals(
         List.of(Duration.ZERO, Duration.ofSeconds(10), Duration.ofSeconds(60)), scheduled);
     tasks.forEach(Runnable::run);
-    List<List<String>> helpers =
-        calls.stream().filter(c -> c.contains("conntrack")).toList();
+    List<List<String>> helpers = helpers();
     assertEquals(3, helpers.size(), calls::toString);
     for (int i = 0; i < 3; i++) {
       assertEquals(
           UdpConntrackSweep.helperArgv(
-              "docker", SystemRunnerIdentity.IDENTITY, RUNNER, IMAGE, i + 1, 47812,
+              "docker", SystemRunnerIdentity.IDENTITY, RUNNER, IMAGE, i + 1, List.of(47812),
               "172.18.0.0/16"),
           helpers.get(i));
     }
@@ -255,12 +278,96 @@ class UdpConntrackSweepTest {
   @Test
   void aFailingHelperIsAWarningAndTheOtherRunsStillHappen() {
     gatewayNode();
-    answer("conntrack", 125, "", "docker: Error response from daemon: no such image");
+    answer("/bin/sh", 125, "", "docker: Error response from daemon: no such image");
 
     sweep.started(GATEWAY);
     tasks.forEach(Runnable::run);
 
-    assertEquals(3, calls.stream().filter(c -> c.contains("conntrack")).count());
+    assertEquals(3, helpers().size());
+  }
+
+  private List<List<String>> helpers() {
+    return calls.stream().filter(c -> c.contains("/bin/sh")).toList();
+  }
+
+  // ---- bounds (port ranges, repeats, crash loops) ----------------------------------------------
+
+  @Test
+  void aPortRangeIsCappedToItsLowestPortsInOneHelperPerSlot() {
+    gatewayNode();
+    StringBuilder range = new StringBuilder();
+    for (int p = 10000; p <= 20000; p++) {
+      range.append(p).append("/udp=").append(p).append(" ;");
+    }
+    answer(GATEWAY, 0, range.toString(), "");
+
+    List<Integer> acted = sweep.started(GATEWAY);
+
+    assertEquals(range(10000, 10015), acted, "the lowest " + UdpConntrackSweep.MAX_PORTS);
+    assertEquals(3, scheduled.size(), "one helper per slot, not one per port");
+    tasks.forEach(Runnable::run);
+    List<List<String>> helpers = helpers();
+    assertEquals(3, helpers.size());
+    List<String> first = helpers.getFirst();
+    assertEquals(
+        range(10000, 10015).stream().map(String::valueOf).toList(),
+        first.subList(first.size() - 16, first.size()));
+  }
+
+  @Test
+  void aPortAlreadyQueuedForASlotIsNotQueuedAgain() {
+    gatewayNode();
+    answer(OTHER, 0, "47812/udp=47812 ;5353/udp=5353 ;", "");
+
+    sweep.started(GATEWAY);
+    List<Integer> second = sweep.started(OTHER);
+
+    assertEquals(List.of(5353), second, "47812 waits in every slot already");
+    assertEquals(6, scheduled.size());
+    tasks.forEach(Runnable::run);
+    List<List<String>> helpers = helpers();
+    assertEquals("47812", helpers.get(0).getLast());
+    assertEquals("5353", helpers.get(3).getLast());
+    assertFalse(helpers.get(3).contains("47812"), helpers.get(3)::toString);
+
+    // Run, the keys are free again.
+    now += UdpConntrackSweep.MIN_INTERVAL.toMillis();
+    assertEquals(List.of(47812), sweep.started(GATEWAY));
+  }
+
+  @Test
+  void theQueueIsBoundedAndASlotBeyondItIsDropped() {
+    gatewayNode();
+    // Distinct containers with distinct ports, never run: the queue fills.
+    int containers = UdpConntrackSweep.MAX_QUEUED / 3 + 2;
+    for (int i = 0; i < containers; i++) {
+      String id = String.format("%064x", i + 1);
+      answer(id, 0, (20000 + i) + "/udp=" + (20000 + i) + " ;", "");
+      sweep.started(id);
+    }
+
+    assertEquals(UdpConntrackSweep.MAX_QUEUED, scheduled.size());
+  }
+
+  @Test
+  void aCrashLoopingContainerIsActedOnAtMostOncePerInterval() {
+    gatewayNode();
+
+    assertEquals(List.of(47812), sweep.started(GATEWAY));
+    tasks.forEach(Runnable::run);
+    for (int i = 0; i < 5; i++) {
+      now += 1_000;
+      assertEquals(List.of(), sweep.started(GATEWAY), "start " + i + " within the interval");
+    }
+    assertEquals(3, scheduled.size());
+    assertEquals(
+        1,
+        calls.stream().filter(c -> c.contains(GATEWAY)).count(),
+        "not even inspected again");
+
+    now += UdpConntrackSweep.MIN_INTERVAL.toMillis();
+    assertEquals(List.of(47812), sweep.started(GATEWAY));
+    assertEquals(6, scheduled.size());
   }
 
   // ---- (re)subscribing -------------------------------------------------------------------------
@@ -279,7 +386,14 @@ class UdpConntrackSweepTest {
             "--format", "{{.Actor.ID}}"),
         streams.getFirst());
     assertTrue(calls.getFirst().containsAll(List.of("ps", "-q")), calls::toString);
-    assertEquals(6, scheduled.size(), "the sweep's start and the event's: three runs each");
+    assertEquals(
+        3, scheduled.size(), "the sweep's three runs; the event right after it is rate-limited");
+    tasks.forEach(Runnable::run);
+    now += UdpConntrackSweep.MIN_INTERVAL.toMillis();
+    streamLines.add(List.of(GATEWAY));
+    streamResults.add(new ContainerProcess.Result(1, "Cannot connect", false, false));
+    sweep.once();
+    assertEquals(6, scheduled.size(), "a later start is acted on");
   }
 
   @Test

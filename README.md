@@ -233,10 +233,13 @@ public names too.
 replaced leaves the entries its old instance opened (source port the published port, source address
 on `docker_gwbridge`); peers that keep sending match them and are lost. The runner keeps `docker
 events --filter type=container --filter event=start` open, sweeps every running container before
-the first stream and after a failed one, and for each host port of a `/udp` key runs a helper from
-its own image — `docker run --rm --privileged --network host --entrypoint conntrack <image> -D -p
-udp --orig-port-src <port> -s <docker_gwbridge subnet>` — at once, after 10 s and after 60 s. The
-port and subnet are checked and passed as separate arguments. A node without `docker_gwbridge` or
+the first stream and after a failed one, and for the host ports of a container's `/udp` keys runs
+ONE helper from its own image per slot — at once, after 10 s and after 60 s — whose fixed script
+runs `conntrack -D -p udp --orig-port-src <port> -s <docker_gwbridge subnet>` per port. The port
+and subnet are checked and passed as separate arguments, never as script text. Bounded: the lowest
+16 ports per container (a WARN names the rest), a (port, subnet, slot) already queued is not
+queued again, at most 32 slots wait (more are dropped with a WARN), and one container id is acted
+on at most once per 10 s. A node without `docker_gwbridge` or
 without such a container sees nothing but the inspect. The image carries `conntrack-tools`.
 
 **The node tunnel's binary follows the release** (qits-2385, `NodeTunnelUpdate`). The install line
