@@ -125,7 +125,11 @@ COPY --from=build /qits-build/system-runner/target/qits-system-runner /qits-syst
 # No HEALTHCHECK, as in qits-ci-runner-daemon's image: `qits-system-runner health` is there for
 # whoever wants to gate on it, and the install script and a successor's `docker run` carry the same
 # container contract without one.
+#
+# conntrack-tools (qits-3554): the base is Alpine, and the runner's conntrack helper
+# (UdpConntrackSweep) runs `conntrack -D` from this image, so the binary must be in it.
 FROM docker:29.8.1-cli AS image
+RUN apk add --no-cache conntrack-tools
 COPY --from=build /qits-build/system-runner/target/qits-system-runner /usr/local/bin/qits-system-runner
 RUN mkdir -p /var/lib/qits-system-runner && chmod 700 /var/lib/qits-system-runner
 ENTRYPOINT ["/usr/local/bin/qits-system-runner"]

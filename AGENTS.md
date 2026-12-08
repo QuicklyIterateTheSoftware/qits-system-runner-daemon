@@ -74,6 +74,11 @@ change to that table, reviewed as one, with the test cell beside it.
   decides. The create argv is the driver's (`DockerArgv.create`, its run argv as a `docker
   create`), so `--dns` is the driver's; the runner does the join (`ContainerSpec.extraNetworks`)
   before the start.
+- **Host-published UDP ports get their stale conntrack entries cleared** (`UdpConntrackSweep`,
+  qits-3554): on each container start (and a sweep of running ones at first subscribe and after a
+  failed stream), a privileged host-network helper from the runner's own image runs `conntrack -D
+  -p udp --orig-port-src <port> -s <docker_gwbridge subnet>` now, at 10 s and at 60 s. No name or
+  port is special-cased; port and subnet are validated and passed as separate argv elements.
 - **The build plane is the target's own** (`BuildPlane`): every name derived, none configurable,
   never `qits-buildkitd` / `qits-buildkitd-state` (`BuildPlaneNamesTest`). The builder carries the
   stamp label, never the owner label — the toolkit's reconcile removes every owner-labelled

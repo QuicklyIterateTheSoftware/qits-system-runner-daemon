@@ -219,6 +219,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** Keeps the node's {@code qits-node-tunnel} at the served one (qits-2385). */
   private final NodeTunnelUpdate nodeTunnelUpdate;
 
+  /** Clears stale UDP conntrack entries when a host-publishing container starts (qits-3554). */
+  private final UdpConntrackSweep udpConntrack;
+
   /**
    * The build plane with the latest {@code Ack}'s registry mirrors merged in, and the node's image
    * cache while there is one (qits-3005).
@@ -600,6 +603,13 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
                     tunnelProbe,
                     NodeTunnel.hostOf(settings.url()),
                     duration -> Thread.sleep(duration.toMillis())));
+    this.udpConntrack =
+        new UdpConntrackSweep(
+            docker,
+            ContainerEvents.FORKED,
+            NodeMirrorPlane.ownImage(docker),
+            identity,
+            settings.runnerId());
     this.basePlane =
         new BuildPlane(
             identity,
@@ -949,6 +959,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     scheduleProbe(Duration.ZERO);
     prePull(session);
     nodeTunnelUpdate.start();
+    udpConntrack.start();
     if (estateThisSession) {
       reconvergeSoon();
     }
@@ -1271,6 +1282,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       }
     }
     nodeTunnelUpdate.close();
+    udpConntrack.close();
     signIns.stopAll("the runner stops");
     synchronized (timer) {
       if (tick != null) {

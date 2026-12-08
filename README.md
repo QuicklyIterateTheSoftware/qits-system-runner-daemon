@@ -227,6 +227,18 @@ lease gets that address first and the runner's upstreams after (`NodeTunnel`). q
 the service's `qits-private` address — routed through the tunnel (`edge.routedCidrs`) — and answers
 public names too.
 
+**Stale UDP conntrack entries are cleared when a host-publishing container starts** (qits-3554,
+`UdpConntrackSweep`). A container that publishes a UDP port on the host (`-p`, or a swarm
+`mode=host` publish, which `docker inspect` shows the same way under `NetworkSettings.Ports`) and is
+replaced leaves the entries its old instance opened (source port the published port, source address
+on `docker_gwbridge`); peers that keep sending match them and are lost. The runner keeps `docker
+events --filter type=container --filter event=start` open, sweeps every running container before
+the first stream and after a failed one, and for each host port of a `/udp` key runs a helper from
+its own image — `docker run --rm --privileged --network host --entrypoint conntrack <image> -D -p
+udp --orig-port-src <port> -s <docker_gwbridge subnet>` — at once, after 10 s and after 60 s. The
+port and subnet are checked and passed as separate arguments. A node without `docker_gwbridge` or
+without such a container sees nothing but the inspect. The image carries `conntrack-tools`.
+
 **The node tunnel's binary follows the release** (qits-2385, `NodeTunnelUpdate`). The install line
 downloads `/usr/local/bin/qits-node-tunnel` once, at the join; the runner keeps it current. One
 minute after its first `Ack` and then every five minutes it asks

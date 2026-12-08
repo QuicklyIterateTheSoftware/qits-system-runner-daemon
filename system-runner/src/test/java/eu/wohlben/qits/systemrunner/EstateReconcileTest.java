@@ -254,7 +254,7 @@ class EstateReconcileTest {
     start();
 
     awaitTrue(() -> shippedWith(text).size() == 1);
-    awaitTrue(() -> docker.calls("events").size() >= 2);
+    awaitTrue(() -> shippingStreams().size() >= 2);
     Thread.sleep(500);
 
     List<byte[]> bodies = shippedWith(text);
@@ -271,7 +271,14 @@ class EstateReconcileTest {
             .noneMatch(b -> contains(b, "docker-event")),
         "nothing of it under the runner's own name");
     assertTrue(
-        docker.calls("events").get(1).contains("--since"), docker.calls("events")::toString);
+        shippingStreams().get(1).contains("--since"), shippingStreams()::toString);
+  }
+
+  /** The node-record streams, without the UDP conntrack sweep's own (qits-3554). */
+  private List<List<String>> shippingStreams() {
+    return docker.calls("events").stream()
+        .filter(c -> !c.contains(UdpConntrackSweep.EVENTS_FORMAT))
+        .toList();
   }
 
   /** The bodies the collector got that hold {@code text}. */
