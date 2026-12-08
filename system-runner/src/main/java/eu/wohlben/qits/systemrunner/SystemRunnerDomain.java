@@ -672,7 +672,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             leaseNetwork,
             loginProbe.firstRun(),
             () -> ack.probeImage(),
-            mirror::ciArtifacts);
+            mirror::artifactsFor);
     this.nodeResolvers = new NodeResolvers(privateEdge, nodeTunnel, clock);
     this.healthChecks = new HealthChecks(docker.deadline().multipliedBy(3));
     TargetHealthChecks.registerDefaults(

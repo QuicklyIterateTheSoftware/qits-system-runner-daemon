@@ -174,12 +174,22 @@ fixed in the runner (`SlotPolicy`, every cell asserted by `SlotPolicyTest`):
 | `/run/qits-node` | never | the git routing volume (`node-git`), the lease's user can read it and not write it | as WORKSPACE | as WORKSPACE | never |
 | networks | `bridge` + the build network, + `qits-private` where a resolver edge is visible | the lease network, + `qits-private` where a resolver edge is visible | as WORKSPACE | as WORKSPACE | as WORKSPACE |
 | resolvers | the node's; the preferred resolver edge's VIP first where one is visible, else `100.96.0.1` first where the node tunnel answers — and the builder the CI lease dials gets `100.96.0.1` first too where the node tunnel answers | as CI, without the builder | as WORKSPACE | as WORKSPACE | as WORKSPACE |
+| artifacts addresses | the node mirror's in place of the spec's, reached from `bridge` and the build network (see "The artifacts routing") | the spec's; the lease reads `/run/qits-node/artifacts.env` itself | as WORKSPACE | as WORKSPACE | the node mirror's in place of the spec's, reached from the lease network (qits-3377) |
+| `QITS_NODE_GOPROXY` | the runner's, with the node's `GOPROXY`; a spec's own dropped | the spec's | as WORKSPACE | as WORKSPACE | as CI |
 | `BUILDKIT_HOST` | injected | never | never | never | never |
 | command | the image's | the image's | the image's | the image's | the step script, once (see "Release steps") |
 | cap-drop ALL, no-new-privileges | yes, yes | no, no | no, no | no, no | yes, yes |
 | `--init` | yes | no | yes | yes | yes |
 | restart | no | no | unless-stopped | unless-stopped | no |
 | on ENDED | container removed | container removed, work volume kept | as WORKSPACE | as WORKSPACE | as WORKSPACE |
+
+CI and RELEASE side by side (qits-3377, `SlotPolicy.NodeArtifacts`): both get the node mirror's
+artifacts addresses in their environment, so neither needs a token to read dependencies. Only CI
+gets the build plane (`BUILDKIT_HOST`, `QITS_CI_BUILDER_SLOTS`, the build network) and the shared
+`ci-git` and `ci-daemon` caches. RELEASE gets no shared cache: every CI lease writes those, so a
+branch build could plant there what a release then reads; its dependency caches are on the
+request's own volume under `/workspace/cache`. Neither gets a token or client secret from the
+runner: its environment is the spec's, plus the cells above.
 
 Only a CI lease is created on `bridge`; a WORKSPACE, DESK or AGENT lease is created on the **lease network**
 `qits-system-runner-leases-<id8>` (qits-2269, `LeaseNetwork`), a bridge of the runner's own,
@@ -361,6 +371,13 @@ The known limits:
   convergence, as any lease is. A step is only as safe to repeat as its script.
 - **No image builds**: a RELEASE lease has no build plane and no `BUILDKIT_HOST`.
 - **No caches**: the request's volume holds its dependencies; nothing of the node's is shared.
+- **Dependencies through the node mirror** (qits-3377): a step gets no token, and the platform's
+  registries answer 401 without one. So while `artifacts.env` is written (the mirror healthy and
+  reached from the lease network), a RELEASE lease created then gets the node's
+  `QITS_MAVEN_REPOSITORY_URL`, `QITS_MAVEN_CENTRAL_URL`, `QITS_NPM_REGISTRY_URL`,
+  `QITS_NPM_PROXY_URL` and `GOPROXY` in place of its spec's (only those the spec sets), and
+  `QITS_NODE_GOPROXY` with `GOPROXY`, exactly as a CI lease does; a spec's own `QITS_NODE_GOPROXY`
+  is dropped. While the mirror routes none, the lease keeps the spec's addresses.
 
 ### Legacy adoption
 
@@ -745,7 +762,9 @@ so only the runner sets it and a CI spec's own is dropped. A Go image build gets
 Maven and npm, a mirror that fails mid-run fails that run's misses; `off` stays last. A running CI lease keeps the URLs it was created with: a mirror that dies mid-run fails that
 run's cache misses, and the next lease is created with the platform's. The first CI lease on a node
 whose build network does not exist yet is created with the platform's URLs (the probe from the build
-network fails until it does). Publishing never reads these variables.
+network fails until it does). Publishing never reads these variables. **RELEASE leases** (qits-3377) get the same values the
+same way, but gated only on the lease-network probe that writes `artifacts.env`: a RELEASE lease
+runs on the lease network, never on `bridge` or the build network.
 
 With both options on, the container's health is both parts' readiness: a part that is not ready
 makes the container `unhealthy` and withdraws both routings until it is.

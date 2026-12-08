@@ -111,6 +111,13 @@ change to that table, reviewed as one, with the test cell beside it.
   build plane, no cache, no credential volume. Its command is the policy's `STEP_WRAPPER`, which
   runs the spec's `QITS_RELEASE_STEP` with stderr joined to stdout; a spec without it is refused.
   The exit code is the step's; the owner reads the log with `LOG_PAGE` and then ends the lease.
+- **CI and RELEASE both read artifacts through the node mirror** (qits-3377): one cell,
+  `SlotPolicy.NodeArtifacts`, says which types put the node's artifacts values (and
+  `QITS_NODE_GOPROXY`) in the lease's environment and from which networks they must be reached —
+  `CI_NETWORKS` (`NodeMirrorPlane.ciArtifacts`) for CI, `LEASE_NETWORK`
+  (`NodeMirrorPlane.leaseArtifacts`) for RELEASE, `SPEC` for the agent types, which read
+  `artifacts.env`. Never branch on the slot type for this; change the cell. `SlotPolicyGoldenTest`
+  holds the create argv of CI, WORKSPACE, DESK and AGENT byte for byte.
 - **The user is the spec's and never root** (`0`, `root`, with or without a group).
 - **The image must start with `Ack.slotImages.<type>`**; RELEASE's prefix is a directory, so the
   next character must be `/`, `:` or `@`.

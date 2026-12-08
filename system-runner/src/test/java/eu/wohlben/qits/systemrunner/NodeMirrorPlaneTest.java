@@ -1076,6 +1076,71 @@ class NodeMirrorPlaneTest {
 
     assertEquals(ARTIFACTS_ENV, noBuild.writtenArtifacts());
     assertEquals(Map.of(), noBuild.ciArtifacts());
+    assertEquals(
+        NodeMirrorPlane.nodeArtifacts(GATEWAY),
+        noBuild.leaseArtifacts(),
+        "qits-3377: a RELEASE lease is on the lease network, not the build network");
+  }
+
+  /**
+   * qits-3377: a RELEASE lease gets the node's artifacts values exactly while the artifacts
+   * routing is written — reached from the lease network it runs on — and loses them for new leases
+   * as soon as the mirror is unhealthy, not ready, or the option goes off. {@link
+   * NodeMirrorPlane#artifactsFor} hands each type its own.
+   */
+  @Test
+  void aReleaseLeaseGetsTheNodesValuesExactlyWhileTheArtifactsRoutingIsWritten() throws Exception {
+    assertEquals(Map.of(), plane.leaseArtifacts(), "nothing before the first look");
+    String stamp = plane.desired(BOTH, GATEWAY).stamp();
+    mirrorIs(stamp, "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
+
+    plane.converge(BOTH);
+    Map<String, String> node = NodeMirrorPlane.nodeArtifacts(GATEWAY);
+    assertEquals(node, plane.leaseArtifacts());
+    assertEquals(node, plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK));
+    assertEquals(node, plane.artifactsFor(SlotPolicy.NodeArtifacts.CI_NETWORKS));
+    assertEquals(Map.of(), plane.artifactsFor(SlotPolicy.NodeArtifacts.SPEC), "reads the file");
+
+    mirrorIs(stamp, "running", "unhealthy");
+    plane.converge(BOTH);
+    assertEquals(Map.of(), plane.leaseArtifacts(), "a RELEASE lease created now reads the platform");
+    assertEquals(Map.of(), plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK));
+
+    mirrorIs(stamp, "running", "healthy");
+    plane.converge(BOTH);
+    assertEquals(node, plane.leaseArtifacts(), "back once healthy and reached again");
+
+    docker.volume(ARTIFACTS_VOLUME, Map.of("qits.system.runner.mirror", "artifacts"));
+    plane.converge(ON);
+    assertEquals(Map.of(), plane.leaseArtifacts(), "artifacts off: the platform's");
+  }
+
+  @Test
+  void anArtifactsPartNotReadyFromTheLeaseNetworkRoutesNoReleaseLease() throws Exception {
+    mirrorIs(plane.desired(BOTH, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 1, "", "wget: server returned error: HTTP/1.1 503");
+
+    plane.converge(BOTH);
+
+    assertEquals("", plane.writtenArtifacts());
+    assertEquals(Map.of(), plane.leaseArtifacts());
+  }
+
+  @Test
+  void aResetWithdrawsTheNodesValuesFromNewReleaseLeases() throws Exception {
+    mirrorIs(plane.desired(BOTH, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
+    docker.volume(ARTIFACTS_VOLUME, Map.of("qits.system.runner.mirror", "artifacts"));
+    plane.converge(BOTH);
+    assertEquals(NodeMirrorPlane.nodeArtifacts(GATEWAY), plane.leaseArtifacts());
+    // what the reconcile after the reset finds: gone, so it is created afresh
+    mirrorIs("0123456789abcdef", "running", "healthy");
+
+    plane.converge(BOTH, new NodeMirrorResets(0, 1));
+
+    assertEquals("", plane.writtenArtifacts(), "the platform until the fresh mirror is ready");
+    assertEquals(Map.of(), plane.leaseArtifacts());
   }
 
   @Test

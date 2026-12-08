@@ -29,7 +29,7 @@ import java.util.Set;
  *   work volume       none                            ws-<rowId>               desk-<deskId>         agent-<agentId>       rel-<request>
  *   caches            ci-git, ci-daemon (+)           m2, pnpm                 m2, pnpm              m2, pnpm              none
  *   /run/qits-node    never                           node-git volume          node-git volume       node-git volume       never
- *   artifacts (§)     the node's in the spec env      artifacts.env there      artifacts.env there   artifacts.env there   the spec's
+ *   artifacts (§)     the node's in the spec env      artifacts.env there      artifacts.env there   artifacts.env there   the node's in the spec env
  *   networks          bridge + the build network      the lease network        the lease network     the lease network     the lease network
  *                     + qits-private (*)              + qits-private (*)       + qits-private (*)    + qits-private (*)    + qits-private (*)
  *   BUILDKIT_HOST     injected                        never                    never                 never                 never
@@ -48,7 +48,18 @@ import java.util.Set;
  *       a jar or module a later release build reads unchecked (qits-3419, qits-3463)
  *   (§) qits-3004: while the node mirror's artifacts routing is live ({@link NodeMirrorPlane}), a
  *       CI lease created then has its spec's artifacts variables replaced by the node's; the agent
- *       types read the node's from {@code /run/qits-node/artifacts.env} themselves
+ *       types read the node's from {@code /run/qits-node/artifacts.env} themselves. A RELEASE
+ *       lease's are replaced the same way (qits-3377), with the values reached from the lease
+ *       network ({@link NodeArtifacts}): its steps get no token, and the platform's registries
+ *       answer 401 without one
+ *
+ *   CI and RELEASE side by side (qits-3377). Both: the node's artifacts values and QITS_NODE_GOPROXY
+ *   in the environment, cap-drop ALL, no-new-privileges, --init, no restart, no credential volume.
+ *   CI only: the build plane (BUILDKIT_HOST, QITS_CI_BUILDER_SLOTS, the build network) and the
+ *   shared ci-git and ci-daemon caches, which every CI lease writes. RELEASE only: the request's
+ *   own work volume at /workspace, which holds its dependency caches too, and the step wrapper.
+ *   No shared cache for RELEASE: a branch build could plant there what a release then reads. No
+ *   token from the runner for either: a lease's environment is its spec's, plus the cells above.
  *
  *   The lease network is the runner's own bridge {@code qits-system-runner-leases-<id8>} ({@link
  *   LeaseNetwork}, qits-2269), the network at {@code docker create}.
@@ -109,7 +120,8 @@ enum SlotPolicy {
       false,
       RunNetwork.BRIDGE,
       null,
-      false),
+      false,
+      NodeArtifacts.CI_NETWORKS),
   WORKSPACE(
       SlotType.WORKSPACE,
       true,
@@ -125,7 +137,8 @@ enum SlotPolicy {
       true,
       RunNetwork.LEASE,
       "ws-",
-      false),
+      false,
+      NodeArtifacts.SPEC),
   DESK(
       SlotType.DESK,
       true,
@@ -141,7 +154,8 @@ enum SlotPolicy {
       true,
       RunNetwork.LEASE,
       "desk-",
-      false),
+      false,
+      NodeArtifacts.SPEC),
   /**
    * A long-running agent (qits-2519): DESK's policy in every cell, its work volume {@code
    * agent-<agentId>} alone different.
@@ -161,12 +175,14 @@ enum SlotPolicy {
       true,
       RunNetwork.LEASE,
       "agent-",
-      false),
+      false,
+      NodeArtifacts.SPEC),
   /**
    * One release step (qits-3372): the request's work volume at {@code /workspace} and nothing else
    * of the node's, on the lease network, CI's hardening, and a fixed command that runs the spec's
    * {@link SystemRunnerProtocol#RELEASE_STEP} once ({@link #STEP_WRAPPER}). No build plane: an image
-   * build from a release step is not this policy's yet.
+   * build from a release step is not this policy's yet. The node mirror's artifacts addresses in
+   * its environment, as CI has them (qits-3377, {@link NodeArtifacts#LEASE_NETWORK}).
    */
   RELEASE(
       SlotType.RELEASE,
@@ -183,7 +199,8 @@ enum SlotPolicy {
       false,
       RunNetwork.LEASE,
       SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX,
-      true);
+      true,
+      NodeArtifacts.LEASE_NETWORK);
 
   /** Where the credential volume lands. */
   static final String CLAUDE_HOME = "/claude-home";
@@ -290,6 +307,35 @@ enum SlotPolicy {
   }
 
   /**
+   * Where a lease of a type gets the node mirror's artifacts addresses (qits-3004, qits-3377): the
+   * one cell where CI and RELEASE both put the node's values into the lease's environment, each
+   * with the values reached from the networks it runs on.
+   */
+  enum NodeArtifacts {
+    /**
+     * The spec's environment as it is. WORKSPACE, DESK and AGENT read {@code
+     * /run/qits-node/artifacts.env} themselves.
+     */
+    SPEC,
+    /**
+     * The node's values in the environment while they are reached from {@code bridge} and the
+     * build network ({@link NodeMirrorPlane#ciArtifacts()}): CI.
+     */
+    CI_NETWORKS,
+    /**
+     * The node's values in the environment while they are reached from the lease network ({@link
+     * NodeMirrorPlane#leaseArtifacts()}): RELEASE, whose steps get no token for the platform's
+     * registries by design and so must read through the node (qits-3377).
+     */
+    LEASE_NETWORK;
+
+    /** Whether the node's values replace the spec's own in the lease's environment. */
+    boolean inEnvironment() {
+      return this != SPEC;
+    }
+  }
+
+  /**
    * The build plane a CI lease joins: its network, the {@code BUILDKIT_HOST} it dials, and the
    * width of the target-wide build gate it is handed as {@code QITS_CI_BUILDER_SLOTS}.
    */
@@ -310,6 +356,7 @@ enum SlotPolicy {
   final RunNetwork runNetwork;
   final String workKeyPrefix;
   final boolean step;
+  final NodeArtifacts nodeArtifacts;
 
   SlotPolicy(
       SlotType type,
@@ -326,7 +373,8 @@ enum SlotPolicy {
       boolean nodeGit,
       RunNetwork runNetwork,
       String workKeyPrefix,
-      boolean step) {
+      boolean step,
+      NodeArtifacts nodeArtifacts) {
     this.type = type;
     this.enabled = enabled;
     this.credentialHome = credentialHome;
@@ -342,6 +390,7 @@ enum SlotPolicy {
     this.runNetwork = runNetwork;
     this.workKeyPrefix = workKeyPrefix;
     this.step = step;
+    this.nodeArtifacts = nodeArtifacts;
   }
 
   /** The policy of {@code type}. */
@@ -442,18 +491,19 @@ enum SlotPolicy {
 
   /**
    * {@link #containerSpec(String, LeaseSpec, Mounts, Build, String)}, with the node mirror's
-   * artifacts values (qits-3004, {@link NodeMirrorPlane#ciArtifacts()}) in place of the spec's
-   * own for a type that builds on the build plane (CI) — only a key the spec sets, so a spec that
-   * names no {@code QITS_NPM_PROXY_URL} still names none. When the node's {@code GOPROXY} replaces
-   * the spec's, the lease also gets {@link NodeMirrorPlane#CI_GOPROXY} with the same value
-   * (qits-3308): qits-ci's {@code goModuleOriginCheck} accepts a plain {@code http} entry only when
-   * it is one of that variable's, so only the runner may set it, and a spec's own is dropped on
-   * every type that builds. Every other
-   * type ignores the node's values: it reads {@code /run/qits-node/artifacts.env} itself, so its
-   * environment stays the spec's. Never part of the spec-hash or mounts label, like {@link
+   * artifacts values (qits-3004) in place of the spec's own for a type whose {@link
+   * #nodeArtifacts} puts them in the environment (CI, and RELEASE since qits-3377) — only a key the
+   * spec sets, so a spec that names no {@code QITS_NPM_PROXY_URL} still names none. When the
+   * node's {@code GOPROXY} replaces the spec's, the lease also gets {@link
+   * NodeMirrorPlane#CI_GOPROXY} with the same value (qits-3308): the Go origin checks of qits-ci
+   * and qits-release accept a plain {@code http} entry only when it is one of that variable's, so
+   * only the runner may set it, and a spec's own is dropped on both types. WORKSPACE, DESK and
+   * AGENT ignore the node's values: they read {@code /run/qits-node/artifacts.env} themselves, so
+   * their environment stays the spec's. Never part of the spec-hash or mounts label, like {@link
    * PrivateEdge}'s additions: a running lease keeps the URLs it was created with.
    *
-   * @param nodeArtifacts the node's values by plain variable name; empty passes the spec through
+   * @param nodeArtifacts the node's values by plain variable name, as reached from the networks of
+   *     this type ({@link NodeArtifacts}); empty passes the spec through
    */
   ContainerSpec containerSpec(
       String name,
@@ -484,17 +534,18 @@ enum SlotPolicy {
                     spec.limits().pidsLimit(),
                     spec.limits().cpus(),
                     spec.limits().oomScoreAdj()));
+    boolean nodeValues = this.nodeArtifacts.inEnvironment();
     spec.env()
         .forEach(
             (key, value) -> {
-              if (buildNetwork && NodeMirrorPlane.CI_GOPROXY.equals(key)) {
+              if (nodeValues && NodeMirrorPlane.CI_GOPROXY.equals(key)) {
                 return;
               }
               b.env(
                   key,
-                  buildNetwork && nodeArtifacts.containsKey(key) ? nodeArtifacts.get(key) : value);
+                  nodeValues && nodeArtifacts.containsKey(key) ? nodeArtifacts.get(key) : value);
             });
-    if (buildNetwork && spec.env().containsKey("GOPROXY") && nodeArtifacts.containsKey("GOPROXY")) {
+    if (nodeValues && spec.env().containsKey("GOPROXY") && nodeArtifacts.containsKey("GOPROXY")) {
       b.env(NodeMirrorPlane.CI_GOPROXY, nodeArtifacts.get("GOPROXY"));
     }
     if (credentialHome) {

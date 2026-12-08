@@ -19,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.jboss.logging.Logger;
 
@@ -136,15 +137,17 @@ final class LeaseLauncher {
   private final LeaseNetwork leaseNetwork;
   private final ClaudeFirstRun firstRun;
   private final Supplier<String> probeImage;
-  private final Supplier<Map<String, String>> nodeArtifacts;
+  private final Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts;
 
   /**
    * @param leaseNetwork the network WORKSPACE, DESK and AGENT leases run on (qits-2269)
    * @param firstRun the login probe's: the same volume, container name and deadline, one run at a
    *     time with the probe's own
    * @param probeImage the latest {@code Ack.probeImage}, null when the host named none
-   * @param nodeArtifacts the node mirror's artifacts values a CI lease created now gets in place of
-   *     its spec's (qits-3004, {@link NodeMirrorPlane#ciArtifacts()}); empty while not routed
+   * @param nodeArtifacts the node mirror's artifacts values a lease created now gets in place of its
+   *     spec's, by its type's {@link SlotPolicy.NodeArtifacts} (qits-3004, qits-3377, {@link
+   *     NodeMirrorPlane#artifactsFor}); empty while not routed and for a type that reads them
+   *     itself
    */
   LeaseLauncher(
       RunnerIdentity identity,
@@ -159,7 +162,7 @@ final class LeaseLauncher {
       LeaseNetwork leaseNetwork,
       ClaudeFirstRun firstRun,
       Supplier<String> probeImage,
-      Supplier<Map<String, String>> nodeArtifacts) {
+      Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts) {
     this.identity = identity;
     this.docker = docker;
     this.names = names;
@@ -393,7 +396,7 @@ final class LeaseLauncher {
               volumes.mounts(workVolume),
               build,
               leaseNetwork.name(),
-              policy.buildNetwork ? nodeArtifacts.get() : Map.of());
+              nodeArtifacts.apply(policy.nodeArtifacts));
     } catch (IllegalArgumentException | IllegalStateException refused) {
       return failed(leaseId, "the lease spec was refused: " + refused.getMessage());
     }

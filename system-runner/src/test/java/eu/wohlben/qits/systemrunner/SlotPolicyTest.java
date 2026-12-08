@@ -734,6 +734,156 @@ class SlotPolicyTest {
         "CI's hardening, and the memory limit exactly as qits-system wrote it");
   }
 
+  /**
+   * qits-3377: CI and RELEASE differ in one place. Both put the node mirror's artifacts values in
+   * the lease's environment, each with the values reached from its own networks; the agent types
+   * read the routing file instead.
+   */
+  @Test
+  void ciAndReleaseGetTheNodesArtifactsInTheEnvironmentTheAgentTypesReadTheFile() {
+    assertEquals(SlotPolicy.NodeArtifacts.CI_NETWORKS, SlotPolicy.CI.nodeArtifacts);
+    assertEquals(SlotPolicy.NodeArtifacts.LEASE_NETWORK, SlotPolicy.RELEASE.nodeArtifacts);
+    for (SlotPolicy agent : List.of(SlotPolicy.WORKSPACE, SlotPolicy.DESK, SlotPolicy.AGENT)) {
+      assertEquals(SlotPolicy.NodeArtifacts.SPEC, agent.nodeArtifacts, agent.toString());
+      assertTrue(agent.nodeGit, agent + " mounts the file instead");
+    }
+    assertTrue(SlotPolicy.NodeArtifacts.CI_NETWORKS.inEnvironment());
+    assertTrue(SlotPolicy.NodeArtifacts.LEASE_NETWORK.inEnvironment());
+    assertFalse(SlotPolicy.NodeArtifacts.SPEC.inEnvironment());
+
+    // and everything else between the two stays as it was: RELEASE has no build plane and no
+    // shared cache, CI no work volume
+    assertTrue(SlotPolicy.CI.buildNetwork && SlotPolicy.CI.injectsBuildkitHost);
+    assertFalse(SlotPolicy.RELEASE.buildNetwork || SlotPolicy.RELEASE.injectsBuildkitHost);
+    assertEquals(List.of(Cache.CI_GIT, Cache.CI_DAEMON), SlotPolicy.CI.caches);
+    assertEquals(List.of(), SlotPolicy.RELEASE.caches);
+    assertFalse(SlotPolicy.CI.workVolume);
+    assertTrue(SlotPolicy.RELEASE.workVolume);
+  }
+
+  /**
+   * qits-3377: with the node mirror's artifacts routed, a RELEASE lease's spec values are replaced
+   * by the node's — only those the spec sets — and it gets {@code QITS_NODE_GOPROXY} beside {@code
+   * GOPROXY}, as a CI lease does. Nothing else is added: no build plane, no token, no mount but
+   * its work volume.
+   */
+  @Test
+  void aReleaseLeaseReadsArtifactsThroughTheNodeWhileTheMirrorRoutesThem() {
+    Map<String, String> node = NodeMirrorPlane.nodeArtifacts("172.30.0.1");
+    Map<String, String> platform = releasePlatformEnv();
+    platform.put("QITS_NODE_GOPROXY", "http://10.0.0.9:47380/artifacts/registry/evil,off");
+
+    ContainerSpec c =
+        SlotPolicy.RELEASE.containerSpec(
+            NAME, spec(RELEASE_IMAGE, platform, "1001"), releaseMounts(), BUILD, LEASES, node);
+
+    Map<String, String> expected = new LinkedHashMap<>(stepEnv());
+    expected.putAll(node);
+    expected.put("GONOSUMDB", "qits.example.eu");
+    expected.put("QITS_NODE_GOPROXY", node.get("GOPROXY"));
+    assertEquals(expected, c.env(), "the node's five values, the node's GOPROXY, the rest the spec's");
+    assertEquals(
+        "http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven",
+        c.env().get("QITS_MAVEN_REPOSITORY_URL"));
+    assertEquals(
+        "http://172.30.0.1:47380/artifacts/mirror/npm/npmjs/", c.env().get("QITS_NPM_PROXY_URL"));
+    assertEquals("qits_tok_X", c.env().get("QITS_TOKEN"), "only the token the requester passed");
+    assertReleaseHasNoBuildPlaneNoTokenAndNoSharedMount(c);
+
+    ContainerSpec partial =
+        SlotPolicy.RELEASE.containerSpec(
+            NAME, spec(RELEASE_IMAGE, stepEnv(), "1001"), releaseMounts(), BUILD, LEASES, node);
+    assertEquals(stepEnv(), partial.env(), "a key the spec lacks stays out, GOPROXY with it");
+  }
+
+  /**
+   * qits-3377: while the node mirror does not route artifacts — off, not ready, or not reached
+   * from the lease network — a RELEASE lease keeps its spec's addresses, as a CI lease does there,
+   * and a spec's own {@code QITS_NODE_GOPROXY} is still dropped.
+   */
+  @Test
+  void aReleaseLeaseKeepsItsSpecsAddressesWhileTheMirrorRoutesNone() {
+    Map<String, String> platform = releasePlatformEnv();
+    Map<String, String> forged = new LinkedHashMap<>(platform);
+    forged.put("QITS_NODE_GOPROXY", "http://10.0.0.9:47380/artifacts/registry/evil,off");
+
+    ContainerSpec c =
+        SlotPolicy.RELEASE.containerSpec(
+            NAME, spec(RELEASE_IMAGE, forged, "1001"), releaseMounts(), null, LEASES, Map.of());
+
+    assertEquals(platform, c.env(), "the spec's own URLs; its QITS_NODE_GOPROXY dropped");
+    assertReleaseHasNoBuildPlaneNoTokenAndNoSharedMount(c);
+    assertEquals(
+        SlotPolicy.RELEASE
+            .containerSpec(NAME, spec(RELEASE_IMAGE, platform, "1001"), releaseMounts(), null, LEASES)
+            .env(),
+        c.env(),
+        "the same as the call without node values");
+  }
+
+  @Test
+  void aReleaseSpecMayNotAskForTheBuildPlane() {
+    for (String key : List.of("BUILDKIT_HOST", "QITS_CI_BUILDER_SLOTS")) {
+      Map<String, String> env = stepEnv();
+      env.put(key, "tcp://somewhere:1234");
+      assertTrue(
+          SlotPolicy.RELEASE
+              .refusal(entry(SlotType.RELEASE, spec(RELEASE_IMAGE, env, "1001"), RELEASE_KEY), IMAGES)
+              .orElseThrow()
+              .contains("spec env " + key + " is set by the RELEASE slot policy"),
+          key);
+    }
+  }
+
+  private static void assertReleaseHasNoBuildPlaneNoTokenAndNoSharedMount(ContainerSpec c) {
+    assertFalse(c.env().containsKey("BUILDKIT_HOST"), "no builder access");
+    assertFalse(c.env().containsKey("QITS_CI_BUILDER_SLOTS"));
+    assertFalse(c.env().containsKey("CLAUDE_CONFIG_DIR"));
+    assertTrue(
+        c.env().keySet().stream()
+            .filter(k -> k.contains("SECRET") || k.contains("CLIENT"))
+            .findAny()
+            .isEmpty(),
+        "no client secret from the runner: " + c.env().keySet());
+    assertEquals(LEASES, c.network(), "the lease network, never the build network");
+    assertTrue(c.extraNetworks().isEmpty());
+    assertFalse(c.hostDockerSocket(), "no docker socket");
+    assertEquals(List.of(), c.sharedMounts(), "no shared cache, credential or routing volume");
+    assertEquals(
+        List.of(
+            new ContainerSpec.VolumeMount(
+                "qits-system-runner-work-rel-qrels-rr-1-1a2b3c4d", "/workspace")),
+        c.volumeMounts(),
+        "the work volume at /workspace, as since qits-3372");
+  }
+
+  /** The step environment with the platform's addresses, as qits-release writes it. */
+  private static Map<String, String> releasePlatformEnv() {
+    Map<String, String> env = stepEnv();
+    env.put("QITS_MAVEN_REPOSITORY_URL", "https://registry.qits.example.eu/artifacts/maven/maven");
+    env.put("QITS_MAVEN_CENTRAL_URL", "https://mirror.qits.example.eu/mirror/maven/central");
+    env.put("QITS_NPM_REGISTRY_URL", "https://registry.qits.example.eu/artifacts/npm/npm/");
+    env.put("QITS_NPM_PROXY_URL", "https://mirror.qits.example.eu/npm/npmjs/");
+    env.put(
+        "GOPROXY",
+        "https://registry.qits.example.eu/artifacts/go/go,"
+            + "https://mirror.qits.example.eu/mirror/go/golang,off");
+    env.put("GONOSUMDB", "qits.example.eu");
+    return env;
+  }
+
+  /** Every volume the node has, so a RELEASE lease that mounted more than its own would show. */
+  private static SlotPolicy.Mounts releaseMounts() {
+    return new SlotPolicy.Mounts(
+        "qits-system-runner-work-rel-qrels-rr-1-1a2b3c4d",
+        "qits_shared_dot_claude",
+        "qits_shared_m2",
+        "qits_shared_pnpm",
+        "qits-system-runner-ci-git-1a2b3c4d",
+        "qits-system-runner-ci-daemon-1a2b3c4d",
+        "qits-system-runner-node-git-1a2b3c4d");
+  }
+
   @Test
   void theStepWrapperRunsTheScriptOnceInTheWorkspaceWithStderrJoinedAndItsExitCode(
       @org.junit.jupiter.api.io.TempDir java.nio.file.Path workspace) throws Exception {

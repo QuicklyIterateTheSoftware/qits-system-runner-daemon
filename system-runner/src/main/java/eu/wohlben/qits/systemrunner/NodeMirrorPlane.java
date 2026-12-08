@@ -149,6 +149,13 @@ import org.jboss.logging.Logger;
  * create; with {@code GOPROXY} the lease also gets {@value #CI_GOPROXY} (qits-3308). A running CI lease keeps its URLs: a mirror that dies mid-run fails that run's cache
  * misses, and the next lease is created with the platform's.
  *
+ * <p><b>RELEASE leases</b> (qits-3377) mount neither file either, but run on the lease network.
+ * Their steps get no token, and the platform's registries answer 401 without one, so they must
+ * read through the node: while {@value #ARTIFACTS_FILE} is written — reached from the lease network
+ * — {@link #leaseArtifacts()} hands {@link LeaseLauncher} the same five values, put in place of the
+ * spec's as for CI, {@value #CI_GOPROXY} with them. No bridge or build-network probe: a RELEASE
+ * lease is on neither.
+ *
  * <p>Every call goes through {@link RunnerDocker} under its deadline; the pull under its pull
  * deadline. {@link #converge} is synchronized: the domain runs it on one thread of its own, never
  * under the converge lock, because a cold pull of the mirror image must not hold up a lease.
@@ -486,6 +493,13 @@ final class NodeMirrorPlane {
    */
   private volatile Map<String, String> ciArtifacts = Map.of();
 
+  /**
+   * The five artifacts variables a RELEASE lease created now gets (qits-3377): empty unless the
+   * artifacts routing is written, which needs the mirror reached from the lease network, the one
+   * a RELEASE lease runs on. Read by {@link LeaseLauncher} on its own thread.
+   */
+  private volatile Map<String, String> leaseArtifacts = Map.of();
+
   /** The last configuration refused, so it is warned of once. */
   private NodeMirror refused;
 
@@ -628,6 +642,29 @@ final class NodeMirrorPlane {
    */
   Map<String, String> ciArtifacts() {
     return ciArtifacts;
+  }
+
+  /**
+   * The values a RELEASE lease created now puts in place of its spec's artifacts variables
+   * (qits-3377): the node's while the artifacts routing is written — reached from the lease
+   * network, as for {@value #ARTIFACTS_FILE} — else empty. A running lease keeps what it was
+   * created with.
+   */
+  Map<String, String> leaseArtifacts() {
+    return leaseArtifacts;
+  }
+
+  /**
+   * The values a lease of a type with {@code route} gets in its environment now: {@link
+   * #ciArtifacts()} for CI, {@link #leaseArtifacts()} for RELEASE, nothing for a type that reads
+   * {@value #ARTIFACTS_FILE} itself.
+   */
+  Map<String, String> artifactsFor(SlotPolicy.NodeArtifacts route) {
+    return switch (route) {
+      case SPEC -> Map.of();
+      case CI_NETWORKS -> ciArtifacts;
+      case LEASE_NETWORK -> leaseArtifacts;
+    };
   }
 
   /** What this process last wrote to {@value #ARTIFACTS_FILE}; null before the first write. */
@@ -809,6 +846,7 @@ final class NodeMirrorPlane {
   private void forgetReaches() {
     forgetProbes();
     ciArtifacts = Map.of();
+    leaseArtifacts = Map.of();
   }
 
   /**
@@ -848,6 +886,7 @@ final class NodeMirrorPlane {
    */
   private Optional<String> unroute() {
     ciArtifacts = Map.of();
+    leaseArtifacts = Map.of();
     // Without an image of its own the runner never wrote the routing, so there is none to empty.
     if (helperImage.get().isPresent()) {
       if (!"".equals(written)) {
@@ -1572,11 +1611,28 @@ final class NodeMirrorPlane {
     String artifacts = desiredArtifacts(config, now, serving);
     writeIfChanged(GIT_ROUTING, git);
     if (artifacts.isEmpty()) {
-      // withdrawn from new CI leases before the workspaces' file goes empty
+      // withdrawn from new CI and RELEASE leases before the workspaces' file goes empty
       publishCi(Map.of());
+      publishRelease(Map.of());
     }
     boolean artifactsRouted = writeIfChanged(ARTIFACTS_ROUTING, artifacts) && !artifacts.isEmpty();
     publishCi(desiredCiArtifacts(now, artifactsRouted));
+    publishRelease(artifactsRouted ? nodeArtifacts(now.gateway()) : Map.of());
+  }
+
+  /** The RELEASE values from now on (qits-3377), logged when they change. */
+  private void publishRelease(Map<String, String> values) {
+    if (values.equals(leaseArtifacts)) {
+      return;
+    }
+    leaseArtifacts = values;
+    if (values.isEmpty()) {
+      LOG.infof("system-runner's new RELEASE leases resolve artifacts from the platform");
+    } else {
+      LOG.infof(
+          "system-runner's new RELEASE leases resolve artifacts through the node mirror: %s",
+          values.get("QITS_MAVEN_REPOSITORY_URL"));
+    }
   }
 
   /** The CI values from now on, logged when they change. */
