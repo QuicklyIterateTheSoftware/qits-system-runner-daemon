@@ -156,6 +156,13 @@ import org.jboss.logging.Logger;
  * spec's as for CI, {@value #CI_GOPROXY} with them. No bridge or build-network probe: a RELEASE
  * lease is on neither.
  *
+ * <p>A RELEASE lease also gets {@value #NODE_GIT_URL} — {@code http://<gateway>:47380/git/}, the
+ * base the git routing reads through — while {@value #FILE} holds the routing, so the release
+ * checkout fetches most objects from the node before it asks the githost for the rest
+ * (qits-3377). The step runs no {@code /etc/qits-gitconfig}, so it gets the address, not the file:
+ * the checkout script decides how to use it and sends the mirror no credential. The mirror is
+ * read-only and unauthenticated, so the address carries no secret.
+ *
  * <p>Every call goes through {@link RunnerDocker} under its deadline; the pull under its pull
  * deadline. {@link #converge} is synchronized: the domain runs it on one thread of its own, never
  * under the converge lock, because a cold pull of the mirror image must not hold up a lease.
@@ -324,6 +331,13 @@ final class NodeMirrorPlane {
    * sets it; a spec's own is dropped.
    */
   static final String CI_GOPROXY = "QITS_NODE_GOPROXY";
+
+  /**
+   * The variable a RELEASE lease gets the node mirror's git base in (qits-3377): {@code
+   * http://<gateway>:47380/git/}, set while the git routing is written, absent otherwise. Only the
+   * runner sets it; a spec's own is dropped.
+   */
+  static final String NODE_GIT_URL = "QITS_NODE_GIT_URL";
 
   /** The prefix {@value #ARTIFACTS_FILE} spells each of {@link #ARTIFACTS_VARIABLES} with. */
   static final String NODE_PREFIX = "QITS_NODE_";
@@ -500,6 +514,13 @@ final class NodeMirrorPlane {
    */
   private volatile Map<String, String> leaseArtifacts = Map.of();
 
+  /**
+   * The git base a RELEASE lease created now gets as {@value #NODE_GIT_URL} (qits-3377): null
+   * unless the git routing is written, which needs the mirror's git part reached from the lease
+   * network. Read by {@link LeaseLauncher} on its own thread.
+   */
+  private volatile String leaseGit;
+
   /** The last configuration refused, so it is warned of once. */
   private NodeMirror refused;
 
@@ -655,15 +676,32 @@ final class NodeMirrorPlane {
   }
 
   /**
+   * The git base a RELEASE lease created now gets as {@value #NODE_GIT_URL} (qits-3377): {@code
+   * http://<gateway>:47380/git/} while the git routing is written, else null.
+   */
+  String leaseGit() {
+    return leaseGit;
+  }
+
+  /**
    * The values a lease of a type with {@code route} gets in its environment now: {@link
-   * #ciArtifacts()} for CI, {@link #leaseArtifacts()} for RELEASE, nothing for a type that reads
-   * {@value #ARTIFACTS_FILE} itself.
+   * #ciArtifacts()} for CI, {@link #leaseArtifacts()} and {@link #leaseGit()} for RELEASE, nothing
+   * for a type that reads {@value #ARTIFACTS_FILE} and {@value #FILE} itself.
    */
   Map<String, String> artifactsFor(SlotPolicy.NodeArtifacts route) {
     return switch (route) {
       case SPEC -> Map.of();
       case CI_NETWORKS -> ciArtifacts;
-      case LEASE_NETWORK -> leaseArtifacts;
+      case LEASE_NETWORK -> {
+        Map<String, String> artifacts = leaseArtifacts;
+        String git = leaseGit;
+        if (git == null) {
+          yield artifacts;
+        }
+        Map<String, String> values = new LinkedHashMap<>(artifacts);
+        values.put(NODE_GIT_URL, git);
+        yield Map.copyOf(values);
+      }
     };
   }
 
@@ -847,6 +885,7 @@ final class NodeMirrorPlane {
     forgetProbes();
     ciArtifacts = Map.of();
     leaseArtifacts = Map.of();
+    leaseGit = null;
   }
 
   /**
@@ -887,6 +926,7 @@ final class NodeMirrorPlane {
   private Optional<String> unroute() {
     ciArtifacts = Map.of();
     leaseArtifacts = Map.of();
+    leaseGit = null;
     // Without an image of its own the runner never wrote the routing, so there is none to empty.
     if (helperImage.get().isPresent()) {
       if (!"".equals(written)) {
@@ -1609,7 +1649,12 @@ final class NodeMirrorPlane {
     boolean serving = serving(config, now, seen);
     String git = desiredRouting(config, now, serving);
     String artifacts = desiredArtifacts(config, now, serving);
-    writeIfChanged(GIT_ROUTING, git);
+    if (git.isEmpty()) {
+      // withdrawn from new RELEASE leases before the workspaces' file goes empty
+      publishReleaseGit(null);
+    }
+    boolean gitRouted = writeIfChanged(GIT_ROUTING, git) && !git.isEmpty();
+    publishReleaseGit(gitRouted ? nodeGitUrl(now.gateway()) : null);
     if (artifacts.isEmpty()) {
       // withdrawn from new CI and RELEASE leases before the workspaces' file goes empty
       publishCi(Map.of());
@@ -1618,6 +1663,24 @@ final class NodeMirrorPlane {
     boolean artifactsRouted = writeIfChanged(ARTIFACTS_ROUTING, artifacts) && !artifacts.isEmpty();
     publishCi(desiredCiArtifacts(now, artifactsRouted));
     publishRelease(artifactsRouted ? nodeArtifacts(now.gateway()) : Map.of());
+  }
+
+  /** {@code http://<gateway>:47380/git/}: the git base the routing reads through. */
+  static String nodeGitUrl(String gateway) {
+    return "http://" + gateway + ":" + PORT + "/git/";
+  }
+
+  /** The RELEASE git base from now on (qits-3377), logged when it changes. */
+  private void publishReleaseGit(String url) {
+    if (java.util.Objects.equals(url, leaseGit)) {
+      return;
+    }
+    leaseGit = url;
+    if (url == null) {
+      LOG.infof("system-runner's new RELEASE leases fetch git from the githost alone");
+    } else {
+      LOG.infof("system-runner's new RELEASE leases fetch git through the node mirror first: %s", url);
+    }
   }
 
   /** The RELEASE values from now on (qits-3377), logged when they change. */

@@ -176,6 +176,7 @@ fixed in the runner (`SlotPolicy`, every cell asserted by `SlotPolicyTest`):
 | resolvers | the node's; the preferred resolver edge's VIP first where one is visible, else `100.96.0.1` first where the node tunnel answers — and the builder the CI lease dials gets `100.96.0.1` first too where the node tunnel answers | as CI, without the builder | as WORKSPACE | as WORKSPACE | as WORKSPACE |
 | artifacts addresses | the node mirror's in place of the spec's, reached from `bridge` and the build network (see "The artifacts routing") | the spec's; the lease reads `/run/qits-node/artifacts.env` itself | as WORKSPACE | as WORKSPACE | the node mirror's in place of the spec's, reached from the lease network (qits-3377) |
 | `QITS_NODE_GOPROXY` | the runner's, with the node's `GOPROXY`; a spec's own dropped | the spec's | as WORKSPACE | as WORKSPACE | as CI |
+| `QITS_NODE_GIT_URL` | never; a spec's own dropped | the spec's; the lease reads `/run/qits-node/gitconfig` itself | as WORKSPACE | as WORKSPACE | `http://<gateway>:47380/git/` while the git routing is written, else none; a spec's own dropped (qits-3377) |
 | `BUILDKIT_HOST` | injected | never | never | never | never |
 | command | the image's | the image's | the image's | the image's | the step script, once (see "Release steps") |
 | cap-drop ALL, no-new-privileges | yes, yes | no, no | no, no | no, no | yes, yes |
@@ -378,6 +379,11 @@ The known limits:
   `QITS_NPM_PROXY_URL` and `GOPROXY` in place of its spec's (only those the spec sets), and
   `QITS_NODE_GOPROXY` with `GOPROXY`, exactly as a CI lease does; a spec's own `QITS_NODE_GOPROXY`
   is dropped. While the mirror routes none, the lease keeps the spec's addresses.
+- **Git through the node mirror first** (qits-3377): while the git routing (`gitconfig`) is written
+  — the mirror's git part healthy and reached from the lease network — a RELEASE lease created then
+  gets `QITS_NODE_GIT_URL=http://<gateway>:47380/git/`; otherwise none. The release checkout
+  fetches most objects from there without a credential, then the rest from githost with its step
+  token. The mirror is read-only and unauthenticated, so the address carries no secret.
 
 ### Legacy adoption
 

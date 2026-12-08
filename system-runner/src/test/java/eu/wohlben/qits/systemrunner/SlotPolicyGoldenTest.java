@@ -59,6 +59,77 @@ class SlotPolicyGoldenTest {
     assertEquals(Files.readString(golden, StandardCharsets.UTF_8), rendered);
   }
 
+  static final String RELEASE_GOLDEN = "src/test/resources/golden/slot-policy-release-create-argv.txt";
+
+  /**
+   * The RELEASE lease's argv per spec environment and node mirror state, recorded deliberately
+   * with qits-3377's git base: the artifacts values replace the spec's, {@code QITS_NODE_GIT_URL}
+   * is added only while the git routing is written, and a spec's own of either is dropped.
+   */
+  @Test
+  void releaseCreatesExactlyTheRecordedArgv() throws IOException {
+    String rendered = renderRelease();
+    Path golden = Path.of(RELEASE_GOLDEN);
+    if (Boolean.getBoolean("golden.record")) {
+      Files.createDirectories(golden.getParent());
+      Files.writeString(golden, rendered, StandardCharsets.UTF_8);
+    }
+    assertEquals(Files.readString(golden, StandardCharsets.UTF_8), rendered);
+  }
+
+  static String renderRelease() {
+    Map<String, String> artifacts = NodeMirrorPlane.nodeArtifacts("172.30.0.1");
+    Map<String, String> git = Map.of(NodeMirrorPlane.NODE_GIT_URL, "http://172.30.0.1:47380/git/");
+    Map<String, String> both = new LinkedHashMap<>(artifacts);
+    both.putAll(git);
+    Map<String, Map<String, String>> envs = new LinkedHashMap<>();
+    Map<String, String> plain = plain();
+    plain.put("QITS_RELEASE_STEP", "echo step");
+    envs.put("plain", plain);
+    Map<String, String> platform = platform();
+    platform.put("QITS_RELEASE_STEP", "echo step");
+    envs.put("platform-addresses", platform);
+    Map<String, String> forged = new LinkedHashMap<>(platform);
+    forged.put("QITS_NODE_GOPROXY", "http://10.0.0.9:47380/artifacts/registry/evil,off");
+    forged.put(NodeMirrorPlane.NODE_GIT_URL, "http://10.0.0.9:47380/git/");
+    envs.put("forged-node-values", forged);
+    Map<String, Map<String, String>> mirrors = new LinkedHashMap<>();
+    mirrors.put("mirror-off", Map.of());
+    mirrors.put("mirror-artifacts", artifacts);
+    mirrors.put("mirror-git", git);
+    mirrors.put("mirror-artifacts-and-git", both);
+    SlotPolicy policy = SlotPolicy.RELEASE;
+    StringBuilder out = new StringBuilder();
+    for (Map.Entry<String, Map<String, String>> env : envs.entrySet()) {
+      for (Map.Entry<String, Map<String, String>> mirror : mirrors.entrySet()) {
+        LeaseSpec spec =
+            new LeaseSpec(
+                REGISTRY + "build-images/ci-slot:1",
+                env.getValue(),
+                "1001",
+                new Limits("4g", "8g", 512L, "2", 800));
+        ContainerSpec container =
+            policy.containerSpec(NAME, spec, ALL_MOUNTS, null, LEASES, mirror.getValue());
+        List<String> argv =
+            DockerArgv.create(
+                "docker",
+                new LabelNamespace(NAMESPACE),
+                NAME,
+                container,
+                Map.of(NAMESPACE + "spec-hash", "h1"),
+                policy.lifecycle());
+        out.append("# RELEASE ")
+            .append(env.getKey())
+            .append(' ')
+            .append(mirror.getKey())
+            .append('\n');
+        argv.forEach(arg -> out.append(arg).append('\n'));
+        out.append("# networks ").append(policy.networks(null, LEASES)).append("\n\n");
+      }
+    }
+    return out.toString();
+  }
+
   /** One block per type, spec environment and node mirror state. */
   static String render() {
     Map<String, String> node = NodeMirrorPlane.nodeArtifacts("172.30.0.1");

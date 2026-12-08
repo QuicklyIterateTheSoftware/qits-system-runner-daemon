@@ -30,6 +30,7 @@ import java.util.Set;
  *   caches            ci-git, ci-daemon (+)           m2, pnpm                 m2, pnpm              m2, pnpm              none
  *   /run/qits-node    never                           node-git volume          node-git volume       node-git volume       never
  *   artifacts (§)     the node's in the spec env      artifacts.env there      artifacts.env there   artifacts.env there   the node's in the spec env
+ *   node git (¶)      never                           gitconfig there          gitconfig there       gitconfig there       QITS_NODE_GIT_URL
  *   networks          bridge + the build network      the lease network        the lease network     the lease network     the lease network
  *                     + qits-private (*)              + qits-private (*)       + qits-private (*)    + qits-private (*)    + qits-private (*)
  *   BUILDKIT_HOST     injected                        never                    never                 never                 never
@@ -52,6 +53,11 @@ import java.util.Set;
  *       lease's are replaced the same way (qits-3377), with the values reached from the lease
  *       network ({@link NodeArtifacts}): its steps get no token, and the platform's registries
  *       answer 401 without one
+ *   (¶) qits-3377: while the node mirror's git routing is written — its git part healthy and
+ *       reached from the lease network — a RELEASE lease created then gets {@code
+ *       QITS_NODE_GIT_URL=http://<gateway>:47380/git/}, and none otherwise. Its checkout fetches
+ *       from there first, with no credential, then the rest from the githost. A spec's own is
+ *       dropped. CI never gets it: it has its own git cache
  *
  *   CI and RELEASE side by side (qits-3377). Both: the node's artifacts values and QITS_NODE_GOPROXY
  *   in the environment, cap-drop ALL, no-new-privileges, --init, no restart, no credential volume.
@@ -182,7 +188,8 @@ enum SlotPolicy {
    * of the node's, on the lease network, CI's hardening, and a fixed command that runs the spec's
    * {@link SystemRunnerProtocol#RELEASE_STEP} once ({@link #STEP_WRAPPER}). No build plane: an image
    * build from a release step is not this policy's yet. The node mirror's artifacts addresses in
-   * its environment, as CI has them (qits-3377, {@link NodeArtifacts#LEASE_NETWORK}).
+   * its environment, as CI has them, and its git base (qits-3377, {@link
+   * NodeArtifacts#LEASE_NETWORK}).
    */
   RELEASE(
       SlotType.RELEASE,
@@ -325,7 +332,9 @@ enum SlotPolicy {
     /**
      * The node's values in the environment while they are reached from the lease network ({@link
      * NodeMirrorPlane#leaseArtifacts()}): RELEASE, whose steps get no token for the platform's
-     * registries by design and so must read through the node (qits-3377).
+     * registries by design and so must read through the node (qits-3377). With them {@link
+     * NodeMirrorPlane#NODE_GIT_URL} while the git routing is written ({@link
+     * NodeMirrorPlane#leaseGit()}), so the checkout fetches most objects from the node.
      */
     LEASE_NETWORK;
 
@@ -497,9 +506,11 @@ enum SlotPolicy {
    * node's {@code GOPROXY} replaces the spec's, the lease also gets {@link
    * NodeMirrorPlane#CI_GOPROXY} with the same value (qits-3308): the Go origin checks of qits-ci
    * and qits-release accept a plain {@code http} entry only when it is one of that variable's, so
-   * only the runner may set it, and a spec's own is dropped on both types. WORKSPACE, DESK and
-   * AGENT ignore the node's values: they read {@code /run/qits-node/artifacts.env} themselves, so
-   * their environment stays the spec's. Never part of the spec-hash or mounts label, like {@link
+   * only the runner may set it, and a spec's own is dropped on both types. {@link
+   * NodeMirrorPlane#NODE_GIT_URL} is added, not replaced, when the values carry it (RELEASE while
+   * the git routing is written, qits-3377), and a spec's own is dropped on CI and RELEASE.
+   * WORKSPACE, DESK and AGENT ignore the node's values: they read {@code /run/qits-node/*}
+   * themselves, so their environment stays the spec's. Never part of the spec-hash or mounts label, like {@link
    * PrivateEdge}'s additions: a running lease keeps the URLs it was created with.
    *
    * @param nodeArtifacts the node's values by plain variable name, as reached from the networks of
@@ -538,7 +549,9 @@ enum SlotPolicy {
     spec.env()
         .forEach(
             (key, value) -> {
-              if (nodeValues && NodeMirrorPlane.CI_GOPROXY.equals(key)) {
+              if (nodeValues
+                  && (NodeMirrorPlane.CI_GOPROXY.equals(key)
+                      || NodeMirrorPlane.NODE_GIT_URL.equals(key))) {
                 return;
               }
               b.env(
@@ -547,6 +560,11 @@ enum SlotPolicy {
             });
     if (nodeValues && spec.env().containsKey("GOPROXY") && nodeArtifacts.containsKey("GOPROXY")) {
       b.env(NodeMirrorPlane.CI_GOPROXY, nodeArtifacts.get("GOPROXY"));
+    }
+    if (nodeValues && nodeArtifacts.containsKey(NodeMirrorPlane.NODE_GIT_URL)) {
+      // qits-3377: not a spec key replaced but one the runner adds, only while the git routing is
+      // written; NodeMirrorPlane#artifactsFor puts it in RELEASE's values alone.
+      b.env(NodeMirrorPlane.NODE_GIT_URL, nodeArtifacts.get(NodeMirrorPlane.NODE_GIT_URL));
     }
     if (credentialHome) {
       b.env(CLAUDE_CONFIG_DIR, CLAUDE_CONFIG_DIR_VALUE);

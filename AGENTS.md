@@ -116,8 +116,10 @@ change to that table, reviewed as one, with the test cell beside it.
   `QITS_NODE_GOPROXY`) in the lease's environment and from which networks they must be reached —
   `CI_NETWORKS` (`NodeMirrorPlane.ciArtifacts`) for CI, `LEASE_NETWORK`
   (`NodeMirrorPlane.leaseArtifacts`) for RELEASE, `SPEC` for the agent types, which read
-  `artifacts.env`. Never branch on the slot type for this; change the cell. `SlotPolicyGoldenTest`
-  holds the create argv of CI, WORKSPACE, DESK and AGENT byte for byte.
+  `artifacts.env`. Never branch on the slot type for this; change the cell. `LEASE_NETWORK` also
+  carries `QITS_NODE_GIT_URL` while the git routing is written (`NodeMirrorPlane.leaseGit`), so the
+  release checkout fetches from the node mirror first. `SlotPolicyGoldenTest` holds the create argv
+  of CI, WORKSPACE, DESK and AGENT byte for byte, and RELEASE's in a file of its own.
 - **The user is the spec's and never root** (`0`, `root`, with or without a group).
 - **The image must start with `Ack.slotImages.<type>`**; RELEASE's prefix is a directory, so the
   next character must be `/`, `:` or `@`.

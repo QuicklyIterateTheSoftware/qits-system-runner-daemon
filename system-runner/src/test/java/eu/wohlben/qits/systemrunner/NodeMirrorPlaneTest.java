@@ -1098,8 +1098,13 @@ class NodeMirrorPlaneTest {
     plane.converge(BOTH);
     Map<String, String> node = NodeMirrorPlane.nodeArtifacts(GATEWAY);
     assertEquals(node, plane.leaseArtifacts());
-    assertEquals(node, plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK));
-    assertEquals(node, plane.artifactsFor(SlotPolicy.NodeArtifacts.CI_NETWORKS));
+    Map<String, String> withGit = new java.util.LinkedHashMap<>(node);
+    withGit.put(NodeMirrorPlane.NODE_GIT_URL, "http://172.30.0.1:47380/git/");
+    assertEquals(
+        withGit,
+        plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK),
+        "qits-3377: git is on too, so RELEASE also gets the git base");
+    assertEquals(node, plane.artifactsFor(SlotPolicy.NodeArtifacts.CI_NETWORKS), "CI: no git base");
     assertEquals(Map.of(), plane.artifactsFor(SlotPolicy.NodeArtifacts.SPEC), "reads the file");
 
     mirrorIs(stamp, "running", "unhealthy");
@@ -1114,6 +1119,66 @@ class NodeMirrorPlaneTest {
     docker.volume(ARTIFACTS_VOLUME, Map.of("qits.system.runner.mirror", "artifacts"));
     plane.converge(ON);
     assertEquals(Map.of(), plane.leaseArtifacts(), "artifacts off: the platform's");
+  }
+
+  /**
+   * qits-3377: a RELEASE lease gets {@value NodeMirrorPlane#NODE_GIT_URL} exactly while the git
+   * routing is written — the git part healthy and reached from the lease network — and has none
+   * while the mirror is unhealthy, its git part not reached, or git off. No credential goes with
+   * it: the value is the mirror's plain address.
+   */
+  @Test
+  void aReleaseLeaseGetsTheGitBaseExactlyWhileTheGitRoutingIsWritten() throws Exception {
+    String git = "http://172.30.0.1:47380/git/";
+    assertNull(plane.leaseGit(), "nothing before the first look");
+    String stamp = plane.desired(ON, GATEWAY).stamp();
+    mirrorIs(stamp, "running", "healthy");
+
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written());
+    assertEquals(git, plane.leaseGit());
+    assertEquals(git, NodeMirrorPlane.nodeGitUrl(GATEWAY));
+    assertEquals(
+        Map.of(NodeMirrorPlane.NODE_GIT_URL, git),
+        plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK),
+        "git on, artifacts off: the git base alone");
+    assertEquals(Map.of(), plane.artifactsFor(SlotPolicy.NodeArtifacts.CI_NETWORKS));
+    assertEquals(Map.of(), plane.artifactsFor(SlotPolicy.NodeArtifacts.SPEC));
+    for (String value : plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK).values()) {
+      assertFalse(value.contains(SECRET), "no secret in a lease's value");
+    }
+
+    mirrorIs(stamp, "running", "unhealthy");
+    plane.converge(ON);
+    assertEquals("", plane.written());
+    assertNull(plane.leaseGit(), "unhealthy: a RELEASE lease created now fetches from githost");
+    assertEquals(Map.of(), plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK));
+
+    mirrorIs(stamp, "running", "healthy");
+    docker.answerFor("run", READY, 1, "", "wget: download timed out");
+    plane.converge(ON);
+    assertNull(plane.leaseGit(), "healthy but not reached from the lease network");
+
+    docker.answerFor("run", READY, 0, "", "");
+    plane.converge(ON);
+    assertEquals(git, plane.leaseGit(), "back once reached again");
+
+    plane.converge(NodeMirror.OFF);
+    assertNull(plane.leaseGit(), "git off: githost alone");
+    assertEquals(Map.of(), plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK));
+  }
+
+  @Test
+  void anArtifactsOnlyMirrorGivesAReleaseLeaseNoGitBase() throws Exception {
+    mirrorIs(plane.desired(ARTIFACTS_ONLY, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
+
+    plane.converge(ARTIFACTS_ONLY);
+
+    assertNull(plane.leaseGit());
+    assertEquals(
+        NodeMirrorPlane.nodeArtifacts(GATEWAY),
+        plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK));
   }
 
   @Test

@@ -821,6 +821,70 @@ class SlotPolicyTest {
         "the same as the call without node values");
   }
 
+  /**
+   * qits-3377: while the node mirror's git routing is written, a RELEASE lease gets {@code
+   * QITS_NODE_GIT_URL} — added, though the spec names none — and with it no credential, no mount
+   * and no other variable. Off or unhealthy the values carry no git base, and the lease has none.
+   * A spec's own is dropped either way: only the runner names the node's mirror.
+   */
+  @Test
+  void aReleaseLeaseGetsTheNodesGitBaseOnlyWhileTheGitRoutingIsWritten() {
+    String git = "http://172.30.0.1:47380/git/";
+    Map<String, String> forged = stepEnv();
+    forged.put("QITS_NODE_GIT_URL", "http://10.0.0.9:47380/git/");
+
+    ContainerSpec on =
+        SlotPolicy.RELEASE.containerSpec(
+            NAME,
+            spec(RELEASE_IMAGE, forged, "1001"),
+            releaseMounts(),
+            null,
+            LEASES,
+            Map.of("QITS_NODE_GIT_URL", git));
+    Map<String, String> expected = new LinkedHashMap<>(stepEnv());
+    expected.put("QITS_NODE_GIT_URL", git);
+    assertEquals(expected, on.env(), "the spec's environment and the node's git base, nothing else");
+    assertReleaseHasNoBuildPlaneNoTokenAndNoSharedMount(on);
+
+    Map<String, String> withArtifacts = new LinkedHashMap<>(NodeMirrorPlane.nodeArtifacts("172.30.0.1"));
+    withArtifacts.put("QITS_NODE_GIT_URL", git);
+    ContainerSpec both =
+        SlotPolicy.RELEASE.containerSpec(
+            NAME, spec(RELEASE_IMAGE, releasePlatformEnv(), "1001"), releaseMounts(), null, LEASES, withArtifacts);
+    assertEquals(git, both.env().get("QITS_NODE_GIT_URL"));
+    assertEquals(
+        withArtifacts.get("QITS_MAVEN_REPOSITORY_URL"), both.env().get("QITS_MAVEN_REPOSITORY_URL"));
+
+    for (Map<String, String> offOrUnhealthy :
+        List.of(Map.<String, String>of(), NodeMirrorPlane.nodeArtifacts("172.30.0.1"))) {
+      ContainerSpec off =
+          SlotPolicy.RELEASE.containerSpec(
+              NAME, spec(RELEASE_IMAGE, forged, "1001"), releaseMounts(), null, LEASES, offOrUnhealthy);
+      assertFalse(off.env().containsKey("QITS_NODE_GIT_URL"), "no git base: " + off.env());
+      assertEquals(stepEnv(), off.env(), "the spec's environment, its forged git base dropped");
+    }
+  }
+
+  /**
+   * qits-3377: the agent types read the node's git routing from their mounted file, so a value
+   * map that carries the git base changes nothing of theirs; their argvs are held byte for byte by
+   * {@code SlotPolicyGoldenTest}.
+   */
+  @Test
+  void theAgentTypesNeverGetTheGitBaseInTheirEnvironment() {
+    for (SlotPolicy agent : List.of(SlotPolicy.WORKSPACE, SlotPolicy.DESK, SlotPolicy.AGENT)) {
+      ContainerSpec c =
+          agent.containerSpec(
+              NAME,
+              spec(REGISTRY + agent.type.name().toLowerCase() + ":1", stepEnv(), "1001"),
+              releaseMounts(),
+              null,
+              LEASES,
+              Map.of("QITS_NODE_GIT_URL", "http://172.30.0.1:47380/git/"));
+      assertFalse(c.env().containsKey("QITS_NODE_GIT_URL"), agent.toString());
+    }
+  }
+
   @Test
   void aReleaseSpecMayNotAskForTheBuildPlane() {
     for (String key : List.of("BUILDKIT_HOST", "QITS_CI_BUILDER_SLOTS")) {
