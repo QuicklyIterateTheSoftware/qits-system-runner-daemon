@@ -479,13 +479,31 @@ class LeaseExecsTest {
   }
 
   @Test
-  void theDefaultWorkdirOfARequestsContainerIsTheWorkspace() throws Exception {
+  void theDefaultWorkdirOfARequestsContainerIsWhereThePreparerSeesItsDirectory() throws Exception {
     ask(ExecOp.START, "e7", List.of("pwd"), Map.of(), null, null);
     awaitEnd("e7");
     String seven = ask(ExecOp.LOG_PAGE, "e7", null, null, null, 0L).text();
     assertTrue(
-        seven.equals("/workspace\n") || seven.contains("cannot enter /workspace\n"),
-        "it ran in /workspace, or said it could not: " + seven);
+        seven.equals("/work/rel-r1\n") || seven.contains("cannot enter /work/rel-r1\n"),
+        "it ran in /work/<its key>, or said it could not: " + seven);
+  }
+
+  @Test
+  void theWorkdirOfARequestsLeaseWhoseKeyIsNoReleaseKeyIsTheWorkspace() {
+    LeaseEntry odd = release(L1, null);
+    LeaseEntry noKey =
+        new LeaseEntry(
+            odd.leaseId(), odd.slotType(), odd.desired(), odd.spec(), odd.specHash(), null,
+            odd.adopt(), odd.generation(), odd.memory(), odd.role());
+    LeaseEntry badKey =
+        new LeaseEntry(
+            odd.leaseId(), odd.slotType(), odd.desired(), odd.spec(), odd.specHash(), "rel-../x",
+            odd.adopt(), odd.generation(), odd.memory(), odd.role());
+    Exec start = new Exec(UUID.randomUUID(), ExecOp.START, L1, "w", List.of("pwd"), Map.of(),
+        null, null, null, null);
+    assertEquals("/work/rel-r1", LeaseExecs.workdirOf(start, odd));
+    assertEquals("/workspace", LeaseExecs.workdirOf(start, noKey));
+    assertEquals("/workspace", LeaseExecs.workdirOf(start, badKey));
   }
 
   @Test

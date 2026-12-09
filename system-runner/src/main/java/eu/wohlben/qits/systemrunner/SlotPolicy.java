@@ -189,8 +189,8 @@ enum SlotPolicy {
       false,
       NodeArtifacts.SPEC),
   /**
-   * One release step (qits-3372): the request's work volume at {@code /workspace} and nothing else
-   * of the node's, on the lease network, CI's hardening, and a fixed command that runs the spec's
+   * One release step (qits-3372): the request's work volume at {@code /workspace}, and at {@code
+   * /work/<work key>} too (qits-3601, {@link #workAlias}), and nothing else of the node's, on the lease network, CI's hardening, and a fixed command that runs the spec's
    * {@link SystemRunnerProtocol#RELEASE_STEP} once ({@link #STEP_WRAPPER}). No build plane: an image
    * build from a release step is not this policy's yet. The node mirror's artifacts addresses in
    * its environment, as CI has them, and its git base (qits-3377, {@link
@@ -345,7 +345,9 @@ enum SlotPolicy {
    * A type never mounts the others' — CI never the credential volume, the agent caches or a work
    * volume, and WORKSPACE, DESK and AGENT never a CI cache — whatever this record carries. {@code
    * nodeGit} (qits-3003) is the node's git routing volume, which WORKSPACE, DESK and AGENT mount at
-   * {@value #NODE_GIT_TARGET} and CI never; null mounts nothing there.
+   * {@value #NODE_GIT_TARGET} and CI never; null mounts nothing there. {@code workKey}
+   * (qits-3601) is a RELEASE lease's request, {@code rel-<request>}: its work volume is mounted at
+   * {@code /work/<workKey>} too ({@link #workAlias}); null for every other lease.
    */
   record Mounts(
       String workVolume,
@@ -354,12 +356,43 @@ enum SlotPolicy {
       String pnpm,
       String ciGit,
       String ciDaemon,
-      String nodeGit) {
+      String nodeGit,
+      String workKey) {
+
+    /** Without a work key. */
+    Mounts(
+        String workVolume,
+        String credential,
+        String m2,
+        String pnpm,
+        String ciGit,
+        String ciDaemon,
+        String nodeGit) {
+      this(workVolume, credential, m2, pnpm, ciGit, ciDaemon, nodeGit, null);
+    }
 
     /** The agent types' volumes alone. */
     Mounts(String workVolume, String credential, String m2, String pnpm) {
-      this(workVolume, credential, m2, pnpm, null, null, null);
+      this(workVolume, credential, m2, pnpm, null, null, null, null);
     }
+
+    /** These mounts for the request {@code key}. */
+    Mounts withWorkKey(String key) {
+      return new Mounts(workVolume, credential, m2, pnpm, ciGit, ciDaemon, nodeGit, key);
+    }
+  }
+
+  /**
+   * Where a RELEASE lease of request {@code workKey} sees its work volume a second time (qits-3601):
+   * {@code /work/<workKey>}, the path the preparer sees the same directory at. Git writes absolute
+   * paths into a worktree's links, so a worktree the preparer made there works in the request's
+   * container only at the same path. Empty for a key that is not {@code rel-<word>}: it never
+   * becomes a path.
+   */
+  static Optional<String> workAlias(String workKey) {
+    return workKey != null && LeaseExecs.WORK_KEY.matcher(workKey).matches()
+        ? Optional.of(SystemRunnerProtocol.PREPARER_WORK_DIR + "/" + workKey)
+        : Optional.empty();
   }
 
   /**
@@ -638,6 +671,9 @@ enum SlotPolicy {
     }
     if (workVolume) {
       b.mount(mounts.workVolume(), WORKSPACE_TARGET);
+      if (step) {
+        workAlias(mounts.workKey()).ifPresent(alias -> b.mount(mounts.workVolume(), alias));
+      }
     }
     if (step) {
       // qits-3601: without a step script the container is held open for the owner's commands
