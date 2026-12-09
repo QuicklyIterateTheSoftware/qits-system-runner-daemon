@@ -54,7 +54,12 @@ class LeaseExecsTest {
 
   @TempDir Path dir;
 
-  private Path base;
+  private String base;
+  private Path calls;
+  private Path sweeps;
+  private Path failStates;
+  private Path failSweep;
+  private final Map<String, Integer> uids = new HashMap<>();
   private Path work;
   private Path inspect;
   private Path fail;
@@ -63,23 +68,50 @@ class LeaseExecsTest {
 
   @BeforeEach
   void setUp() throws Exception {
-    base = dir.resolve("execs");
+    base = dir.resolve("x.").toString();
     work = Files.createDirectories(dir.resolve("work"));
     inspect = dir.resolve("inspect");
     fail = dir.resolve("fail");
+    calls = dir.resolve("calls");
+    sweeps = dir.resolve("sweeps");
+    failStates = dir.resolve("fail-states");
+    failSweep = dir.resolve("fail-sweep");
     Path docker = dir.resolve("docker");
+    // docker exec [-i] [-u user] <container> <command…>, run here as this user; every argv is
+    // logged, so a suite sees that no value of the environment is on a command line. The sweep is
+    // logged and never run: here it would kill this user's every process.
     Files.writeString(
         docker,
         """
         #!/bin/sh
-        if [ -f "%s" ]; then echo "docker broke" >&2; exit 1; fi
+        if [ -f "%1$s" ]; then echo "docker broke" >&2; exit 1; fi
         case "$1" in
-          exec) shift 2; exec "$@" ;;
-          inspect) cat "%s" 2>/dev/null; exit 0 ;;
+          exec)
+            shift
+            u=default
+            while :; do
+              case "$1" in
+                -i) shift ;;
+                -u) u=$2; shift 2 ;;
+                *) break ;;
+              esac
+            done
+            shift
+            printf '%%s %%s\n' "$u" "$*" >> "%3$s"
+            for a in "$@"; do
+              if [ "$a" = qits-exec-sweep ]; then
+                echo "$u" >> "%4$s"
+                [ -f "%6$s" ] && { echo "sweep broke" >&2; exit 1; }
+                exit 0
+              fi
+            done
+            case "$*" in *"for d in"*) [ -f "%5$s" ] && { echo "states broke" >&2; exit 1; } ;; esac
+            exec "$@" ;;
+          inspect) cat "%2$s" 2>/dev/null; exit 0 ;;
         esac
         exit 0
         """
-            .formatted(fail, inspect));
+            .formatted(fail, inspect, calls, sweeps, failStates, failSweep));
     Files.setPosixFilePermissions(docker, PosixFilePermissions.fromString("rwx------"));
     running(L1);
     RunnerDocker runner = new RunnerDocker(IDENTITY, docker.toString(), Duration.ofSeconds(20));
@@ -90,7 +122,12 @@ class LeaseExecsTest {
             new TargetNames(IDENTITY, TARGET),
             new LeaseContainers(IDENTITY, TARGET, runner),
             id -> Optional.ofNullable(estate.get(id)),
-            base.toString());
+            key -> Optional.ofNullable(uids.get(key)),
+            base);
+  }
+
+  private Path ed(String execId) {
+    return Path.of(base + execId);
   }
 
   private void running(String leaseId) throws Exception {
@@ -116,7 +153,17 @@ class LeaseExecsTest {
 
   private ExecResult ask(ExecOp op, String execId, List<String> argv, Map<String, String> env,
       String workdir, Long offset) {
-    return execs.answer(new Exec(UUID.randomUUID(), op, L1, execId, argv, env, workdir, offset));
+    return ask(op, execId, argv, env, workdir, offset, null, op == ExecOp.LOG_PAGE ? false : null);
+  }
+
+  private ExecResult ask(ExecOp op, String execId, List<String> argv, Map<String, String> env,
+      String workdir, Long offset, String workKey, Boolean secretEnv) {
+    return execs.answer(
+        new Exec(UUID.randomUUID(), op, L1, execId, argv, env, workdir, offset, workKey, secretEnv));
+  }
+
+  private void preparer() {
+    estate.put(L1, release(L1, SystemRunnerProtocol.ROLE_PREPARER));
   }
 
   private ExecResult start(String execId, Map<String, String> env, String... argv) {
@@ -137,12 +184,14 @@ class LeaseExecsTest {
 
   @Test
   void aCommandRunsInItsWorkdirWithItsOwnEnvironmentAndEndsWithItsExitCode() throws Exception {
+    preparer();
     Map<String, String> env = new LinkedHashMap<>();
     env.put("QITS_STEP_TOKEN", "step-token-abcdef");
-    env.put("PLAIN", "plain-value");
+    env.put("PLAIN", "plain value with spaces");
+    env.put("UNICODE", "grün");
     ExecResult started =
-        start("e1", env, "sh", "-c", "pwd; echo $PLAIN; echo $QITS_STEP_TOKEN; echo $QITS_TOKEN"
-            + "; echo oops >&2; exit 3");
+        start("e1", env, "sh", "-c", "pwd; echo $PLAIN; echo $UNICODE; echo $QITS_STEP_TOKEN;"
+            + " echo $QITS_TOKEN; echo oops >&2; exit 3");
     assertEquals(DockerStatus.OK, started.status(), started::toString);
     assertEquals(
         List.of(new ExecReport("e1", ExecState.RUNNING, null, null, null)), started.execs());
@@ -151,23 +200,211 @@ class LeaseExecsTest {
     ExecReport done = awaitEnd("e1");
     assertEquals(new ExecReport("e1", ExecState.EXITED, 3, false, null), done);
 
-    ExecResult page = ask(ExecOp.LOG_PAGE, "e1", null, null, null, 0L);
+    ExecResult page = ask(ExecOp.LOG_PAGE, "e1", null, null, null, 0L, null, true);
     assertEquals(DockerStatus.OK, page.status());
-    assertEquals(work + "\nplain-value\n***\n\noops\n", page.text(),
+    assertEquals(work + "\nplain value with spaces\ngrün\n***\n\noops\n", page.text(),
         "the step's secret redacted, stderr joined; the lease's own token is not in its env");
     assertFalse(page.more());
     assertEquals(
-        (long) (work + "\nplain-value\nstep-token-abcdef\n\noops\n")
+        (long) (work + "\nplain value with spaces\ngrün\nstep-token-abcdef\n\noops\n")
             .getBytes(StandardCharsets.UTF_8).length,
         page.offset(),
         "the cursor counts the log's bytes, not the redacted text's");
-    ExecResult after = ask(ExecOp.LOG_PAGE, "e1", null, null, null, page.offset());
+    ExecResult after = ask(ExecOp.LOG_PAGE, "e1", null, null, null, page.offset(), null, true);
     assertEquals("", after.text());
     assertEquals(page.offset(), after.offset());
-    assertFalse(Files.readString(base.resolve("e1/log")).contains("***"), "the file is the log");
-    for (Path f : List.of(base.resolve("e1/oom0"), base.resolve("e1/exit"), base.resolve("e1/pid"))) {
+    assertFalse(Files.readString(ed("e1").resolve("log")).contains("***"), "the file is the log");
+    for (Path f : List.of(ed("e1").resolve("oom0"), ed("e1").resolve("exit"), ed("e1").resolve("pid"))) {
       assertFalse(Files.readString(f).contains("step-token"), f.toString());
     }
+    String argv = Files.readString(calls);
+    assertFalse(argv.contains("step-token-abcdef"), "no value on a docker command line");
+    assertFalse(argv.contains("plain value"), "no value on a docker command line");
+    assertEquals("rwx--x--x", perms(ed("e1")), "others enter it and read its states");
+    assertEquals("rw-------", perms(ed("e1").resolve("log")), "only its user reads its log");
+    assertEquals("rw-r--r--", perms(ed("e1").resolve("exit")));
+  }
+
+  private static String perms(Path path) throws Exception {
+    return PosixFilePermissions.toString(Files.getPosixFilePermissions(path));
+  }
+
+  @Test
+  void aRequestsContainerTakesNoSecret() throws Exception {
+    ExecResult refused = start("s1", Map.of("QITS_STEP_TOKEN", "step-token-abcdef"), "true");
+    assertEquals(DockerStatus.REFUSED, refused.status());
+    assertTrue(refused.detail().contains("QITS_STEP_TOKEN"), refused.detail());
+    assertFalse(Files.exists(ed("s1")));
+    assertEquals(DockerStatus.OK, start("s2", Map.of("PLAIN", "x"), "true").status());
+    assertFalse(Files.readString(calls).contains("-u"), "as the container's own user");
+    assertFalse(Files.exists(sweeps), "no sweep in a request's container");
+  }
+
+  @Test
+  void aPreparerCommandForARequestRunsAsItsUserOneAtATimeAfterASweep() throws Exception {
+    preparer();
+    int me = Integer.parseInt(
+        new String(new ProcessBuilder("id", "-u").start().getInputStream().readAllBytes()).strip());
+    uids.put("rel-a", me);
+    uids.put("rel-b", 200002);
+    ExecResult first =
+        ask(ExecOp.START, "p1", List.of("sleep", "60"), Map.of(), work.toString(), null, "rel-a", null);
+    assertEquals(DockerStatus.OK, first.status(), first::toString);
+    assertEquals(me + ":" + me + "\n", Files.readString(sweeps), "swept as rel-a's user first");
+    awaitTrue(() -> Files.exists(ed("p1").resolve("pid")));
+
+    ExecResult second =
+        ask(ExecOp.START, "p2", List.of("true"), Map.of(), work.toString(), null, "rel-a", null);
+    assertEquals(DockerStatus.REFUSED, second.status());
+    assertTrue(second.detail().contains("p1 for rel-a is still running"), second.detail());
+
+    ExecResult other =
+        ask(ExecOp.START, "p3", List.of("true"), Map.of(), work.toString(), null, "rel-b", null);
+    assertEquals(DockerStatus.OK, other.status(), "another request's runs beside it");
+    assertTrue(Files.readString(calls).contains("200002:200002 sh -c"), "as rel-b's user");
+
+    ExecResult none =
+        ask(ExecOp.START, "p4", List.of("pwd"), Map.of(), null, null, null, null);
+    assertEquals(DockerStatus.OK, none.status());
+    assertTrue(Files.readString(sweeps).contains("200000:200000"), "the task user for no request");
+    awaitEnd("p4");
+    assertEquals("/tmp\n", ask(ExecOp.LOG_PAGE, "p4", null, null, null, 0L).text());
+
+    ExecResult own =
+        ask(ExecOp.START, "p5", List.of("pwd"), Map.of(), null, null, "rel-b", null);
+    awaitEnd("p5");
+    assertTrue(
+        ask(ExecOp.LOG_PAGE, "p5", null, null, null, 0L).text().contains("cannot enter /work/rel-b"),
+        "a request's command runs in its directory");
+    assertEquals(DockerStatus.OK, own.status());
+    assertEquals(DockerStatus.OK, ask(ExecOp.CANCEL, "p1", null, null, null, null).status());
+  }
+
+  @Test
+  void aPreparerCommandForARequestThatIsNotBoundIsRefused() throws Exception {
+    preparer();
+    uids.put("rel-same", 1001);
+    for (String key : List.of("rel-missing", "ws-1", "rel-same")) {
+      ExecResult r =
+          ask(ExecOp.START, "u1", List.of("true"), Map.of(), null, null, key, null);
+      assertEquals(DockerStatus.REFUSED, r.status(), key);
+      assertTrue(r.detail().contains("is not bound"), r.detail());
+    }
+  }
+
+  @Test
+  void aSweepOrAStatesReadThatFailsStopsThePreparersStart() throws Exception {
+    preparer();
+    Files.writeString(failSweep, "");
+    ExecResult swept = ask(ExecOp.START, "f1", List.of("true"), Map.of(), null, null, null, null);
+    assertEquals(DockerStatus.FAILED, swept.status());
+    assertTrue(swept.detail().contains("sweep broke"), swept.detail());
+    Files.delete(failSweep);
+    Files.writeString(failStates, "");
+    ExecResult states = ask(ExecOp.START, "f2", List.of("true"), Map.of(), null, null, null, null);
+    assertEquals(DockerStatus.FAILED, states.status());
+    assertTrue(states.detail().contains("states were not read"), states.detail());
+    assertFalse(Files.exists(ed("f1")));
+    assertFalse(Files.exists(ed("f2")));
+  }
+
+  @Test
+  void aLogStartedWithASecretTheRunnerNoLongerHoldsIsWithheld() throws Exception {
+    preparer();
+    start("w1", Map.of("QITS_STEP_TOKEN", "step-token-abcdef"), "sh", "-c", "echo $QITS_STEP_TOKEN");
+    awaitEnd("w1");
+    LeaseExecs restarted =
+        new LeaseExecs(
+            new RunnerDocker(IDENTITY, dir.resolve("docker").toString(), Duration.ofSeconds(20)),
+            new TargetNames(IDENTITY, TARGET),
+            new LeaseContainers(
+                IDENTITY,
+                TARGET,
+                new RunnerDocker(IDENTITY, dir.resolve("docker").toString(), Duration.ofSeconds(20))),
+            id -> Optional.ofNullable(estate.get(id)),
+            key -> Optional.empty(),
+            base);
+    for (Boolean secretEnv : java.util.Arrays.asList(true, null)) {
+      ExecResult withheld =
+          restarted.answer(
+              new Exec(UUID.randomUUID(), ExecOp.LOG_PAGE, L1, "w1", null, null, null, 0L, null,
+                  secretEnv));
+      assertEquals(DockerStatus.REFUSED, withheld.status(), String.valueOf(secretEnv));
+      assertTrue(withheld.detail().contains("withheld"), withheld.detail());
+    }
+    ExecResult plain =
+        restarted.answer(
+            new Exec(UUID.randomUUID(), ExecOp.LOG_PAGE, L1, "w1", null, null, null, 0L, null,
+                false));
+    assertEquals(DockerStatus.OK, plain.status(), "a command without a secret is served");
+    assertEquals(DockerStatus.OK, ask(ExecOp.LOG_PAGE, "w1", null, null, null, 0L, null, true)
+        .status(), "the runner that started it still holds it");
+  }
+
+  @Test
+  void aSecretIsRedactedAcrossPageBoundariesAndFromAnyOffset() {
+    byte[] secret = "page-boundary-secret".getBytes(StandardCharsets.UTF_8);
+    byte[] log = new byte[LeaseExecs.PAGE_BYTES + 100];
+    java.util.Arrays.fill(log, (byte) 'a');
+    int at = LeaseExecs.PAGE_BYTES - 5;
+    System.arraycopy(secret, 0, log, at, secret.length);
+
+    LeaseExecs.Page first = LeaseExecs.cut(log, 0, 0, log.length, List.of(secret));
+    assertTrue(first.text().endsWith("***"), "not cut inside the secret");
+    assertFalse(first.text().contains("page-"));
+    assertEquals(at + secret.length, first.next(), "the page takes the whole secret");
+    assertTrue(first.more());
+
+    int offset = at + 7;
+    int from = offset - (secret.length - 1);
+    LeaseExecs.Page inside =
+        LeaseExecs.cut(
+            java.util.Arrays.copyOfRange(log, from, log.length),
+            offset - from,
+            from,
+            log.length,
+            List.of(secret));
+    assertTrue(inside.text().startsWith("***"), "a page that starts inside a secret hides its tail");
+    assertFalse(inside.text().contains("secret"), inside.text().substring(0, 30));
+
+    byte[] lines = "one\ntwo page-boundary-secret\nthree\n".getBytes(StandardCharsets.UTF_8);
+    LeaseExecs.Page whole = LeaseExecs.cut(lines, 0, 0, lines.length, List.of(secret, new byte[0]));
+    assertEquals("one\ntwo ***\nthree\n", whole.text());
+    assertFalse(whole.more());
+    LeaseExecs.Page past = LeaseExecs.cut(lines, lines.length, 0, lines.length, List.of(secret));
+    assertEquals("", past.text());
+    assertEquals(lines.length, past.next());
+  }
+
+  @Test
+  void aLongLineIsCutBetweenCharactersNeverInsideOne() {
+    byte[] log = new byte[LeaseExecs.PAGE_BYTES + 10];
+    java.util.Arrays.fill(log, (byte) 'a');
+    byte[] umlaut = "ü".getBytes(StandardCharsets.UTF_8);
+    System.arraycopy(umlaut, 0, log, LeaseExecs.PAGE_BYTES - 1, 2);
+    LeaseExecs.Page page = LeaseExecs.cut(log, 0, 0, log.length, List.of());
+    assertEquals(LeaseExecs.PAGE_BYTES - 1, page.next(), "the ü comes whole with the next page");
+    assertTrue(page.more());
+    byte[] tail = java.util.Arrays.copyOfRange(log, (int) page.next(), log.length);
+    assertTrue(
+        LeaseExecs.cut(tail, 0, page.next(), log.length, List.of()).text().startsWith("ü"));
+    byte[] continuation = new byte[LeaseExecs.PAGE_BYTES + 4];
+    java.util.Arrays.fill(continuation, (byte) 0x80);
+    assertEquals(
+        LeaseExecs.PAGE_BYTES,
+        LeaseExecs.cut(continuation, 0, 0, continuation.length, List.of()).next(),
+        "a page of no whole character still moves on");
+  }
+
+  @Test
+  void theEnvironmentGoesOnStdinAsBase64Lines() {
+    Map<String, String> env = new LinkedHashMap<>();
+    env.put("A", "x y");
+    env.put("B", "");
+    assertEquals("A=eCB5\nB=\n", LeaseExecs.stdinOf(env));
+    assertEquals("1001", LeaseExecs.numericUser(" 1001:1001 "));
+    assertEquals("1001", LeaseExecs.numericUser("1001"));
+    assertNull(LeaseExecs.numericUser(null));
   }
 
   @Test
@@ -175,7 +412,7 @@ class LeaseExecsTest {
     start("e2", Map.of(), "sh", "-c", "echo " + SECRET + "; i=0; while [ $i -lt 40000 ]; do"
         + " echo line-$i; i=$((i+1)); done");
     awaitEnd("e2");
-    long size = Files.size(base.resolve("e2/log"));
+    long size = Files.size(ed("e2").resolve("log"));
     assertTrue(size > LeaseExecs.PAGE_BYTES, "more than one page: " + size);
 
     ExecResult first = ask(ExecOp.LOG_PAGE, "e2", null, null, null, null);
@@ -193,7 +430,7 @@ class LeaseExecsTest {
   @Test
   void aCancelEndsTheCommandAndEveryProcessItStarted() throws Exception {
     start("e3", Map.of(), "sh", "-c", "sleep 60 & sleep 60; echo never");
-    awaitTrue(() -> Files.exists(base.resolve("e3/pid")));
+    awaitTrue(() -> Files.exists(ed("e3").resolve("pid")));
     assertEquals(ExecState.RUNNING, state("e3").state());
 
     ExecResult cancelled = ask(ExecOp.CANCEL, "e3", null, null, null, null);
@@ -201,9 +438,9 @@ class LeaseExecsTest {
     assertEquals(
         List.of(new ExecReport("e3", ExecState.CANCELLED, null, null, "cancelled")),
         cancelled.execs());
-    String pid = Files.readString(base.resolve("e3/pid")).strip();
+    String pid = Files.readString(ed("e3").resolve("pid")).strip();
     awaitTrue(() -> !Files.exists(Path.of("/proc/" + pid)));
-    assertFalse(Files.readString(base.resolve("e3/log")).contains("never"));
+    assertFalse(Files.readString(ed("e3").resolve("log")).contains("never"));
 
     ExecResult again = ask(ExecOp.CANCEL, "e3", null, null, null, null);
     assertEquals(ExecState.CANCELLED, again.execs().getFirst().state(), "idempotent");
@@ -231,25 +468,20 @@ class LeaseExecsTest {
   }
 
   @Test
-  void theDefaultWorkdirIsTheWorkspaceOrThePreparersWork() throws Exception {
+  void theDefaultWorkdirOfARequestsContainerIsTheWorkspace() throws Exception {
     ask(ExecOp.START, "e7", List.of("pwd"), Map.of(), null, null);
     awaitEnd("e7");
     String seven = ask(ExecOp.LOG_PAGE, "e7", null, null, null, 0L).text();
     assertTrue(
         seven.equals("/workspace\n") || seven.contains("cannot enter /workspace\n"),
         "it ran in /workspace, or said it could not: " + seven);
-    estate.put(L1, release(L1, SystemRunnerProtocol.ROLE_PREPARER));
-    ask(ExecOp.START, "e8", List.of("true"), Map.of(), null, null);
-    awaitEnd("e8");
-    assertTrue(
-        ask(ExecOp.LOG_PAGE, "e8", null, null, null, 0L).text().contains("cannot enter /work\n"));
   }
 
   @Test
   void aShellThatDiedWithoutAnExitRecordIsFailed() throws Exception {
     start("e9", Map.of(), "sleep", "60");
-    awaitTrue(() -> Files.exists(base.resolve("e9/pid")));
-    String pid = Files.readString(base.resolve("e9/pid")).strip();
+    awaitTrue(() -> Files.exists(ed("e9").resolve("pid")));
+    String pid = Files.readString(ed("e9").resolve("pid")).strip();
     new ProcessBuilder("kill", "-KILL", "--", "-" + pid).start().waitFor();
     new ProcessBuilder("kill", "-KILL", pid).start().waitFor();
     ExecReport failed = awaitEnd("e9");
@@ -336,11 +568,14 @@ class LeaseExecsTest {
             new TargetNames(IDENTITY, TARGET),
             new LeaseContainers(IDENTITY, TARGET, runner),
             id -> Optional.ofNullable(estate.get(id)),
-            base.toString());
+            key -> Optional.empty(),
+            base);
     for (ExecOp op : ExecOp.values()) {
       ExecResult r =
           broken.answer(
-              new Exec(UUID.randomUUID(), op, L1, "e1", List.of("true"), Map.of(), null, 0L));
+              new Exec(
+                  UUID.randomUUID(), op, L1, "e1", List.of("true"), Map.of(), null, 0L, null,
+                  false));
       assertEquals(DockerStatus.FAILED, r.status(), op + ": " + r);
       assertTrue(r.detail().contains("exec broke"), r.detail());
     }
@@ -348,7 +583,7 @@ class LeaseExecsTest {
 
   @Test
   void anUnreadableLogSizeIsAFailedAnswer() throws Exception {
-    Files.createDirectories(base.resolve("bad"));
+    Files.createDirectories(ed("bad"));
     Path docker = dir.resolve("docker3");
     Files.writeString(
         docker,
@@ -356,7 +591,8 @@ class LeaseExecsTest {
         #!/bin/sh
         case "$1" in
           inspect) cat "%s"; exit 0 ;;
-          exec) echo "not a number"; exit 0 ;;
+          exec) case "$*" in *"for d in"*) echo "bad 1000 RUNNING" ;; *) echo "not a number" ;; esac
+            exit 0 ;;
         esac
         """
             .formatted(inspect));
@@ -368,9 +604,12 @@ class LeaseExecsTest {
             new TargetNames(IDENTITY, TARGET),
             new LeaseContainers(IDENTITY, TARGET, runner),
             id -> Optional.ofNullable(estate.get(id)),
-            base.toString());
+            key -> Optional.empty(),
+            base);
     ExecResult r =
-        odd.answer(new Exec(UUID.randomUUID(), ExecOp.LOG_PAGE, L1, "bad", null, null, null, 0L));
+        odd.answer(
+            new Exec(
+                UUID.randomUUID(), ExecOp.LOG_PAGE, L1, "bad", null, null, null, 0L, null, false));
     assertEquals(DockerStatus.FAILED, r.status());
   }
 
@@ -378,17 +617,18 @@ class LeaseExecsTest {
   void theStatesAreReadLineByLineAndAnOomKillIsAnExitWith137AndARisenCount() {
     List<ExecReport> reports =
         LeaseExecs.parseStates(
-            "b EXITED 137 2 3\n"
-                + "a EXITED 137 2 2\n"
-                + "c EXITED x y z\n"
-                + "d CANCELLED\n"
-                + "e FAILED\n"
-                + "f RUNNING\n"
-                + "g LOST\n"
-                + "../h RUNNING\n"
-                + "lonely\n"
+            "b 1 EXITED 137 2 3\n"
+                + "a 1 EXITED 137 2 2\n"
+                + "c 1 EXITED x y z\n"
+                + "d 1 CANCELLED\n"
+                + "e 1 FAILED\n"
+                + "f 1 RUNNING\n"
+                + "g 1 LOST\n"
+                + "../h 1 RUNNING\n"
+                + "j x RUNNING\n"
+                + "lonely 1\n"
                 + "\n"
-                + "i EXITED\n");
+                + "i 1 EXITED\n");
     assertEquals(
         List.of(
             new ExecReport("a", ExecState.EXITED, 137, false, null),
@@ -417,6 +657,7 @@ class LeaseExecsTest {
     env.put("PASSWORD", null);
     assertEquals(List.of("long-enough-token"), LeaseExecs.secretsOf(env));
 
+    preparer();
     start("e13", Map.of("QITS_TOKEN", "long-enough-token"), "true");
     assertEquals(1, execs.held());
     execs.retain(Set.of(L1));
@@ -435,7 +676,8 @@ class LeaseExecsTest {
             id -> {
               throw new IllegalStateException("estate unreadable");
             },
-            base.toString());
+            key -> Optional.empty(),
+            base);
     ExecResult r = throwing.answer(new Exec(UUID.randomUUID(), ExecOp.STATES, L1, null, null,
         null, null, null));
     assertEquals(DockerStatus.FAILED, r.status());

@@ -12,6 +12,7 @@ import eu.wohlben.qits.systemrunner.protocol.Adopt;
 import eu.wohlben.qits.systemrunner.protocol.DesiredState;
 import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
 import eu.wohlben.qits.systemrunner.protocol.LeaseSpec;
+import eu.wohlben.qits.systemrunner.protocol.SlotType;
 import eu.wohlben.qits.systemrunner.protocol.LeaseState;
 import eu.wohlben.qits.systemrunner.protocol.Limits;
 import eu.wohlben.qits.systemrunner.protocol.SlotImages;
@@ -411,6 +412,20 @@ final class LeaseLauncher {
         && entry.workVolume().startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX);
   }
 
+  /**
+   * The user a RELEASE request's lease runs as (qits-3601): its bound work volume's request user;
+   * empty for any other lease, and for a plain work volume.
+   */
+  private Optional<Integer> requestUid(LeaseEntry entry, SlotPolicy policy) {
+    if (entry.slotType() != SlotType.RELEASE
+        || policy.preparer()
+        || entry.adopt() != null
+        || entry.workVolume() == null) {
+      return Optional.empty();
+    }
+    return releaseWork.uidOf(entry.workVolume());
+  }
+
   /** Stop and remove the lease's container, if there is one: the lease is over. */
   Outcome end(String leaseId, RunnerSession session) {
     String name;
@@ -523,6 +538,24 @@ final class LeaseLauncher {
               leaseId,
               "docker could not create the volume " + workVolume + ": " + brief(work.detail()));
         }
+      }
+    }
+    // qits-3601: a request's lease on a bound work volume runs as the request's own user, the
+    // owner of its directory, whatever user its spec names (ReleaseWork)
+    Optional<Integer> requestUid = requestUid(entry, policy);
+    if (requestUid.isPresent()) {
+      int uid = requestUid.get();
+      try {
+        container =
+            policy.containerSpec(
+                name,
+                new LeaseSpec(spec.image(), spec.env(), Integer.toString(uid), spec.limits()),
+                volumes.mounts(workVolume),
+                build,
+                leaseNetwork.name(),
+                nodeArtifacts.apply(policy.nodeArtifacts));
+      } catch (IllegalArgumentException | IllegalStateException refused) {
+        return failed(leaseId, "the lease spec was refused: " + refused.getMessage());
       }
     }
     if (plane != null) {

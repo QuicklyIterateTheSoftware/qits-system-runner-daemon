@@ -238,10 +238,18 @@ class SystemRunnerCodecTest {
             + "\",\"op\":\"START\",\"leaseId\":\""
             + L1
             + "\",\"execId\":\"e1\",\"argv\":[\"make\"],\"env\":{\"QITS_TOKEN\":\"s3cr3t\"},"
-            + "\"workdir\":\"/w\",\"offset\":null}",
+            + "\"workdir\":\"/w\",\"offset\":null,\"workVolume\":null,\"secretEnv\":null}",
         start);
     assertFalse(start.toString().contains("s3cr3t"), start::toString);
     assertTrue(start.toString().contains("QITS_TOKEN"), start::toString);
+    Exec forRequest =
+        new Exec(R1, ExecOp.LOG_PAGE, L1, "e1", null, null, null, 4L, "rel-a", false);
+    assertEquals(forRequest, CODEC.decode(CODEC.encode(forRequest)));
+    assertTrue(forRequest.toString().contains("workKey=rel-a"), forRequest::toString);
+    assertEquals(
+        null,
+        new Exec(R1, ExecOp.START, L1, "e1", List.of("x"), null, null, null, " ", null).workKey(),
+        "a blank work key is none");
   }
 
   @Test

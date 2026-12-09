@@ -30,11 +30,21 @@ import org.jboss.logging.Logger;
  * preparer would show it every volume on the host. A bound volume works on every Docker version,
  * needs nothing new of the driver, and leaves a request's container spec as it was.
  *
+ * <p><b>Each request has its own user</b> (the security review of qits-3601). The preparer serves
+ * every request, and a request's own lease runs repository code that can plant a symlink in its
+ * directory pointing at another request's. So no request directory is shared by two users: the
+ * helper that makes {@code <work key>/} gives it a user id of its own, from {@link
+ * #REQUEST_UID_BASE} up and never used twice on the target, owner of the directory with mode
+ * 0700. {@code /work} itself is root's, 0711: nobody lists it. The request's lease runs as that
+ * user ({@link LeaseLauncher}), and so does every preparer command for that request ({@link
+ * LeaseExecs}). Leases drop every capability, so a link into another request's directory ends in
+ * "permission denied": the kernel enforces the boundary, not the scripts that follow links. The id
+ * is a label of the bound volume, {@link #UID_LABEL_SUFFIX}.
+ *
  * <p><b>Made by two short helpers</b> from the runner's own image, root and {@code --rm}: one makes
- * the directory (refusing a symlink there) and keeps {@code /work} itself root's and 0755, so the
- * preparer cannot put a symlink in a request's place; the second mounts the bound volume once,
- * which makes it, labelled as any work volume. A purge removes the volume as before, then the
- * directory with a third helper.
+ * the directory (refusing a symlink there) and answers its user; the second mounts the bound
+ * volume once, which makes it, labelled as any work volume and with that user. A purge removes the
+ * volume as before, then the directory with a third helper.
  *
  * <p>Only while the estate has a preparer: without one a work volume is a plain volume, as before.
  * A plain one made earlier stays plain and is not seen by the preparer.
@@ -49,19 +59,61 @@ final class ReleaseWork {
   /** Where a helper mounts the release work volume. */
   static final String ROOT = SystemRunnerProtocol.PREPARER_WORK_DIR;
 
-  /** {@code sh -c MKDIR sh <key>}: the request's directory, never through a symlink. */
+  /**
+   * The user of a preparer command for no request (qits-3601): it owns no request directory, so it
+   * sees none.
+   */
+  static final int TASK_UID = 200000;
+
+  /** The first user id a request directory is given; each later one the next. */
+  static final int REQUEST_UID_BASE = 200001;
+
+  /** The label suffix that holds a bound work volume's user id. */
+  static final String UID_LABEL_SUFFIX = "release-uid";
+
+  /** The start of the format that reads it; the format comes last, after the volume's name. */
+  static final String UID_FORMAT_PREFIX = "{{index .Labels \"";
+
+  /**
+   * {@code sh -c MKDIR sh <key>}: the request's directory, never through a symlink, owned by its
+   * own user with mode 0700; prints that user. A new directory takes the next id of {@code
+   * /work/.next-uid}, under a lock directory, and never one a directory holds: an id is never used
+   * twice, so a process left behind by a purged request can never reach a later one. A directory
+   * owned by an id below {@link #REQUEST_UID_BASE} is refused: it was made before this rule.
+   */
   static final String MKDIR =
-      "set -e\n"
-          + "chown 0:0 "
-          + ROOT
-          + "\nchmod 0755 "
-          + ROOT
-          + "\nd="
-          + ROOT
-          + "/$1\n"
-          + "if [ -L \"$d\" ]; then echo \"$d is a symlink\" >&2; exit 1; fi\n"
-          + "mkdir -p \"$d\"\n"
-          + "chmod 0777 \"$d\"\n";
+      """
+      set -e
+      r=%1$s
+      chown 0:0 "$r"
+      chmod 0711 "$r"
+      d=$r/$1
+      if [ -L "$d" ]; then echo "$d is a symlink" >&2; exit 1; fi
+      if [ -d "$d" ]; then
+        u=$(stat -c %%u "$d")
+        if [ "$u" -lt %2$d ]; then echo "$d is owned by $u, not a request user" >&2; exit 1; fi
+      else
+        i=0
+        until mkdir "$r/.lock" 2>/dev/null; do
+          i=$((i+1))
+          if [ "$i" -ge 30 ]; then rmdir "$r/.lock" 2>/dev/null || true; i=0; fi
+          sleep 1
+        done
+        trap 'rmdir "$r/.lock" 2>/dev/null' EXIT
+        u=$(cat "$r/.next-uid" 2>/dev/null || echo %2$d)
+        case "$u" in ''|*[!0-9]*) u=%2$d ;; esac
+        [ "$u" -ge %2$d ] || u=%2$d
+        for o in $(stat -c %%u "$r"/*/ 2>/dev/null); do
+          [ "$o" -ge "$u" ] && u=$((o+1))
+        done
+        mkdir "$d"
+        echo $((u+1)) > "$r/.next-uid"
+      fi
+      chown -h "$u:$u" "$d"
+      chmod 0700 "$d"
+      echo "$u"
+      """
+          .formatted(ROOT, REQUEST_UID_BASE);
 
   /** {@code sh -c REMOVE sh <key>}: the request's directory, gone. */
   static final String REMOVE = "rm -rf -- \"" + ROOT + "/$1\"\n";
@@ -143,8 +195,14 @@ final class ReleaseWork {
           "could not make the release work directory " + workKey + ": "
               + LeaseLauncher.brief(made.detail()));
     }
+    Integer uid = uid(made.stdout());
+    if (uid == null) {
+      return Optional.of(
+          "the release work directory " + workKey + " has no request user: " + made.stdout());
+    }
     RunnerDocker.Result bound =
-        docker.run(bindArgv(image.get(), name, mountpoint + "/" + workKey, workKey), deadline);
+        docker.run(
+            bindArgv(image.get(), name, mountpoint + "/" + workKey, workKey, uid), deadline);
     if (!bound.ok()) {
       return Optional.of(
           "docker could not create the volume " + name + ": " + LeaseLauncher.brief(bound.detail()));
@@ -179,6 +237,42 @@ final class ReleaseWork {
     }
   }
 
+  /**
+   * The request user of {@code workKey}'s work volume: its {@link #UID_LABEL_SUFFIX} label. Empty
+   * for a plain volume, one that is not there, or a label that is not an id of {@link
+   * #REQUEST_UID_BASE} or more; never throws.
+   */
+  Optional<Integer> uidOf(String workKey) {
+    try {
+      RunnerDocker.Result read =
+          docker.run(
+              List.of(
+                  docker.binary(),
+                  "volume",
+                  "inspect",
+                  volumes.work(workKey),
+                  "--format",
+                  UID_FORMAT_PREFIX + identity.driverNamespace() + UID_LABEL_SUFFIX + "\"}}"));
+      return read.ok() ? Optional.ofNullable(uid(read.stdout())) : Optional.empty();
+    } catch (RuntimeException e) {
+      return Optional.empty();
+    }
+  }
+
+  /** The last line of {@code text} as a request user id; null when it is none. */
+  static Integer uid(String text) {
+    if (text == null || text.isBlank()) {
+      return null;
+    }
+    String[] lines = text.strip().split("\n");
+    try {
+      int uid = Integer.parseInt(lines[lines.length - 1].strip());
+      return uid >= REQUEST_UID_BASE ? uid : null;
+    } catch (NumberFormatException e) {
+      return null;
+    }
+  }
+
   /** The helper that makes the directory: root, the release work volume at {@link #ROOT}. */
   List<String> mkdirArgv(String image, String workKey) {
     return HostRunArgv.render(
@@ -206,7 +300,7 @@ final class ReleaseWork {
    * names with its driver options when it does not exist, labelled as {@link
    * TargetVolumes#ensureWork} labels one.
    */
-  List<String> bindArgv(String image, String name, String device, String workKey) {
+  List<String> bindArgv(String image, String name, String device, String workKey, int uid) {
     String mount =
         "type=volume,source="
             + name
@@ -221,7 +315,12 @@ final class ReleaseWork {
             + identity.driverNamespace()
             + TargetVolumes.WORK_KEY_LABEL_SUFFIX
             + "="
-            + workKey;
+            + workKey
+            + ",volume-label="
+            + identity.driverNamespace()
+            + UID_LABEL_SUFFIX
+            + "="
+            + uid;
     return HostRunArgv.render(
         docker.binary(), helper(image).mount(mount).entrypoint("/bin/true").build());
   }

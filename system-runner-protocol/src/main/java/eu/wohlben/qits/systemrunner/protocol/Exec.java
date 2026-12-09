@@ -21,6 +21,13 @@ import java.util.UUID;
  *     by {@link #toString()}
  * @param workdir {@link ExecOp#START}: where it runs; null for {@code /workspace}
  * @param offset {@link ExecOp#LOG_PAGE}: the byte offset to read the log from; else null
+ * @param workKey {@link ExecOp#START} in a preparer: the request the command works for, {@code
+ *     rel-<request>}. It runs as that request's own user, in {@code /work/<work key>}. Null: a
+ *     command for no request, which runs as the preparer's task user and sees no request. Ignored
+ *     in any other lease
+ * @param secretEnv {@link ExecOp#LOG_PAGE}: whether the command was started with a variable that
+ *     {@link SecretKeys} names secret. A runner that no longer holds that command's values (it
+ *     restarted) then withholds the log rather than serve it unredacted. Null counts as true
  */
 public record Exec(
     UUID requestId,
@@ -30,8 +37,23 @@ public record Exec(
     List<String> argv,
     Map<String, String> env,
     String workdir,
-    Long offset)
+    Long offset,
+    String workKey,
+    Boolean secretEnv)
     implements SystemRunnerMessage {
+
+  /** An exec for no request, whose log is read as one that may hold a secret. */
+  public Exec(
+      UUID requestId,
+      ExecOp op,
+      String leaseId,
+      String execId,
+      List<String> argv,
+      Map<String, String> env,
+      String workdir,
+      Long offset) {
+    this(requestId, op, leaseId, execId, argv, env, workdir, offset, null, null);
+  }
 
   public Exec {
     if (requestId == null) {
@@ -51,6 +73,9 @@ public record Exec(
     }
     if (offset != null && offset < 0) {
       throw new IllegalArgumentException("an exec log offset is negative: " + offset);
+    }
+    if (workKey != null && workKey.isBlank()) {
+      workKey = null;
     }
     argv = argv == null ? null : List.copyOf(argv);
     env = env == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(env));
@@ -75,6 +100,10 @@ public record Exec(
         + workdir
         + ", offset="
         + offset
+        + ", workKey="
+        + workKey
+        + ", secretEnv="
+        + secretEnv
         + "]";
   }
 }

@@ -72,6 +72,7 @@ class ReleaseWorkTest {
     assertFalse(work.active());
     work.active(true);
     assertTrue(work.active());
+    docker.answerFor("run-rm", KEY, 0, "200001\n", "");
 
     assertEquals(Optional.empty(), work.ensure(driver, KEY, DEADLINE));
 
@@ -96,7 +97,8 @@ class ReleaseWorkTest {
             + "/"
             + KEY
             + ",volume-label=qits.system.runner=r1,volume-label=qits.system.runner.work-key="
-            + KEY,
+            + KEY
+            + ",volume-label=qits.system.runner.release-uid=200001",
         mount);
     assertEquals("/bin/true", bind.get(bind.indexOf("--entrypoint") + 1));
   }
@@ -131,10 +133,34 @@ class ReleaseWorkTest {
         "the directory helper's own words");
 
     // the directory helper ends with the key, the bind helper with the image
-    docker.answerFor("run-rm", KEY, 0, "", "");
+    docker.answerFor("run-rm", KEY, 0, "1000\n", "");
+    assertTrue(
+        work.ensure(driver, KEY, DEADLINE).orElseThrow().contains("has no request user"),
+        "a directory not owned by a request user is never bound");
+    docker.answerFor("run-rm", KEY, 0, "200001\n", "");
     docker.answerFor("run-rm", SELF_IMAGE, 1, "", "invalid mount config");
     Optional<String> bound = work.ensure(driver, KEY, DEADLINE);
     assertTrue(bound.orElseThrow().contains("invalid mount config"), bound::toString);
+  }
+
+  @Test
+  void aRequestsUserIsItsBoundVolumesLabel() throws Exception {
+    String format = "{{index .Labels \"qits.system.runner.release-uid\"}}";
+    docker.answerFor("volume-inspect", format, 0, "200007\n", "");
+    assertEquals(Optional.of(200007), work.uidOf(KEY));
+    docker.answerFor("volume-inspect", format, 0, "\n", "");
+    assertEquals(Optional.empty(), work.uidOf(KEY), "a plain volume has none");
+    docker.answerFor("volume-inspect", format, 1, "", "Error: No such volume");
+    assertEquals(Optional.empty(), work.uidOf(KEY));
+    assertEquals(Optional.empty(), work.uidOf("Not_A_Key"), "never throws");
+    List<String> read = docker.calls("volume").getFirst();
+    assertEquals(List.of("volume", "inspect", WORK, "--format", format), read);
+
+    assertEquals(200001, ReleaseWork.uid("noise\n200001\n"));
+    assertEquals(null, ReleaseWork.uid("200000"), "the task user is no request's");
+    assertEquals(null, ReleaseWork.uid("x"));
+    assertEquals(null, ReleaseWork.uid(" "));
+    assertEquals(null, ReleaseWork.uid(null));
   }
 
   @Test

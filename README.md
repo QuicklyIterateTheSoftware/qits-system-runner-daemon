@@ -396,18 +396,32 @@ lease per step.
 
 - **Held open**: a RELEASE spec without `QITS_RELEASE_STEP` runs `SlotPolicy.HOLD_WRAPPER` (`cd
   /workspace; exec tail -f /dev/null`).
-- **Commands** (`exec` frame, `LeaseExecs`): `START` runs `docker exec <lease> sh -c …` once. It
-  exports the command's own environment, makes `/tmp/qits-exec/<execId>/` (0700), and starts the
-  command in the background as its own process group (`setsid`, else `set -m`). The command's shell
-  writes stdout and stderr to `log`, then `<exit code> <oom kills>` to `exit`. The environment's
-  values are in the `docker exec` argv for that one call only; the long-lived shell's command line
-  holds none, nothing writes them to a file, and the runner keeps the secret ones in memory only to
-  redact the log, until the lease ends. `STATES` reads every command's state from its files
-  (EXITED, CANCELLED, RUNNING, FAILED — a shell that died without an exit record). OOM killed is exit
-  137 while the lease's `memory.events` `oom_kill` rose. `LOG_PAGE` answers at most 256 KiB from a
-  byte offset, whole lines, redacted, with the next offset and whether more is there. `CANCEL` sends
-  TERM to the process group, waits 10 s, then KILL. Only into a RUNNING RELEASE lease of the
-  estate, named by its lease id.
+- **Commands** (`exec` frame, `LeaseExecs`): `START` runs `docker exec -i [-u <user>] <lease> sh
+  -c …` once. The command's environment comes on **stdin**, one `KEY=<base64 value>` line each: never
+  in an argv (the host's process list) and never in a file. The script exports it, makes
+  `/tmp/qits-exec.<execId>/` (0711; `log` 0600, the state files 0644) and starts the command in the
+  background as its own process group (`setsid`, else `set -m`). The command's shell writes stdout
+  and stderr to `log`, then `<exit code> <oom kills>` to `exit`. The runner keeps the secret values
+  in memory only to redact the log, until the lease ends. `STATES` reads every command's state and
+  user from its files (EXITED, CANCELLED, RUNNING, FAILED — a shell that died without an exit
+  record). OOM killed is exit 137 while the lease's `memory.events` `oom_kill` rose. `LOG_PAGE`
+  answers at most 256 KiB from a byte offset, whole lines, with the next offset and whether more is
+  there. `CANCEL` sends TERM to the process group, waits 10 s, then KILL. `LOG_PAGE` and `CANCEL`
+  run as the command's own user. Only into a RUNNING RELEASE lease of the estate, named by its
+  lease id.
+- **Who a command runs as**: every lease drops every capability, so a user id is a hard wall
+  between processes. In a request's own lease a command runs as the container's user, and a
+  `START` with a variable `SecretKeys` names secret is refused: repository code runs there, so it
+  never gets a secret. In the preparer a command for a request (the frame's `workVolume`, `rel-…`)
+  runs as that request's own user in `/work/<work key>`; one for no request as the task user
+  200000 in `/tmp`. One command at a time per user; before each, `SWEEP` kills every process left
+  under that user, so nothing an earlier command left (a git hook) reads the next one's
+  environment.
+- **Redaction fails closed**: a page is read with the longest secret's length before and after it
+  (in base64, so its bytes are exact), every secret found is replaced with `***`, and a page never
+  ends inside one, so a secret split across pages, or a cursor inside one, never shows any of it.
+  A `LOG_PAGE` whose `secretEnv` is true or absent, for a command this runner did not start (it
+  restarted), is refused: the values to hide are gone.
 - **Memory in place**: an entry's `memory` (docker's size format) replaces the spec's limit at
   create, and on a running container the runner applies it with `docker update --memory <m>
   --memory-swap <2m>` when docker reports another limit. It is not in the spec hash, so nothing is
@@ -418,20 +432,25 @@ lease per step.
   `PREPARER_WRAPPER`: its `QITS_RELEASE_STEP` in `/work`, or held open for commands.
 - **Bound request volumes** (`ReleaseWork`): while the estate has a running preparer, a request's
   work volume is made as a local volume bound to `<release work>/<work key>` (`type=none,o=bind`).
-  Two root helpers from the runner's own image make it: one makes the directory (0777, never through
-  a symlink) and keeps `/work` root's and 0755, so the preparer cannot swap a request's directory
-  for a link; the next mounts the bound volume once, which creates it, labelled. A request's lease
-  still mounts it at `/workspace` and the kernel shows it its own directory alone. A purge removes
-  the volume, then the directory with a third helper. Without a preparer, work volumes are plain as
+  Two root helpers from the runner's own image make it. The first makes the directory, never
+  through a symlink, and gives it a **user of its own**: the next id of `/work/.next-uid` from
+  200001, never used twice, owner of the directory with mode 0700; `/work` itself is root's, 0711,
+  so nobody lists it. The second mounts the bound volume once, which creates it, labelled with the
+  work key and `qits.system.runner.release-uid`. A request's lease mounts it at `/workspace`, sees
+  its own directory alone, and runs as that user whatever its spec names. A purge removes the
+  volume, then the directory with a third helper. Without a preparer, work volumes are plain as
   before; a plain one made earlier stays plain and the preparer does not see it. Why this and not a
   volume subpath: subpath needs Docker 26 on every target and is not in the driver; mounting
   docker's volume directory into the preparer would show it every volume on the host.
 
-Limits: the preparer must not follow symlinks between request directories (a request's code can
-plant one in its own directory). Processes of one container run as one user and can read each
-other's environment, so a command with a token should not run beside repository code in the same
-lease. A runner restart forgets the secrets it held, so a log page read after it is not redacted of
-a command's own environment (the lease's own secrets still are).
+Isolation, tested against a real docker (`ReleaseIsolationDockerTest`, where docker and `alpine:3`
+are present): a link a request's repository plants to another request's directory, or to `/work`,
+ends in "permission denied" for the preparer's command of that request, and so do the other
+request's log and its command's environment. The kernel holds the line, not the scripts. Rules for
+the preparer's scripts all the same: never run git with a secret in a checkout with its hooks and
+config live (`-c core.hooksPath=/dev/null`, no `core.fsmonitor`, no `core.sshCommand` from the
+repository); a hook runs as the request's user and sees that command's environment. Values end
+with no newline: a value's trailing newlines are dropped.
 - **No image builds**: a RELEASE lease has no build plane and no `BUILDKIT_HOST`.
 - **No caches**: the request's volume holds its dependencies; nothing of the node's is shared.
 - **Dependencies through the node mirror** (qits-3377): a step gets no token, and the platform's
@@ -967,7 +986,8 @@ operator gave release memory, and an operator does that only on a runner that ru
 
 qits-3601 adds, with no capability bump: a lease entry's `memory` and `role` and a lease report's
 `memoryLimitBytes`, each left out while null; and the `exec`/`exec-result` frames (`op`
-`START|STATES|LOG_PAGE|CANCEL`, exec `state` `RUNNING|EXITED|FAILED|CANCELLED`). A runner before it
+`START|STATES|LOG_PAGE|CANCEL`, exec `state` `RUNNING|EXITED|FAILED|CANCELLED`; an `exec` names the
+request it works for as `workVolume` and, on `LOG_PAGE`, `secretEnv`). A runner before it
 drops an `exec` frame unanswered and ignores the new fields: a resize is not applied, and a RELEASE
 lease without a step script — the preparer too — is FAILED. So release the runner first.
 

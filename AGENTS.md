@@ -121,15 +121,21 @@ change to that table, reviewed as one, with the test cell beside it.
   the owner reads the log with `LOG_PAGE` and then ends the lease.
 - **A RELEASE lease without a step script is held open** (qits-3601): `HOLD_WRAPPER`, and the owner
   runs each step in it with the `exec` frame (`LeaseExecs`). The commands' files live in the
-  container's `/tmp/qits-exec/<execId>/`; their environment is never written there or logged, and is
-  kept in memory only to redact the log. The scripts are tested for real (`LeaseExecsTest`), and by
-  hand on busybox and bash: busybox needs `setsid`, its `set -m` does nothing without a terminal.
+  container's `/tmp/qits-exec.<execId>/`. Their environment comes on stdin, never in an argv or a
+  file, and is kept in memory only to redact the log; a log whose secrets are gone (a runner
+  restart) is withheld, never served raw. A request's container takes no secret. In the preparer a
+  command runs as its request's own user, one at a time, after `SWEEP`. The scripts are tested for
+  real (`LeaseExecsTest`, `ReleaseIsolationDockerTest`), and by hand on busybox and bash: busybox
+  needs `setsid`, its `set -m` does nothing without a terminal. Never add an option that puts a
+  value on a command line, and never run `SWEEP` as the container's own user.
 - **An entry's `memory` is applied in place** (qits-3601): `docker update --memory --memory-swap
   2×`, never a recreate; the inventory reports `memoryLimitBytes` from `HostConfig.Memory`.
 - **The preparer** (qits-3601): a RELEASE entry with `role: PREPARER` runs under `SlotPolicy.PREPARER`
   — the target's release work volume whole at `/work`, restart unless-stopped. While the estate has
   one, each `rel-` work volume is made bound to its directory in that volume (`ReleaseWork`), so the
-  preparer sees every request and a request's lease only its own.
+  preparer sees every request and a request's lease only its own. Each directory has a user of its
+  own (0700, ids from 200001, never reused); the request's lease and the preparer's commands for it
+  run as that user. That user id, not any script, is the wall between requests.
 - **CI and RELEASE both read artifacts through the node mirror** (qits-3377): one cell,
   `SlotPolicy.NodeArtifacts`, says which types put the node's artifacts values (and
   `QITS_NODE_GOPROXY`) in the lease's environment and from which networks they must be reached —
