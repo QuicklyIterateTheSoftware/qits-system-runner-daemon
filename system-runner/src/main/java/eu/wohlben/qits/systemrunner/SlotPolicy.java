@@ -31,6 +31,7 @@ import java.util.Set;
  *   /run/qits-node    never                           node-git volume          node-git volume       node-git volume       never
  *   artifacts (§)     the node's in the spec env      artifacts.env there      artifacts.env there   artifacts.env there   the node's in the spec env
  *   node git (¶)      never                           gitconfig there          gitconfig there       gitconfig there       QITS_NODE_GIT_URL
+ *   mirror objects (‡) never                          never                    never                 never                 the entry's repository's, ro
  *   networks          bridge + the build network      the lease network        the lease network     the lease network     the lease network
  *                     + qits-private (*)              + qits-private (*)       + qits-private (*)    + qits-private (*)    + qits-private (*)
  *   BUILDKIT_HOST     injected                        never                    never                 never                 never
@@ -46,7 +47,8 @@ import java.util.Set;
  *
  *   PREPARER (qits-3601): a RELEASE lease with role PREPARER. RELEASE in every cell but these: the
  *   target's release work volume whole at /work instead of a request's at /workspace, restart
- *   unless-stopped, and PREPARER_WRAPPER as its command.
+ *   unless-stopped, PREPARER_WRAPPER as its command, and the node git mirror's whole state volume
+ *   read-only at /qits-node-git (‡).
  *
  *   (*) where the node's daemon has qits-private, qits-dns's VIP the first resolver
  *   (+) qits-dns's VIP first with (*); else 100.96.0.1 first where the node tunnel's DNS answers
@@ -63,6 +65,14 @@ import java.util.Set;
  *       QITS_NODE_GIT_URL=http://<gateway>:47380/git/}, and none otherwise. Its checkout fetches
  *       from there first, with no credential, then the rest from the githost. A spec's own is
  *       dropped. CI never gets it: it has its own git cache
+ *
+ *   (‡) qits-3545: {@link #nodeGitObjects}. While the node mirror's git option is on, a RELEASE
+ *       lease whose entry names a repository gets that repository's object store from the mirror's
+ *       state volume, read-only, at /qits-node-git/<projectId>/<name>.git/objects, and its path in
+ *       QITS_NODE_GIT_OBJECTS — only when the mirror holds it and docker is 26 or newer (a volume
+ *       subpath). The preparer gets the whole state volume read-only at /qits-node-git and
+ *       QITS_NODE_GIT_MIRROR, so a path below it is the same in both. Decided at create, never
+ *       hashed ({@link NodeGitObjectsView})
  *
  *   CI and RELEASE side by side (qits-3377). Both: the node's artifacts values and QITS_NODE_GOPROXY
  *   in the environment, cap-drop ALL, no-new-privileges, --init, no restart, no credential volume.
@@ -506,6 +516,32 @@ enum SlotPolicy {
     return this == PREPARER;
   }
 
+  /**
+   * What of the node git mirror's state volume a lease under this policy sees, read-only, at
+   * {@link SystemRunnerProtocol#NODE_GIT_DIR} (qits-3545). Decided at create and never part of the
+   * spec hash or mounts label: a lease keeps what it was created with.
+   */
+  enum NodeGitObjects {
+    /** Nothing of it. */
+    NONE,
+    /**
+     * The object store of the entry's {@code repository} alone, when the mirror holds it: a
+     * request's own RELEASE lease, which runs repository code.
+     */
+    REPOSITORY,
+    /** The whole volume: the preparer, which runs the platform's code for every request. */
+    WHOLE
+  }
+
+  /** This policy's {@link NodeGitObjects} cell: RELEASE one repository, PREPARER the whole mirror. */
+  NodeGitObjects nodeGitObjects() {
+    return switch (this) {
+      case RELEASE -> NodeGitObjects.REPOSITORY;
+      case PREPARER -> NodeGitObjects.WHOLE;
+      default -> NodeGitObjects.NONE;
+    };
+  }
+
   /** The policy of {@code type}. */
   static SlotPolicy of(SlotType type) {
     return switch (type) {
@@ -619,6 +655,27 @@ enum SlotPolicy {
       Build build,
       String leaseNetwork,
       Map<String, String> nodeArtifacts) {
+    return containerSpec(name, spec, mounts, build, leaseNetwork, nodeArtifacts, Map.of());
+  }
+
+  /**
+   * {@link #containerSpec(String, LeaseSpec, Mounts, Build, String, Map)}, with the variables that
+   * name what the lease sees of the node git mirror (qits-3545, {@link NodeGitObjectsView}) added
+   * last. On a type whose {@link #nodeGitObjects} is not {@code NONE}, a spec's own {@link
+   * SystemRunnerProtocol#NODE_GIT_OBJECTS} and {@link SystemRunnerProtocol#NODE_GIT_MIRROR} are
+   * dropped: only the runner says where the mirror is. The views themselves are not a spec
+   * component; the launcher passes them to the create beside it.
+   *
+   * @param nodeGitEnv the runner's variables for the mirror's objects; empty adds none
+   */
+  ContainerSpec containerSpec(
+      String name,
+      LeaseSpec spec,
+      Mounts mounts,
+      Build build,
+      String leaseNetwork,
+      Map<String, String> nodeArtifacts,
+      Map<String, String> nodeGitEnv) {
     if (!enabled) {
       throw new IllegalStateException(SystemRunnerProtocol.CI_NOT_ENABLED);
     }
@@ -650,6 +707,11 @@ enum SlotPolicy {
                       || NodeMirrorPlane.NODE_GIT_URL.equals(key))) {
                 return;
               }
+              if (nodeGitObjects() != NodeGitObjects.NONE
+                  && (SystemRunnerProtocol.NODE_GIT_OBJECTS.equals(key)
+                      || SystemRunnerProtocol.NODE_GIT_MIRROR.equals(key))) {
+                return;
+              }
               b.env(
                   key,
                   nodeValues && nodeArtifacts.containsKey(key) ? nodeArtifacts.get(key) : value);
@@ -661,6 +723,15 @@ enum SlotPolicy {
       // qits-3377: not a spec key replaced but one the runner adds, only while the git routing is
       // written; NodeMirrorPlane#artifactsFor puts it in RELEASE's values alone.
       b.env(NodeMirrorPlane.NODE_GIT_URL, nodeArtifacts.get(NodeMirrorPlane.NODE_GIT_URL));
+    }
+    if (nodeGitObjects() != NodeGitObjects.NONE) {
+      // qits-3545: only the runner's, in a fixed order
+      for (String key :
+          List.of(SystemRunnerProtocol.NODE_GIT_OBJECTS, SystemRunnerProtocol.NODE_GIT_MIRROR)) {
+        if (nodeGitEnv.containsKey(key)) {
+          b.env(key, nodeGitEnv.get(key));
+        }
+      }
     }
     if (credentialHome) {
       b.env(CLAUDE_CONFIG_DIR, CLAUDE_CONFIG_DIR_VALUE);

@@ -543,6 +543,48 @@ class NodeMirrorPlaneTest {
     assertEquals(RESET_1, plane.applied());
   }
 
+  /**
+   * qits-3545: a release lease or the preparer reads the state volume read-only. The reset waits
+   * for them and leaves the mirror and its routing alone meanwhile, rather than removing the mirror
+   * at every look only to find the volume still in use.
+   */
+  @Test
+  void aGitResetWaitsWhileAReleaseContainerMountsTheStateVolumeAndTouchesNothingMeanwhile()
+      throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written());
+    docker.answerFor("ps", "{{.Names}}", 0, MIRROR + "\nqits-system-runner-lease-l1-r1\n", "");
+    int before = docker.calls().size();
+
+    plane.converge(ON, RESET_1);
+
+    List<List<String>> calls = docker.calls().subList(before, docker.calls().size());
+    assertTrue(
+        calls.stream().anyMatch(c -> c.contains("volume=" + STATE)), calls::toString);
+    assertTrue(calls.stream().noneMatch(c -> c.contains("rm")), calls::toString);
+    assertTrue(docker.volumes().containsKey(STATE));
+    assertEquals(ROUTING, plane.written(), "the mirror keeps serving while the reset waits");
+    assertEquals(NodeMirrorResets.NONE, plane.applied());
+
+    docker.answerFor("ps", "{{.Names}}", 0, MIRROR + "\n", "");
+    plane.converge(ON, RESET_1);
+    assertEquals(RESET_1, plane.applied(), "the mirror's own mount never holds it back");
+  }
+
+  @Test
+  void aGitResetWaitsWhileDockerCannotSayWhoMountsTheStateVolume() throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    mirrorAbsent();
+    docker.answerFor("ps", "{{.Names}}", 1, "", "Cannot connect to the Docker daemon");
+
+    plane.converge(NodeMirror.OFF, RESET_1);
+
+    assertTrue(docker.volumes().containsKey(STATE));
+    assertEquals(NodeMirrorResets.NONE, plane.applied());
+  }
+
   @Test
   void aForeignContainerUnderTheNameRefusesTheResetAndIsLeftAlone() throws Exception {
     docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));

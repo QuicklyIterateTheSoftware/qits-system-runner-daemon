@@ -37,6 +37,7 @@ import eu.wohlben.qits.systemrunner.protocol.HealthCheck;
 import eu.wohlben.qits.systemrunner.protocol.HealthChecked;
 import eu.wohlben.qits.systemrunner.protocol.Inventory;
 import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
+import eu.wohlben.qits.systemrunner.protocol.LeaseRepository;
 import eu.wohlben.qits.systemrunner.protocol.LeaseReport;
 import eu.wohlben.qits.systemrunner.protocol.LeaseSpec;
 import eu.wohlben.qits.systemrunner.protocol.LeaseState;
@@ -1029,6 +1030,136 @@ class EstateReconcileTest {
     assertTrue(docker.volumes().containsKey(work(RR)));
     host.send(new Estate(List.of(), List.of(work(RR)), List.of(), List.of()));
     awaitTrue(() -> !docker.volumes().containsKey(work(RR)));
+  }
+
+  // ---- the node git mirror's objects (qits-3545) ------------------------------------------------
+
+  private static final String MIRROR_STATE = "qits-system-runner-mirror-state-r1";
+  private static final LeaseRepository REPOSITORY = new LeaseRepository("p-1", "qits-ci-service");
+  private static final String OBJECTS = "/qits-node-git/p-1/qits-ci-service.git/objects";
+
+  /** An Ack with the node mirror's git option on, then {@code leases}; docker {@code version}. */
+  private void gitMirrorOnThen(String version, LeaseEntry... leases) throws Exception {
+    NodeMirror on =
+        NodeMirror.on(
+            REGISTRY + "qits-mirror-node:2026.1202.1",
+            "node-mirror-client",
+            "s3cr3t",
+            "https://idp.qits.example.eu/idp/token",
+            "https://githost.qits.example.eu/git",
+            "https://events.qits.example.eu",
+            "https://projects.qits.example.eu");
+    SystemRunnerAck withMirror =
+        new SystemRunnerAck(ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), on);
+    docker.answerFor(
+        "inspect", "qits-system-runner-mirror-r1", 1, "", "Error: No such object: mirror");
+    docker.answerFor("network-inspect", LEASE_NET, 0, "172.30.0.1 \n", "");
+    docker.answerFor("volume-inspect", MIRROR_STATE, 0, MIRROR_STATE + "\n", "");
+    docker.answer("version", 0, version + "\n", "");
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, withMirror.extensions()));
+            h.send(new Estate(List.of(leases), List.of()));
+          }
+        };
+  }
+
+  private static LeaseEntry releaseOf(String leaseId, LeaseRepository repository, String role) {
+    Map<String, String> env = env();
+    env.put(SystemRunnerProtocol.NODE_GIT_OBJECTS, "/somewhere/else");
+    env.put(SystemRunnerProtocol.NODE_GIT_MIRROR, "/somewhere/else");
+    return new LeaseEntry(
+        leaseId,
+        SlotType.RELEASE,
+        DesiredState.RUNNING,
+        new LeaseSpec(RELEASE_IMAGE, env, "1001", new Limits("1g", null, null, null, null)),
+        H1,
+        role == null ? RR : null,
+        null,
+        0,
+        null,
+        role,
+        repository);
+  }
+
+  private static List<String> mountsOf(List<String> run) {
+    List<String> mounts = new ArrayList<>();
+    for (int i = 0; i + 1 < run.size(); i++) {
+      if (run.get(i).equals("--mount")) {
+        mounts.add(run.get(i + 1));
+      }
+    }
+    return mounts;
+  }
+
+  @Test
+  void aReleaseLeaseNamingARepositoryTheMirrorHoldsReadsItsObjectsReadOnlyAndUnhashed()
+      throws Exception {
+    gitMirrorOnThen("26.1.5+dfsg1", releaseOf(L1, REPOSITORY, null));
+    start();
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    List<String> run = runOf(lease(L1));
+    assertEquals(
+        List.of(
+            "type=volume,source=" + MIRROR_STATE + ",target=" + OBJECTS
+                + ",readonly,volume-subpath=p-1/qits-ci-service.git/objects"),
+        mountsOf(run));
+    assertTrue(run.contains("QITS_NODE_GIT_OBJECTS=" + OBJECTS), run::toString);
+    assertFalse(run.contains("QITS_NODE_GIT_OBJECTS=/somewhere/else"), "the spec's own is dropped");
+    assertTrue(run.stream().noneMatch(e -> e.startsWith("QITS_NODE_GIT_MIRROR=")), run::toString);
+    assertTrue(
+        run.contains("qits.system.runner.mounts=" + releaseMounts(work(RR))),
+        "never in the mounts hash: a running lease is not recreated when the mirror comes or goes");
+    assertTrue(
+        has(
+            docker.calls(),
+            List.of(
+                "exec",
+                "qits-system-runner-mirror-r1",
+                "test",
+                "-d",
+                "/var/lib/qits-mirror-node/p-1/qits-ci-service.git/objects")),
+        docker.calls()::toString);
+  }
+
+  @Test
+  void onADockerOlderThan26AReleaseLeaseRunsWithoutTheMirrorsObjects() throws Exception {
+    gitMirrorOnThen("25.0.3", releaseOf(L1, REPOSITORY, null));
+    start();
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    List<String> run = runOf(lease(L1));
+    assertEquals(List.of(), mountsOf(run));
+    assertTrue(run.stream().noneMatch(e -> e.startsWith("QITS_NODE_GIT_OBJECTS=")), run::toString);
+  }
+
+  @Test
+  void thePreparerReadsTheWholeMirrorReadOnlyWhereARequestsObjectsAreBelowIt() throws Exception {
+    gitMirrorOnThen("26.1.5", releaseOf(L1, null, SystemRunnerProtocol.ROLE_PREPARER));
+    start();
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    List<String> run = runOf(lease(L1));
+    assertEquals(
+        List.of("type=volume,source=" + MIRROR_STATE + ",target=/qits-node-git,readonly"),
+        mountsOf(run));
+    assertTrue(run.contains("QITS_NODE_GIT_MIRROR=/qits-node-git"), run::toString);
+    assertTrue(run.stream().noneMatch(e -> e.startsWith("QITS_NODE_GIT_OBJECTS=")), run::toString);
+  }
+
+  @Test
+  void withTheGitMirrorOffNoReleaseContainerSeesIt() throws Exception {
+    estateThenAck(releaseOf(L1, REPOSITORY, null));
+    docker.answer("version", 0, "29.7.2\n", "");
+    start();
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    List<String> run = runOf(lease(L1));
+    assertEquals(List.of(), mountsOf(run));
+    assertTrue(run.stream().noneMatch(e -> e.startsWith("QITS_NODE_GIT_")), run::toString);
+    assertTrue(docker.calls("exec").isEmpty(), docker.calls()::toString);
   }
 
   // ---- commands, memory in place and the preparer (qits-3601) ---------------------------------

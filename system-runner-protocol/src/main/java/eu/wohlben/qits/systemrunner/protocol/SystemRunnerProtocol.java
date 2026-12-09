@@ -83,6 +83,26 @@ public final class SystemRunnerProtocol {
   /** Where the preparer sees every request's work directory, as {@code <this>/<work key>}. */
   public static final String PREPARER_WORK_DIR = "/work";
 
+  /**
+   * Where a release container sees the node git mirror (qits-3545), read-only. The preparer mounts
+   * the mirror's whole state volume here; a request's lease that names a {@link LeaseRepository}
+   * mounts only that repository's object store, at the same place below it: {@link
+   * LeaseRepository#objectsPath()}.
+   */
+  public static final String NODE_GIT_DIR = "/qits-node-git";
+
+  /**
+   * The variable a request's lease finds its repository's mirrored object store in (qits-3545):
+   * {@link LeaseRepository#objectsPath()}, set only when the runner mounted it.
+   */
+  public static final String NODE_GIT_OBJECTS = "QITS_NODE_GIT_OBJECTS";
+
+  /**
+   * The variable the preparer finds the whole mirror in (qits-3545): {@link #NODE_GIT_DIR}, set
+   * only when the runner mounted it.
+   */
+  public static final String NODE_GIT_MIRROR = "QITS_NODE_GIT_MIRROR";
+
   /** At most this many commands run at once in one lease ({@link Exec}, qits-3601). */
   public static final int MAX_RUNNING_EXECS = 4;
 
@@ -189,6 +209,9 @@ public final class SystemRunnerProtocol {
     public static final String GENERATION = "generation";
     // a lease entry, qits-3601: each left out when null (MEMORY is the spec's key below)
     public static final String ROLE = "role";
+    // a lease entry, qits-3545: left out when null; {projectId, name}
+    public static final String REPOSITORY = "repository";
+    public static final String PROJECT_ID = "projectId";
     // adopt
     public static final String CONTAINER = "container";
     public static final String VOLUME = "volume";

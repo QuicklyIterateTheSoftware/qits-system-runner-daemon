@@ -901,6 +901,10 @@ final class NodeMirrorPlane {
     if (seen.presence() == BuildPlane.Presence.FOREIGN) {
       return Optional.of("a container named " + container + " is not this runner's node mirror");
     }
+    Optional<String> held = heldBy(volume);
+    if (held.isPresent()) {
+      return held;
+    }
     Optional<String> routed = unroute();
     if (routed.isPresent()) {
       return routed;
@@ -913,6 +917,28 @@ final class NodeMirrorPlane {
       return Optional.of(volume + " could not be removed: " + gone.detail());
     }
     return Optional.empty();
+  }
+
+  /**
+   * Why {@code volume} cannot go yet: the containers other than the mirror that mount it, else
+   * empty (qits-3545). A release lease and the preparer read the git mirror's state volume
+   * read-only, and docker refuses to remove a volume a container mounts; asked first, so a reset
+   * that has to wait leaves the mirror and its routing alone rather than removing them at every
+   * look. The reset goes on once they are gone: a request's lease when it ends, the preparer when
+   * the target stops offering release memory.
+   */
+  private Optional<String> heldBy(String volume) {
+    RunnerDocker.Result users =
+        docker.run(
+            DockerArgv.ps(docker.binary(), true, List.of("volume=" + volume), "{{.Names}}"));
+    if (!users.ok()) {
+      return Optional.of("docker did not say which containers mount " + volume + ": " + users.detail());
+    }
+    List<String> others =
+        users.stdout().lines().map(String::strip).filter(n -> !n.isEmpty() && !n.equals(container)).toList();
+    return others.isEmpty()
+        ? Optional.empty()
+        : Optional.of(volume + " is mounted by " + String.join(", ", others) + "; it waits for them");
   }
 
   /**

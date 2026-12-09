@@ -361,6 +361,80 @@ class SystemRunnerCodecTest {
   }
 
   @Test
+  void aLeaseEntrysRepositoryIsSpelledAfterTheRoleAndLeftOutWhenNull() {
+    LeaseRepository repository = new LeaseRepository("p-1", "qits-ci-service");
+    LeaseEntry entry =
+        new LeaseEntry(
+            L1,
+            SlotType.RELEASE,
+            DesiredState.RUNNING,
+            new LeaseSpec(DESK_IMAGE, Map.of(), "1001", Limits.NONE),
+            "h",
+            "rel-r1",
+            null,
+            0,
+            null,
+            null,
+            repository);
+    Estate estate = new Estate(List.of(entry), List.of());
+    assertEquals(estate, CODEC.decode(CODEC.encode(estate)));
+    Map<?, ?> wire = (Map<?, ?>) ((List<?>) CODEC.encode(estate).get("leases")).getFirst();
+    assertEquals(
+        List.of(
+            "leaseId", "slotType", "desired", "spec", "specHash", "workVolume", "adopt",
+            "repository"),
+        List.copyOf(wire.keySet()));
+    assertEquals(Map.of("projectId", "p-1", "name", "qits-ci-service"), wire.get("repository"));
+    assertEquals("p-1/qits-ci-service.git/objects", repository.objectsSubpath());
+    assertEquals("/qits-node-git/p-1/qits-ci-service.git/objects", repository.objectsPath());
+
+    LeaseEntry plain =
+        new LeaseEntry(L2, SlotType.RELEASE, DesiredState.ENDED, null, null, null, null, 0, null, null);
+    assertNull(plain.repository());
+    Map<?, ?> plainWire =
+        (Map<?, ?>)
+            ((List<?>) CODEC.encode(new Estate(List.of(plain), List.of())).get("leases")).getFirst();
+    assertFalse(plainWire.containsKey("repository"));
+  }
+
+  @Test
+  void aRepositoryThisVersionCannotReadIsReadAsNoneAndTheEstateStands() {
+    for (Object unreadable :
+        List.of(
+            "p-1/qits",
+            Map.of("projectId", "..", "name", "qits"),
+            Map.of("projectId", "p-1", "name", "qits.git"),
+            Map.of("projectId", "p-1", "name", "a/b"),
+            Map.of("projectId", "p-1"),
+            Map.of("projectId", 7, "name", "qits"))) {
+      Map<String, Object> wire = new java.util.LinkedHashMap<>(CODEC.encode(
+          new Estate(
+              List.of(
+                  new LeaseEntry(
+                      L1, SlotType.RELEASE, DesiredState.ENDED, null, null, null, null, 0, null,
+                      null)),
+              List.of())));
+      @SuppressWarnings("unchecked")
+      Map<String, Object> lease =
+          new java.util.LinkedHashMap<>((Map<String, Object>) ((List<?>) wire.get("leases")).getFirst());
+      lease.put("repository", unreadable);
+      wire.put("leases", List.of(lease));
+      Estate decoded = (Estate) CODEC.decode(wire);
+      assertNull(decoded.leases().getFirst().repository(), unreadable::toString);
+    }
+  }
+
+  @Test
+  void aRepositoryIsRefusedUnlessBothSegmentsArePlain() {
+    for (String bad : java.util.Arrays.asList(null, "", ".", "..", ".hidden", "a/b", "a b")) {
+      assertThrows(IllegalArgumentException.class, () -> new LeaseRepository(bad, "qits"), bad);
+      assertThrows(IllegalArgumentException.class, () -> new LeaseRepository("p-1", bad), bad);
+    }
+    assertThrows(IllegalArgumentException.class, () -> new LeaseRepository("p-1", "qits.git"));
+    assertEquals("qits.v2", new LeaseRepository("p-1", "qits.v2").name());
+  }
+
+  @Test
   void aLeaseReportsMemoryLimitIsSpelledLastAndLeftOutWhenNull() {
     LeaseReport report =
         new LeaseReport(

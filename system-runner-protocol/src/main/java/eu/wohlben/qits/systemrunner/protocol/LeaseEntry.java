@@ -27,6 +27,11 @@ package eu.wohlben.qits.systemrunner.protocol;
  * @param role what the lease is for beyond its slot type, or null for an ordinary lease
  *     (qits-3601). {@link SystemRunnerProtocol#ROLE_PREPARER} is a target's standing release
  *     preparer. Left out of the wire when null; a runner that does not know a role ignores it
+ * @param repository the repository a RELEASE lease is for, or null (qits-3545). qits-system sends
+ *     one only on a RELEASE lease, and only of the lease's own project. The runner then mounts that
+ *     repository's object store from the node git mirror read-only at {@link
+ *     LeaseRepository#objectsPath()} when the mirror holds it. Not part of the spec hash, like
+ *     {@code memory}. Left out of the wire when null; a runner that does not know it ignores it
  */
 public record LeaseEntry(
     String leaseId,
@@ -38,7 +43,8 @@ public record LeaseEntry(
     Adopt adopt,
     long generation,
     String memory,
-    String role) {
+    String role,
+    LeaseRepository repository) {
 
   public LeaseEntry {
     if (leaseId == null || leaseId.isBlank()) {
@@ -63,6 +69,21 @@ public record LeaseEntry(
     }
     memory = memory == null || memory.isBlank() ? null : memory;
     role = role == null || role.isBlank() ? null : role;
+  }
+
+  /** An entry without a repository: the shape before qits-3545. */
+  public LeaseEntry(
+      String leaseId,
+      SlotType slotType,
+      DesiredState desired,
+      LeaseSpec spec,
+      String specHash,
+      String workVolume,
+      Adopt adopt,
+      long generation,
+      String memory,
+      String role) {
+    this(leaseId, slotType, desired, spec, specHash, workVolume, adopt, generation, memory, role, null);
   }
 
   /** An entry without a memory override or a role: the shape before qits-3601. */

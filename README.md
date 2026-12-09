@@ -177,6 +177,7 @@ fixed in the runner (`SlotPolicy`, every cell asserted by `SlotPolicyTest`):
 | artifacts addresses | the node mirror's in place of the spec's, reached from `bridge` and the build network (see "The artifacts routing") | the spec's; the lease reads `/run/qits-node/artifacts.env` itself | as WORKSPACE | as WORKSPACE | the node mirror's in place of the spec's, reached from the lease network (qits-3377) |
 | `QITS_NODE_GOPROXY` | the runner's, with the node's `GOPROXY`; a spec's own dropped | the spec's | as WORKSPACE | as WORKSPACE | as CI |
 | `QITS_NODE_GIT_URL` | never; a spec's own dropped | the spec's; the lease reads `/run/qits-node/gitconfig` itself | as WORKSPACE | as WORKSPACE | `http://<gateway>:47380/git/` while the git routing is written, else none; a spec's own dropped (qits-3377) |
+| `/qits-node-git` (qits-3545) | never | never | never | never | the entry's repository's objects, read-only, while the mirror holds it; the preparer the whole git mirror (see "The mirror's objects, borrowed") |
 | `BUILDKIT_HOST` | injected | never | never | never | never |
 | command | the image's | the image's | the image's | the image's | the step script, once (see "Release steps") |
 | cap-drop ALL, no-new-privileges | yes, yes | no, no | no, no | no, no | yes, yes |
@@ -461,6 +462,30 @@ environment is readable by other processes of the same user in that container; t
   gets `QITS_NODE_GIT_URL=http://<gateway>:47380/git/`; otherwise none. The release checkout
   fetches most objects from there without a credential, then the rest from githost with its step
   token. The mirror is read-only and unauthenticated, so the address carries no secret.
+- **The mirror's objects, borrowed** (qits-3545): a lease entry may name the repository it is for,
+  `repository: {projectId, name}`. qits-system sends one only on a RELEASE lease and only of the
+  lease's own project. The node git mirror keeps each repository as a bare mirror at
+  `<projectId>/<name>.git` in its state volume (`qits-system-runner-mirror-state-<id8>`). The runner
+  then mounts, read-only, with no write path to the mirror:
+
+  | lease | what | where | variable |
+  |---|---|---|---|
+  | a request's own (names a repository) | `<projectId>/<name>.git/objects` alone, by `volume-subpath` | `/qits-node-git/<projectId>/<name>.git/objects` | `QITS_NODE_GIT_OBJECTS` |
+  | the preparer | the whole state volume | `/qits-node-git` | `QITS_NODE_GIT_MIRROR` |
+
+  So one path, `/qits-node-git/<projectId>/<name>.git/objects`, names the objects in both
+  containers: the line to write into the request's own `objects/info/alternates`. A request's lease
+  gets its mount only when the `Ack`'s git option is on, docker is 26 or newer (`volume-subpath`
+  needs Engine 26.0), and the mirror holds the repository (`docker exec <mirror> test -d …`); the
+  preparer while git is on and the state volume exists. Otherwise nothing, and the variable is
+  absent: the checkout then fetches everything, as before. Decided at the create and never hashed,
+  so a running lease keeps what it was created with: a request whose lease was made before the
+  mirror held its repository has no mount even though the preparer sees it. A step must check that
+  the alternates path exists in the container it runs in, and copy what it needs into its own store
+  when it does not (the mirror's reset removes the volume; a `git fetch --prune` can drop objects).
+  A spec's own `QITS_NODE_GIT_OBJECTS` and `QITS_NODE_GIT_MIRROR` are dropped. A git reset waits,
+  touching nothing, while any container but the mirror mounts the state volume: a request's lease
+  until it ends, the preparer until the target stops offering release memory.
 
 ### Legacy adoption
 
@@ -986,6 +1011,11 @@ qits-3601 adds, with no capability bump: a lease entry's `memory` and `role` and
 request it works for as `workVolume` and, on `LOG_PAGE`, `secretEnv`). A runner before it
 drops an `exec` frame unanswered and ignores the new fields: a resize is not applied, and a RELEASE
 lease without a step script — the preparer too — is FAILED. So release the runner first.
+
+qits-3545 adds, with no capability bump: a lease entry's `repository` (`{projectId, name}`), left out
+while null and read as none when this version cannot read it (an estate never fails on it). A runner
+before it ignores the field, and the lease runs without the mirror's objects. So release the runner
+first, then pin qits-system to its protocol.
 
 ## Layout
 

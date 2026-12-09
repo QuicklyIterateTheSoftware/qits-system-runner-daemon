@@ -5,6 +5,7 @@ import eu.wohlben.qits.containers.driver.docker.DockerArgv;
 import eu.wohlben.qits.containers.driver.spec.ContainerSpec;
 import eu.wohlben.qits.containers.driver.spec.LabelNamespace;
 import eu.wohlben.qits.containers.driver.spec.LifecyclePolicy;
+import eu.wohlben.qits.containers.driver.spec.VolumeView;
 import eu.wohlben.qits.runner.toolkit.RunnerDocker;
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
 import eu.wohlben.qits.runner.toolkit.RunnerSession;
@@ -144,6 +145,7 @@ final class LeaseLauncher {
   private final Supplier<String> probeImage;
   private final Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts;
   private final ReleaseWork releaseWork;
+  private final NodeGitObjectsView nodeGit;
 
   /**
    * @param leaseNetwork the network WORKSPACE, DESK and AGENT leases run on (qits-2269)
@@ -156,6 +158,8 @@ final class LeaseLauncher {
    *     itself
    * @param releaseWork the target's release work (qits-3601): the preparer's volume, and the
    *     request volumes bound into it while the estate has a preparer
+   * @param nodeGit what of the node git mirror a release container sees (qits-3545), decided at
+   *     each create; null gives none
    */
   LeaseLauncher(
       RunnerIdentity identity,
@@ -171,8 +175,10 @@ final class LeaseLauncher {
       ClaudeFirstRun firstRun,
       Supplier<String> probeImage,
       Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts,
-      ReleaseWork releaseWork) {
+      ReleaseWork releaseWork,
+      NodeGitObjectsView nodeGit) {
     this.releaseWork = releaseWork;
+    this.nodeGit = nodeGit;
     this.identity = identity;
     this.docker = docker;
     this.names = names;
@@ -486,6 +492,9 @@ final class LeaseLauncher {
               spec.user(),
               new Limits(entry.memory(), null, l.pidsLimit(), l.cpus(), l.oomScoreAdj()));
     }
+    // qits-3545: decided here, never hashed, so a running lease keeps what it was created with
+    NodeGitObjectsView.Seen mirrorObjects =
+        nodeGit == null ? NodeGitObjectsView.Seen.NONE : nodeGit.of(policy, entry);
     ContainerSpec container;
     try {
       container =
@@ -497,7 +506,8 @@ final class LeaseLauncher {
                   : volumes.mounts(workVolume),
               build,
               leaseNetwork.name(),
-              nodeArtifacts.apply(policy.nodeArtifacts));
+              nodeArtifacts.apply(policy.nodeArtifacts),
+              mirrorObjects.env());
     } catch (IllegalArgumentException | IllegalStateException refused) {
       return failed(leaseId, "the lease spec was refused: " + refused.getMessage());
     }
@@ -580,7 +590,8 @@ final class LeaseLauncher {
     }
     ContainerSpec run = nodeTunnel.apply(platform.spec(), name);
     boolean onOverlay = run.extraNetworks().contains(PlatformDns.NETWORK);
-    Optional<String> notUp = launch(run, name, labels, policy.lifecycle(), plane, driver, deadline);
+    Optional<String> notUp =
+        launch(run, name, labels, policy.lifecycle(), mirrorObjects.views(), plane, driver, deadline);
     if (notUp.isPresent()) {
       return failed(leaseId, notUp.get());
     }
@@ -618,6 +629,7 @@ final class LeaseLauncher {
       String name,
       Map<String, String> labels,
       LifecyclePolicy lifecycle,
+      List<VolumeView> views,
       BuildPlane plane,
       ContainersDriver driver,
       Duration deadline) {
@@ -630,7 +642,9 @@ final class LeaseLauncher {
               name,
               run,
               labels,
-              lifecycle);
+              lifecycle,
+              "",
+              views);
     } catch (RuntimeException refused) {
       return Optional.of("docker could not run " + name + ": " + refused.getMessage());
     }

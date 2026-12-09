@@ -145,6 +145,14 @@ change to that table, reviewed as one, with the test cell beside it.
   carries `QITS_NODE_GIT_URL` while the git routing is written (`NodeMirrorPlane.leaseGit`), so the
   release checkout fetches from the node mirror first. `SlotPolicyGoldenTest` holds the create argv
   of CI, WORKSPACE, DESK and AGENT byte for byte, and RELEASE's in a file of its own.
+- **A release container borrows the node git mirror's objects, read-only** (qits-3545,
+  `NodeGitObjectsView`, `SlotPolicy.nodeGitObjects`): a RELEASE entry's `repository` gets
+  `<projectId>/<name>.git/objects` of the mirror's state volume by `volume-subpath` at
+  `/qits-node-git/<projectId>/<name>.git/objects` (`QITS_NODE_GIT_OBJECTS`), only with git on,
+  docker 26+ and the repository in the mirror; the preparer gets the whole volume at
+  `/qits-node-git` (`QITS_NODE_GIT_MIRROR`). Views go beside the spec to `DockerArgv.create`, never
+  into the spec hash or mounts label. Nothing ever writes to the mirror. A git reset waits while any
+  other container mounts the state volume (`NodeMirrorPlane.heldBy`).
 - **The user is the spec's and never root** (`0`, `root`, with or without a group).
 - **The image must start with `Ack.slotImages.<type>`**; RELEASE's prefix is a directory, so the
   next character must be `/`, `:` or `@`.

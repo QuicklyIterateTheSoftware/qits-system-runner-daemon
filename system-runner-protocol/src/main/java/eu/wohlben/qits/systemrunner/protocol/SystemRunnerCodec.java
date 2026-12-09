@@ -49,7 +49,9 @@ import java.util.UUID;
  * builderConcurrentBuilds} (qits-2568) after that, and its {@code memoryAvailableBytes}, {@code
  * swapTotalBytes}, {@code swapFreeBytes} and {@code memoryPressureFullAvg300} (qits-2844) last.
  * qits-3601 added three more of that kind: a lease entry's {@code memory} and {@code role}, and a
- * lease report's {@code memoryLimitBytes}, each left out when null. The {@code exec} and {@code
+ * lease report's {@code memoryLimitBytes}, each left out when null. qits-3545 added a lease
+ * entry's {@code repository} ({@code {projectId, name}}) after {@code role}, left out when null; one
+ * this version cannot read is read as none. The {@code exec} and {@code
  * exec-result} frames are refused without a uuid {@code requestId}, an {@code op}, {@code status}
  * or exec {@code state} this version knows, or a lease; an exec's {@code execs} absent is none.
  * {@code healthCheck} and {@code healthChecked} are {@link HealthWire}'s, every runner kind's.
@@ -310,6 +312,12 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
     }
     putPresent(map, Field.MEMORY, e.memory());
     putPresent(map, Field.ROLE, e.role());
+    if (e.repository() != null) {
+      Map<String, Object> repository = new LinkedHashMap<>();
+      repository.put(Field.PROJECT_ID, e.repository().projectId());
+      repository.put(Field.NAME, e.repository().name());
+      map.put(Field.REPOSITORY, repository);
+    }
     return map;
   }
 
@@ -346,7 +354,30 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         adopt,
         generation == null ? 0 : generation,
         WireMaps.str(map, Field.MEMORY),
-        WireMaps.str(map, Field.ROLE));
+        WireMaps.str(map, Field.ROLE),
+        repository(map));
+  }
+
+  /**
+   * A lease entry's {@code repository} (qits-3545): absent is none, and so is one this version
+   * cannot read. The lease then runs without the mirror's objects, as before; it never makes the
+   * whole estate malformed.
+   */
+  private static LeaseRepository repository(Map<String, Object> map) {
+    Object value = map.get(Field.REPOSITORY);
+    if (!(value instanceof Map<?, ?> repository)) {
+      return null;
+    }
+    Object projectId = repository.get(Field.PROJECT_ID);
+    Object name = repository.get(Field.NAME);
+    if (!(projectId instanceof String p) || !(name instanceof String n)) {
+      return null;
+    }
+    try {
+      return new LeaseRepository(p, n);
+    } catch (IllegalArgumentException unreadable) {
+      return null;
+    }
   }
 
   /** An exec result's {@code execs}: absent is none. */
