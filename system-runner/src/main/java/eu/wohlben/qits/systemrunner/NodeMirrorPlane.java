@@ -906,7 +906,7 @@ final class NodeMirrorPlane {
       return held;
     }
     Optional<String> routed = unroute();
-    if (routed.isPresent()) {
+    if (routed.isPresent() && !stopped(seen, routed.get())) {
       return routed;
     }
     if (seen.presence() == BuildPlane.Presence.PRESENT && !remove()) {
@@ -972,6 +972,30 @@ final class NodeMirrorPlane {
     return Optional.empty();
   }
 
+  /**
+   * Whether {@code seen} is a mirror that does not run, so it may go although its routing could not
+   * be sent back ({@code why}). The routing waits only to keep a lease off a mirror that is about to
+   * go away; a stopped one serves nothing already, and the new one comes up at the same address.
+   * Without this a routing write that kept failing held a stopped mirror forever: on qits-laptop a
+   * replace began, the runner that stopped the old mirror was retired before it removed it, and its
+   * successor could not write the routing on a node whose disk was full, so every git fetch and
+   * module download met a closed port (qits-3545).
+   */
+  private boolean stopped(Mirror seen, String why) {
+    if (seen.presence() != BuildPlane.Presence.PRESENT
+        || "running".equals(seen.status())
+        || "restarting".equals(seen.status())) {
+      return false;
+    }
+    LOG.warnf(
+        "system-runner goes on without sending its routing back: its node mirror %s is %s and"
+            + " serves nothing (%s)",
+        container,
+        seen.status(),
+        why);
+    return true;
+  }
+
   /** {@code resets} written to {@link #resetsFile} whole: a temp file moved over it. */
   private Optional<String> record(NodeMirrorResets resets) {
     String text = new JsonObject(resets.toWire()).encode() + "\n";
@@ -1009,7 +1033,7 @@ final class NodeMirrorPlane {
       if (seen.presence() == BuildPlane.Presence.PRESENT) {
         LOG.infof("system-runner removes its node mirror %s: the option is off", container);
         Optional<String> routed = unroute();
-        if (routed.isPresent()) {
+        if (routed.isPresent() && !stopped(seen, routed.get())) {
           LOG.warnf("system-runner keeps its node mirror until its routing is gone: %s", routed.get());
           return;
         }
@@ -1077,7 +1101,7 @@ final class NodeMirrorPlane {
             seen.stamp(),
             built.stamp());
         Optional<String> routed = unroute();
-        if (routed.isPresent()) {
+        if (routed.isPresent() && !stopped(seen, routed.get())) {
           LOG.warnf("system-runner keeps its node mirror until its routing is gone: %s", routed.get());
           return;
         }

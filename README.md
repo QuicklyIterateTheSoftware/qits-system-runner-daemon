@@ -998,6 +998,11 @@ value moves the stamp and replaces the mirror like any other environment change,
 first. qits-system builds it with the fourteen-argument constructor, `goModulePrefix` last; the
 thirteen-argument one stays and sends none.
 
+The routing is emptied before a mirror is replaced, turned off or reset only while that mirror
+runs (qits-3545). A mirror that is stopped serves nothing, so when the routing cannot be written
+(seen on a node whose disk was full) the runner logs it and replaces or removes the stopped mirror
+anyway; the new one comes up at the same address. A running mirror still waits for its routing.
+
 qits-3372 adds, with no capability bump (a peer branches on nothing): `RELEASE` to `slotType`;
 `slotImages.release`, left out while null, so an `Ack` without it is spelled as before and refuses
 every RELEASE lease; the `estate`'s `workVolumes`, always written after `warmImages` and absent read
