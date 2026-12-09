@@ -119,6 +119,7 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         map.put(Field.OFFSET, m.offset());
         map.put(Field.WORK_VOLUME, m.workKey());
         map.put(Field.SECRET_ENV, m.secretEnv());
+        map.put(Field.EXEC_IDS, m.execIds().isEmpty() ? null : new ArrayList<>(m.execIds()));
       }
       case Inventory m -> {
         map.put(Field.TYPE, Type.INVENTORY);
@@ -246,7 +247,8 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
               WireMaps.str(map, Field.WORKDIR),
               longValue(map, Field.OFFSET),
               WireMaps.str(map, Field.WORK_VOLUME),
-              bool(map, Field.SECRET_ENV));
+              bool(map, Field.SECRET_ENV),
+              map.get(Field.EXEC_IDS) == null ? null : WireMaps.stringList(map, Field.EXEC_IDS));
       case Type.EXEC_RESULT ->
           new ExecResult(
               uuid(map, Field.REQUEST_ID),

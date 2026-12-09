@@ -58,7 +58,12 @@ import org.jboss.logging.Logger;
  *       git hook for one, outlives it to read the next command's environment.
  * </ul>
  *
- * <p><b>States</b> come from the files: {@code exit} is EXITED; else a {@code cancelled} marker is
+ * <p><b>Files</b>: the command itself runs under umask 077, so what it writes is its user's alone;
+ * only the state files ({@code oom0}, {@code pid}, {@code exit}) are made 0644 on purpose.
+ *
+ * <p><b>States</b> are read for the commands qits-system names, never by listing {@code /tmp}, and
+ * a directory not owned by the user this runner started the command as reads FAILED. They come
+ * from the files: {@code exit} is EXITED; else a {@code cancelled} marker is
  * CANCELLED; else a live pid is RUNNING; else FAILED (its shell died without an exit record). A
  * container that was recreated has an empty {@code /tmp}, so its old commands are simply not
  * reported, and qits-system reads that as FAILED.
@@ -105,7 +110,7 @@ final class LeaseExecs {
   static final String INNER =
       """
       d=$1; wd=$2; shift 2
-      umask 022
+      umask 077
       oom() {
         v=0
         if [ -r /sys/fs/cgroup/memory.events ]; then
@@ -120,7 +125,8 @@ final class LeaseExecs {
         echo "qits: cannot enter $wd" >>"$d/log"
         rc=126
       fi
-      printf '%s %s\\n' "$rc" "$(oom)" > "$d/exit.tmp" && mv "$d/exit.tmp" "$d/exit"
+      printf '%s %s\\n' "$rc" "$(oom)" > "$d/exit.tmp" && chmod 0644 "$d/exit.tmp" \\
+        && mv "$d/exit.tmp" "$d/exit"
       """;
 
   /**
@@ -135,54 +141,61 @@ final class LeaseExecs {
   static final String START =
       """
       inner=$1; d=$2; wd=$3; shift 3
+      umask 077
       while IFS= read -r line; do
         k=${line%%=*}
         v=$(printf '%s' "${line#*=}" | base64 -d) || exit 72
         export "$k=$v"
       done
-      umask 022
       mkdir "$d" || exit 71
       chmod 0711 "$d"
       v=0
       if [ -r /sys/fs/cgroup/memory.events ]; then
         while read -r k c; do [ "$k" = oom_kill ] && v=$c; done < /sys/fs/cgroup/memory.events
       fi
-      echo "$v" > "$d/oom0"
-      (umask 077; : > "$d/log")
+      echo "$v" > "$d/oom0" && chmod 0644 "$d/oom0"
+      : > "$d/log"
       if command -v setsid >/dev/null 2>&1; then
         setsid sh -c "$inner" qits-exec-run "$d" "$wd" "$@" </dev/null >/dev/null 2>&1 &
       else
         set -m 2>/dev/null
         sh -c "$inner" qits-exec-run "$d" "$wd" "$@" </dev/null >/dev/null 2>&1 &
       fi
-      echo $! > "$d/pid"
+      echo $! > "$d/pid" && chmod 0644 "$d/pid"
       """;
 
   /**
-   * {@code sh -c STATES qits-exec <prefix>}: one line per command, {@code <id> <uid> EXITED <rc>
-   * <oom before> <oom after>}, {@code <id> <uid> CANCELLED}, {@code <id> <uid> RUNNING} or {@code
-   * <id> <uid> FAILED}; {@code uid} is the user it runs as, its directory's owner.
+   * {@code sh -c STATES qits-exec <prefix> <execId>…}: one line per named command that has a
+   * directory, {@code <id> <uid> EXITED <rc> <oom before> <oom after>}, {@code <id> <uid>
+   * CANCELLED}, {@code <id> <uid> RUNNING} or {@code <id> <uid> FAILED}; {@code uid} is the user it
+   * runs as, its directory's owner. The ids come from qits-system, checked against {@link #EXEC_ID}
+   * before they are passed: the script never lists {@code /tmp}, where any user can make a
+   * directory. Each state file is read one line at a time and never through a link, so what a
+   * command writes there can never add a line for another.
    */
   static final String STATES =
       """
-      p=$1
-      for d in "$p"*; do
+      p=$1; shift
+      for id in "$@"; do
+        d=$p$id
         [ -d "$d" ] && [ ! -L "$d" ] || continue
-        id=${d#"$p"}
         set -- $(ls -ldn "$d")
         u=$3
-        if [ -f "$d/exit" ]; then
-          read -r rc o1 < "$d/exit"
-          o0=$(cat "$d/oom0" 2>/dev/null)
+        if [ -f "$d/exit" ] && [ ! -L "$d/exit" ]; then
+          read -r rc o1 _ < "$d/exit"
+          o0=0
+          [ -f "$d/oom0" ] && [ ! -L "$d/oom0" ] && read -r o0 _ < "$d/oom0"
           echo "$id $u EXITED $rc ${o0:-0} ${o1:-0}"
         elif [ -f "$d/cancelled" ]; then
           echo "$id $u CANCELLED"
-        elif [ ! -f "$d/pid" ]; then
-          echo "$id $u RUNNING"
-        elif [ -d "/proc/$(cat "$d/pid")" ]; then
+        elif [ ! -f "$d/pid" ] || [ -L "$d/pid" ]; then
           echo "$id $u RUNNING"
         else
-          echo "$id $u FAILED"
+          read -r pid _ < "$d/pid"
+          case "$pid" in
+            ''|*[!0-9]*) echo "$id $u FAILED" ;;
+            *) if [ -d "/proc/$pid" ]; then echo "$id $u RUNNING"; else echo "$id $u FAILED"; fi ;;
+          esac
         fi
       done
       """;
@@ -340,6 +353,11 @@ final class LeaseExecs {
     if (request.execId() != null && !EXEC_ID.matcher(request.execId()).matches()) {
       return refused(request, "not an exec id: " + request.execId());
     }
+    for (String id : request.execIds()) {
+      if (id == null || !EXEC_ID.matcher(id).matches()) {
+        return refused(request, "not an exec id: " + id);
+      }
+    }
     Optional<LeaseEntry> entry = estate.apply(request.leaseId());
     if (entry.isEmpty()
         || entry.get().desired() != DesiredState.RUNNING
@@ -466,7 +484,14 @@ final class LeaseExecs {
    * process left under that user killed. Empty when the command may start.
    */
   private Optional<ExecResult> sweep(Exec request, String container, Runs runs) {
-    Optional<List<Line>> lines = readStates(container);
+    String prefix = request.leaseId() + "/";
+    List<String> same =
+        owners.entrySet().stream()
+            .filter(e -> e.getKey().startsWith(prefix) && e.getValue().equals(runs.user()))
+            .map(e -> e.getKey().substring(prefix.length()))
+            .sorted()
+            .toList();
+    Optional<List<Line>> lines = readStates(request.leaseId(), container, same);
     if (lines.isEmpty()) {
       return Optional.of(failed(request, "the states were not read before the start"));
     }
@@ -494,9 +519,13 @@ final class LeaseExecs {
   }
 
   private ExecResult states(Exec request, String container) {
+    return states(request, container, request.execIds());
+  }
+
+  private ExecResult states(Exec request, String container, List<String> ids) {
     List<Line> lines;
     try {
-      lines = statesOf(container);
+      lines = statesOf(request.leaseId(), container, ids);
     } catch (IllegalStateException unread) {
       return failed(request, unread.getMessage());
     }
@@ -514,25 +543,49 @@ final class LeaseExecs {
   record Line(ExecReport report, String uid) {}
 
   /** {@link #STATES} read as the container's user; empty when it could not be. */
-  private Optional<List<Line>> readStates(String container) {
+  private Optional<List<Line>> readStates(String leaseId, String container, List<String> ids) {
     try {
-      return Optional.of(statesOf(container));
+      return Optional.of(statesOf(leaseId, container, ids));
     } catch (IllegalStateException unread) {
       LOG.warnf("system-runner could not read the exec states in %s: %s", container, unread);
       return Optional.empty();
     }
   }
 
-  /** {@link #STATES} read as the container's user; throws, naming docker's answer, when not. */
-  private List<Line> statesOf(String container) {
-    RunnerDocker.Result ran =
-        docker.run(
-            execArgv(container, null, false, List.of("sh", "-c", STATES, "qits-exec", base)),
-            docker.deadline());
+  /**
+   * {@link #STATES} of {@code ids}, read as the container's user; throws, naming docker's answer,
+   * when not. A line for an id not asked for, a second line for one, and a command whose directory
+   * is not owned by the user this runner started it as, read as FAILED: none of them is a state the
+   * command itself wrote.
+   */
+  private List<Line> statesOf(String leaseId, String container, List<String> ids) {
+    if (ids.isEmpty()) {
+      return List.of();
+    }
+    List<String> command = new ArrayList<>(List.of("sh", "-c", STATES, "qits-exec", base));
+    command.addAll(ids);
+    RunnerDocker.Result ran = docker.run(execArgv(container, null, false, command), docker.deadline());
     if (!ran.ok()) {
       throw new IllegalStateException("the states were not read: " + ran.detail());
     }
-    return parseLines(ran.stdout());
+    Set<String> asked = Set.copyOf(ids);
+    Map<String, Line> seen = new java.util.TreeMap<>();
+    for (Line line : parseLines(ran.stdout())) {
+      String id = line.report().execId();
+      if (!asked.contains(id) || seen.containsKey(id)) {
+        continue;
+      }
+      String owner = owners.get(leaseId + "/" + id);
+      if (owner != null && !owner.equals(line.uid() + ":" + line.uid())) {
+        line =
+            new Line(
+                new ExecReport(
+                    id, ExecState.FAILED, null, null, "its directory is not its own user's"),
+                line.uid());
+      }
+      seen.put(id, line);
+    }
+    return List.copyOf(seen.values());
   }
 
   /** {@link #STATES}' reports alone. */
@@ -584,8 +637,7 @@ final class LeaseExecs {
     if (known != null) {
       return Optional.of(known);
     }
-    return statesOf(container).stream()
-        .filter(l -> l.report().execId().equals(request.execId()))
+    return statesOf(request.leaseId(), container, List.of(request.execId())).stream()
         .map(l -> l.uid() + ":" + l.uid())
         .findFirst();
   }
@@ -757,10 +809,9 @@ final class LeaseExecs {
       return failed(request, "the command was not cancelled: " + ran.detail());
     }
     LOG.infof("system-runner cancelled exec %s in lease %s", request.execId(), request.leaseId());
-    ExecResult states = states(request, container);
-    List<ExecReport> own =
-        states.execs().stream().filter(r -> r.execId().equals(request.execId())).toList();
-    return new ExecResult(request.requestId(), states.status(), states.detail(), "", null, false, own);
+    ExecResult states = states(request, container, List.of(request.execId()));
+    return new ExecResult(
+        request.requestId(), states.status(), states.detail(), "", null, false, states.execs());
   }
 
   /**

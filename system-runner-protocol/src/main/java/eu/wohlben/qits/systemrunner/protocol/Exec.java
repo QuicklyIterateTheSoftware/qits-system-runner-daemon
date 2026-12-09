@@ -28,6 +28,9 @@ import java.util.UUID;
  * @param secretEnv {@link ExecOp#LOG_PAGE}: whether the command was started with a variable that
  *     {@link SecretKeys} names secret. A runner that no longer holds that command's values (it
  *     restarted) then withholds the log rather than serve it unredacted. Null counts as true
+ * @param execIds {@link ExecOp#STATES}: the commands to report, as qits-system knows them; the
+ *     runner never lists them itself, so a name another user made can never pass for one. Empty
+ *     reports none; else empty
  */
 public record Exec(
     UUID requestId,
@@ -39,8 +42,24 @@ public record Exec(
     String workdir,
     Long offset,
     String workKey,
-    Boolean secretEnv)
+    Boolean secretEnv,
+    List<String> execIds)
     implements SystemRunnerMessage {
+
+  /** An exec frame that names no commands to report. */
+  public Exec(
+      UUID requestId,
+      ExecOp op,
+      String leaseId,
+      String execId,
+      List<String> argv,
+      Map<String, String> env,
+      String workdir,
+      Long offset,
+      String workKey,
+      Boolean secretEnv) {
+    this(requestId, op, leaseId, execId, argv, env, workdir, offset, workKey, secretEnv, null);
+  }
 
   /** An exec for no request, whose log is read as one that may hold a secret. */
   public Exec(
@@ -52,7 +71,7 @@ public record Exec(
       Map<String, String> env,
       String workdir,
       Long offset) {
-    this(requestId, op, leaseId, execId, argv, env, workdir, offset, null, null);
+    this(requestId, op, leaseId, execId, argv, env, workdir, offset, null, null, null);
   }
 
   public Exec {
@@ -78,6 +97,7 @@ public record Exec(
       workKey = null;
     }
     argv = argv == null ? null : List.copyOf(argv);
+    execIds = execIds == null ? List.of() : List.copyOf(execIds);
     env = env == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(env));
   }
 
@@ -104,6 +124,8 @@ public record Exec(
         + workKey
         + ", secretEnv="
         + secretEnv
+        + ", execIds="
+        + execIds
         + "]";
   }
 }

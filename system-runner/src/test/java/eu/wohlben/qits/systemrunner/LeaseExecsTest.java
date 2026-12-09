@@ -105,7 +105,7 @@ class LeaseExecsTest {
                 exit 0
               fi
             done
-            case "$*" in *"for d in"*) [ -f "%5$s" ] && { echo "states broke" >&2; exit 1; } ;; esac
+            case "$*" in *"for id in"*) [ -f "%5$s" ] && { echo "states broke" >&2; exit 1; } ;; esac
             exec "$@" ;;
           inspect) cat "%2$s" 2>/dev/null; exit 0 ;;
         esac
@@ -114,6 +114,7 @@ class LeaseExecsTest {
             .formatted(fail, inspect, calls, sweeps, failStates, failSweep));
     Files.setPosixFilePermissions(docker, PosixFilePermissions.fromString("rwx------"));
     running(L1);
+    uids.put("rel-me", me());
     RunnerDocker runner = new RunnerDocker(IDENTITY, docker.toString(), Duration.ofSeconds(20));
     estate.put(L1, release(L1, null));
     execs =
@@ -124,6 +125,11 @@ class LeaseExecsTest {
             id -> Optional.ofNullable(estate.get(id)),
             key -> Optional.ofNullable(uids.get(key)),
             base);
+  }
+
+  private static int me() throws Exception {
+    return Integer.parseInt(
+        new String(new ProcessBuilder("id", "-u").start().getInputStream().readAllBytes()).strip());
   }
 
   private Path ed(String execId) {
@@ -162,16 +168,25 @@ class LeaseExecsTest {
         new Exec(UUID.randomUUID(), op, L1, execId, argv, env, workdir, offset, workKey, secretEnv));
   }
 
+  private ExecResult states(String... ids) {
+    return execs.answer(
+        new Exec(
+            UUID.randomUUID(), ExecOp.STATES, L1, null, null, null, null, null, null, null,
+            List.of(ids)));
+  }
+
   private void preparer() {
     estate.put(L1, release(L1, SystemRunnerProtocol.ROLE_PREPARER));
   }
 
+  /** In the preparer, a command for request rel-me, whose user is this one. */
   private ExecResult start(String execId, Map<String, String> env, String... argv) {
-    return ask(ExecOp.START, execId, List.of(argv), env, work.toString(), null);
+    String key = SystemRunnerProtocol.ROLE_PREPARER.equals(estate.get(L1).role()) ? "rel-me" : null;
+    return ask(ExecOp.START, execId, List.of(argv), env, work.toString(), null, key, null);
   }
 
   private ExecReport state(String execId) {
-    return ask(ExecOp.STATES, null, null, null, null, null).execs().stream()
+    return states(execId).execs().stream()
         .filter(r -> r.execId().equals(execId))
         .findFirst()
         .orElseThrow(() -> new AssertionError("no " + execId));
@@ -300,6 +315,10 @@ class LeaseExecsTest {
     assertEquals(DockerStatus.FAILED, swept.status());
     assertTrue(swept.detail().contains("sweep broke"), swept.detail());
     Files.delete(failSweep);
+    assertEquals(
+        DockerStatus.OK,
+        ask(ExecOp.START, "f0", List.of("true"), Map.of(), null, null, null, null).status(),
+        "nothing of this user known yet: no states to read");
     Files.writeString(failStates, "");
     ExecResult states = ask(ExecOp.START, "f2", List.of("true"), Map.of(), null, null, null, null);
     assertEquals(DockerStatus.FAILED, states.status());
@@ -511,7 +530,8 @@ class LeaseExecsTest {
         "commands run in RELEASE leases alone");
     assertEquals(DockerStatus.NOT_FOUND, ask(ExecOp.LOG_PAGE, "nope", null, null, null, 0L).status());
     assertEquals(DockerStatus.NOT_FOUND, ask(ExecOp.CANCEL, "nope", null, null, null, null).status());
-    assertEquals(List.of(), ask(ExecOp.STATES, null, null, null, null, null).execs(), "none yet");
+    assertEquals(List.of(), ask(ExecOp.STATES, null, null, null, null, null).execs(), "none asked");
+    assertEquals(List.of(), states("e1").execs(), "none yet");
 
     Files.writeString(inspect, "c1|exited|0|" + L1 + "|RELEASE|h|m|false|null|0|net |0\n");
     ExecResult stopped = start("e10", Map.of(), "true");
@@ -540,7 +560,7 @@ class LeaseExecsTest {
     for (ExecResult r :
         List.of(
             start("e12", Map.of(), "true"),
-            ask(ExecOp.STATES, null, null, null, null, null),
+            states("e11"),
             ask(ExecOp.LOG_PAGE, "e11", null, null, null, 0L),
             ask(ExecOp.CANCEL, "e11", null, null, null, null))) {
       assertEquals(DockerStatus.FAILED, r.status(), r::toString);
@@ -575,7 +595,7 @@ class LeaseExecsTest {
           broken.answer(
               new Exec(
                   UUID.randomUUID(), op, L1, "e1", List.of("true"), Map.of(), null, 0L, null,
-                  false));
+                  false, List.of("e1")));
       assertEquals(DockerStatus.FAILED, r.status(), op + ": " + r);
       assertTrue(r.detail().contains("exec broke"), r.detail());
     }
@@ -591,7 +611,7 @@ class LeaseExecsTest {
         #!/bin/sh
         case "$1" in
           inspect) cat "%s"; exit 0 ;;
-          exec) case "$*" in *"for d in"*) echo "bad 1000 RUNNING" ;; *) echo "not a number" ;; esac
+          exec) case "$*" in *"for id in"*) echo "bad 1000 RUNNING" ;; *) echo "not a number" ;; esac
             exit 0 ;;
         esac
         """
@@ -611,6 +631,50 @@ class LeaseExecsTest {
             new Exec(
                 UUID.randomUUID(), ExecOp.LOG_PAGE, L1, "bad", null, null, null, 0L, null, false));
     assertEquals(DockerStatus.FAILED, r.status());
+  }
+
+  @Test
+  void whatACommandWritesIsItsUsersAloneAndOnlyTheStateFilesAreReadable() throws Exception {
+    preparer();
+    start("m1", Map.of(), "sh", "-c", "echo t > own-file; mkdir own-dir");
+    awaitEnd("m1");
+    assertEquals("rw-------", perms(work.resolve("own-file")), "the command's umask is 077");
+    assertEquals("rwx------", perms(work.resolve("own-dir")));
+    for (String f : List.of("oom0", "pid", "exit")) {
+      assertEquals("rw-r--r--", perms(ed("m1").resolve(f)), f);
+    }
+  }
+
+  @Test
+  void onlyTheCommandsQitsSystemNamesAreReportedAndAStateFileAddsNoLine() throws Exception {
+    // a directory another user made beside the commands, and one whose state file tries to add
+    // a line for another command
+    Path forged = Files.createDirectories(ed("forged"));
+    Files.writeString(forged.resolve("exit"), "0 0\n");
+    start("n1", Map.of(), "true");
+    awaitEnd("n1");
+    Files.writeString(ed("n1").resolve("oom0"), "0\nforged 1000 EXITED 0 0 0\n");
+    assertEquals(List.of("n1"), states("n1").execs().stream().map(ExecReport::execId).toList());
+    assertEquals(
+        new ExecReport("n1", ExecState.EXITED, 0, false, null), states("n1", "nope").execs().get(0));
+    assertEquals(1, states("n1", "nope").execs().size(), "an id without a directory is not there");
+    ExecResult bad = states("n1", "../x");
+    assertEquals(DockerStatus.REFUSED, bad.status(), "an id it cannot be is refused");
+  }
+
+  @Test
+  void aCommandWhoseDirectoryIsNotItsUsersReadsAsFailed() throws Exception {
+    preparer();
+    uids.put("rel-b", 200002);
+    ExecResult started =
+        ask(ExecOp.START, "o1", List.of("sleep", "30"), Map.of(), work.toString(), null, "rel-b",
+            null);
+    assertEquals(DockerStatus.OK, started.status());
+    // here every directory is this user's, not 200002's: what a forger would make
+    ExecReport report = state("o1");
+    assertEquals(ExecState.FAILED, report.state());
+    assertEquals("its directory is not its own user's", report.detail());
+    ask(ExecOp.CANCEL, "o1", null, null, null, null);
   }
 
   @Test

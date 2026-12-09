@@ -262,6 +262,7 @@ public final class SystemRunnerProtocol {
     public static final String WORKDIR = "workdir";
     public static final String OFFSET = "offset";
     public static final String SECRET_ENV = "secretEnv";
+    public static final String EXEC_IDS = "execIds";
     public static final String TEXT = "text";
     public static final String MORE = "more";
     public static final String EXECS = "execs";

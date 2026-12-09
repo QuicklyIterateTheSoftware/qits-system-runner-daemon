@@ -400,10 +400,12 @@ lease per step.
   -c …` once. The command's environment comes on **stdin**, one `KEY=<base64 value>` line each: never
   in an argv (the host's process list) and never in a file. The script exports it, makes
   `/tmp/qits-exec.<execId>/` (0711; `log` 0600, the state files 0644) and starts the command in the
-  background as its own process group (`setsid`, else `set -m`). The command's shell writes stdout
+  background as its own process group (`setsid`, else `set -m`), under umask 077: what the command
+  writes is its user's alone. The command's shell writes stdout
   and stderr to `log`, then `<exit code> <oom kills>` to `exit`. The runner keeps the secret values
-  in memory only to redact the log, until the lease ends. `STATES` reads every command's state and
-  user from its files (EXITED, CANCELLED, RUNNING, FAILED — a shell that died without an exit
+  in memory only to redact the log, until the lease ends. `STATES` reads the state and user of the
+  commands the frame names (`execIds`; it never lists `/tmp`, where anyone can make a directory, and
+  a directory not owned by the user the runner started the command as reads FAILED) from its files (EXITED, CANCELLED, RUNNING, FAILED — a shell that died without an exit
   record). OOM killed is exit 137 while the lease's `memory.events` `oom_kill` rose. `LOG_PAGE`
   answers at most 256 KiB from a byte offset, whole lines, with the next offset and whether more is
   there. `CANCEL` sends TERM to the process group, waits 10 s, then KILL. `LOG_PAGE` and `CANCEL`

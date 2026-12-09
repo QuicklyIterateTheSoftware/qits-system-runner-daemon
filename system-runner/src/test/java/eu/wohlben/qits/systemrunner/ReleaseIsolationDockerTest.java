@@ -187,7 +187,13 @@ class ReleaseIsolationDockerTest {
   }
 
   private ExecReport state(String id) {
-    return ask(ExecOp.STATES, null, null).execs().stream()
+    return execs
+        .answer(
+            new Exec(
+                UUID.randomUUID(), ExecOp.STATES, lease, null, null, null, null, null, null, null,
+                List.of(id)))
+        .execs()
+        .stream()
         .filter(r -> r.execId().equals(id))
         .findFirst()
         .orElseThrow();
