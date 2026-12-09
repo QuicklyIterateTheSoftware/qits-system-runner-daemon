@@ -1099,15 +1099,24 @@ class EstateReconcileTest {
                     List.of(preparer(L1, H1)),
                     List.of(work("rel-gone")),
                     List.of(),
-                    List.of(RR, "rel-gone", "bad key")));
+                    List.of(RR, "rel-gone", "bad key", "rel-plain", "rel-unmade")));
           }
         };
+    docker.answerFor(
+        "volume-inspect", work(RR), 0, work(RR) + "|/var/lib/docker/volumes/w/_data/" + RR + "\n", "");
+    docker.answerFor("volume-inspect", work("rel-plain"), 0, work("rel-plain") + "|\n", "");
+    docker.answerFor(
+        "volume-inspect", work("rel-unmade"), 1, "", "Error: No such volume: " + work("rel-unmade"));
     start();
     awaitTrue(() -> domain.releaseWork().active());
-    assertTrue(domain.holdsReleaseWork(RR));
+    awaitTrue(() -> domain.holdsReleaseWork(RR));
     assertFalse(domain.holdsReleaseWork("rel-gone"), "purged");
     assertFalse(domain.holdsReleaseWork("rel-other"), "not held");
     assertFalse(domain.holdsReleaseWork("bad key"), "no volume name");
+    assertFalse(domain.holdsReleaseWork("rel-plain"), "a plain volume: no directory in /work");
+    // qits-3601: held, but its directory is not made (here: no image of the runner's own to make
+    // it with), so a command is refused rather than started into a directory that is not there
+    assertFalse(domain.holdsReleaseWork("rel-unmade"), "held, its directory not made");
   }
 
   @Test
