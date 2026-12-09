@@ -631,7 +631,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.warmWork = daemonPool("system-runner-warm", 1);
     this.pulls =
         new ImagePulls(
-            unlessClosing(pullWork), unlessClosing(warmWork), this::reconvergeSoon, clock);
+            unlessClosing(pullWork),
+            unlessClosing(warmWork),
+            this::reconvergeSoon,
+            clock,
+            ImagePulls.FIRST_PULL_RETRY,
+            ImagePulls.MAX_PULL_RETRY);
     this.dockerWork = daemonPool("system-runner-docker", DOCKER_THREADS);
     this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker);
     this.releaseWork =
@@ -1352,8 +1357,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     if (decommissioning) {
       return;
     }
-    // A failed pull already reported is tried again from the server's next estate, never from a
-    // re-convergence of the runner's own: that would pull in a loop.
+    // A failed pull already reported is tried again from the server's first estate after its pause
+    // (30 s, doubling to 5 min, qits-3604), never from a re-convergence of the runner's own: that
+    // would pull in a loop. Estates come every minute and at every lease change, so without the
+    // pause an outage re-downloaded the image from byte 0 every few seconds.
     pulls.retryReported();
     convergeEstate(e, session, false);
     warm(e, session);
@@ -1362,7 +1369,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /**
    * The estate's {@code warmImages} not on the node, pulled in the background after the convergence
    * — so a lease's own pull is queued first — and never waited on (qits-1692). A failed one is
-   * logged and tried again from the next estate that names it.
+   * logged and tried again from the first estate after its pause that names it.
    */
   private void warm(Estate e, RunnerSession session) {
     if (decommissioning) {
