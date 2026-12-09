@@ -32,6 +32,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -113,6 +114,38 @@ class LeaseExecsTest {
             id -> Optional.ofNullable(estate.get(id)),
             held::contains,
             base);
+  }
+
+  /**
+   * START is fire-and-forget: the detached shell writes {@code exit} into the exec directory after
+   * the answer has gone. The {@code @TempDir} must not be deleted under it, or the cleanup races
+   * with that write and fails with a DirectoryNotEmptyException (qits-3671). So each exec
+   * directory is waited on until it has an {@code exit} or its process is gone. The pid file is
+   * read directly: STATES would go through the docker script, which some tests break on purpose.
+   */
+  @AfterEach
+  void awaitDetachedShells() throws Exception {
+    List<Path> execDirs;
+    try (var children = Files.list(dir)) {
+      execDirs =
+          children
+              .filter(p -> p.getFileName().toString().startsWith("x."))
+              .filter(p -> Files.isRegularFile(p.resolve("pid")))
+              .toList();
+    }
+    for (Path execDir : execDirs) {
+      awaitTrue(() -> Files.exists(execDir.resolve("exit")) || !shellAlive(execDir));
+    }
+  }
+
+  /** The pid file is written right after the background start, so an empty one is momentary. */
+  private static boolean shellAlive(Path execDir) {
+    try {
+      long pid = Long.parseLong(Files.readString(execDir.resolve("pid")).trim());
+      return ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+    } catch (NumberFormatException | java.io.IOException e) {
+      return true;
+    }
   }
 
   private Path ed(String execId) {
