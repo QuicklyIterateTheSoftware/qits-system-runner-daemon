@@ -186,8 +186,7 @@ class EstateReconcileTest {
   @BeforeEach
   void setUp() throws Exception {
     host = new FakeRunnerHost(vertx, IDENTITY, CODEC);
-    // One write per record: concurrent calls never merge in calls.log (qits-3545).
-    docker = OneWriteRecords.of(new FakeDocker(dockerDir));
+    docker = new FakeDocker(dockerDir);
     docker.answerFor("run", "status", 0, "{\"loggedIn\": true}\n", "");
     docker.answerFor("run", LoginProbe.KIMI_CHECK, 0, "", "");
     docker.answer("info", 0, "ENGINE-ID-1|node-1\n", "");
@@ -2591,6 +2590,9 @@ class EstateReconcileTest {
     start();
 
     awaitTrue(() -> pullsOf(WARM) == 1);
+    // Settled before the clock moves: docker is called before the failure is kept, and a failure
+    // kept after the advance would start its pause there, so the next estate would fall inside it.
+    awaitTrue(() -> domain.pullingSince(WARM).isEmpty());
     Thread.sleep(500);
     assertEquals(1, pullsOf(WARM), "no retry loop without an estate");
     // The next estate after the failure's pause (qits-3604) tries it again.
