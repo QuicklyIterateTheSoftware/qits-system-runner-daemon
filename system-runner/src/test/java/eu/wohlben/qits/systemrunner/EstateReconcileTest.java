@@ -186,8 +186,7 @@ class EstateReconcileTest {
   @BeforeEach
   void setUp() throws Exception {
     host = new FakeRunnerHost(vertx, IDENTITY, CODEC);
-    // One write per record: concurrent calls never merge in calls.log (qits-3545).
-    docker = OneWriteRecords.of(new FakeDocker(dockerDir));
+    docker = new FakeDocker(dockerDir);
     docker.answerFor("run", "status", 0, "{\"loggedIn\": true}\n", "");
     docker.answerFor("run", LoginProbe.KIMI_CHECK, 0, "", "");
     docker.answer("info", 0, "ENGINE-ID-1|node-1\n", "");
