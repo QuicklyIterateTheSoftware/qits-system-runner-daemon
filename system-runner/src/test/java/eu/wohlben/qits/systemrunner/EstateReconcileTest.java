@@ -2376,8 +2376,10 @@ class EstateReconcileTest {
     Thread.sleep(300);
     assertEquals(1, pullsOf(WARM), "one pull on the first connection: " + docker.calls());
 
-    // The reconnect's Ack warms the kept estate's images, before any estate on the new socket.
+    // The reconnect's Ack warms the kept estate's images, before any estate on the new socket —
+    // once the failure's pause is over (qits-3604).
     docker.answerFor("pull", WARM, 0, "", "");
+    clock.advance(ImagePulls.FIRST_PULL_RETRY);
     host.closeSocket(1001, "going away");
     awaitTrue(() -> hellos.get() == 2);
     awaitTrue(() -> pullsOf(WARM) == 2);
@@ -2435,6 +2437,8 @@ class EstateReconcileTest {
     awaitTrue(() -> pullsOf(WARM) == 1);
     Thread.sleep(500);
     assertEquals(1, pullsOf(WARM), "no retry loop without an estate");
+    // The next estate after the failure's pause (qits-3604) tries it again.
+    clock.advance(ImagePulls.FIRST_PULL_RETRY);
     host.send(new Estate(List.of(workspace(L1, H1)), List.of(), List.of(WARM)));
     awaitTrue(() -> pullsOf(WARM) == 2);
     awaitInventory(i -> stateOf(i, L1) == LeaseState.RUNNING);

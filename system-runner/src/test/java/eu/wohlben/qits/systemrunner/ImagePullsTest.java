@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -15,13 +16,16 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /**
  * {@link ImagePulls}' account of a running pull (qits-1693): when it started, the {@code STARTING}
- * words that stay the same for the whole pull, and the once-a-minute progress lines.
+ * words that stay the same for the whole pull, and the once-a-minute progress lines; and the pause
+ * after a failed pull (qits-3604).
  */
 class ImagePullsTest {
 
@@ -86,7 +90,201 @@ class ImagePullsTest {
     assertTrue(pulls.status(IMAGE, pull).pulling());
     assertTrue(settled.tryAcquire(10, TimeUnit.SECONDS), "the pull settled");
     assertEquals(Optional.empty(), pulls.pullingSince(IMAGE));
-    assertEquals(ImagePulls.Status.failed(deadline), pulls.status(IMAGE, pull));
+    assertEquals(
+        ImagePulls.Status.failed(deadline + " (next pull after 2026-10-27T19:56:19Z)"),
+        pulls.status(IMAGE, pull));
+  }
+
+  // ---- the pause after a failed pull (qits-3604) ------------------------------------------------
+
+  private static final String REFUSED = "Error response from daemon: connection refused";
+
+  private final AtomicInteger calls = new AtomicInteger();
+  private final AtomicReference<Optional<String>> outcome =
+      new AtomicReference<>(Optional.of(REFUSED));
+  private final Supplier<Optional<String>> counted =
+      () -> {
+        calls.incrementAndGet();
+        return outcome.get();
+      };
+
+  @Test
+  void aFailedPullIsNotPulledAgainByTheEstatesInsideItsPause() throws Exception {
+    assertTrue(pulls.status(IMAGE, counted).pulling());
+    settle();
+    ImagePulls.Status first = pulls.status(IMAGE, counted);
+    assertEquals(
+        ImagePulls.Status.failed(REFUSED + " (next pull after 2026-10-27T19:56:19Z)"), first);
+
+    for (int i = 0; i < 10; i++) {
+      clock.now = STARTED.plusSeconds(i * 3L);
+      pulls.retryReported();
+      ImagePulls.Status again = pulls.status(IMAGE, counted);
+      assertEquals(first, again, "the same words for the whole pause");
+      assertTrue(again.detail().contains("next pull after"), again::toString);
+    }
+    assertEquals(1, calls.get(), "one pull for ten estates inside the pause");
+
+    clock.now = STARTED.plusSeconds(30);
+    pulls.retryReported();
+    assertTrue(pulls.status(IMAGE, counted).pulling(), "the first estate after the pause pulls");
+    settle();
+    assertEquals(2, calls.get());
+  }
+
+  @Test
+  void thePauseDoublesWithEveryFailureInARowUpToFiveMinutes() throws Exception {
+    assertTrue(pulls.status(IMAGE, counted).pulling());
+    settle();
+    int expected = 1;
+    for (long seconds : new long[] {30, 60, 120, 240, 300, 300}) {
+      assertPausedFor(Duration.ofSeconds(seconds), ++expected);
+    }
+  }
+
+  @Test
+  void aSuccessfulPullStartsThePauseAfresh() throws Exception {
+    assertTrue(pulls.status(IMAGE, counted).pulling());
+    settle();
+    assertPausedFor(Duration.ofSeconds(30), 2);
+    assertPausedFor(Duration.ofSeconds(60), 3);
+
+    // A convergence reports the third failure; the pull after its 120 s pause succeeds.
+    assertTrue(pulls.status(IMAGE, counted).failed());
+    clock.now = clock.now.plusSeconds(120);
+    outcome.set(Optional.empty());
+    pulls.retryReported();
+    assertTrue(pulls.status(IMAGE, counted).pulling());
+    settle();
+    assertEquals(ImagePulls.Status.READY, pulls.status(IMAGE, counted));
+
+    // The image goes missing again and the next pull fails: 30 s, not 240.
+    outcome.set(Optional.of(REFUSED));
+    pulls.retryReported();
+    assertTrue(pulls.status(IMAGE, counted).pulling());
+    settle();
+    assertEquals(5, calls.get());
+    assertPausedFor(Duration.ofSeconds(30), 6);
+  }
+
+  @Test
+  void aFailedWarmPullIsPausedForEstatesReconnectsAndLeasesAlike() throws Exception {
+    pulls.warm(IMAGE, counted);
+    awaitIdle();
+    assertEquals(1, calls.get());
+
+    for (int i = 0; i < 5; i++) {
+      clock.now = STARTED.plusSeconds(i * 5L);
+      pulls.retryReported();
+      pulls.warm(IMAGE, counted);
+    }
+    pulls.newSession();
+    pulls.retryWarm();
+    pulls.warm(IMAGE, counted);
+    awaitIdle();
+    assertEquals(1, calls.get(), "no warm pull inside the pause");
+
+    ImagePulls.Status lease = pulls.status(IMAGE, counted);
+    assertEquals(
+        ImagePulls.Status.failed(REFUSED + " (next pull after 2026-10-27T19:56:19Z)"), lease);
+    assertEquals(lease, pulls.status(IMAGE, counted), "the same words for the whole pause");
+    assertEquals(1, calls.get(), "a lease does not pull a paused image either");
+
+    // Past the pause a lease starts its own pull, as before.
+    clock.now = STARTED.plusSeconds(30);
+    pulls.retryReported();
+    assertTrue(pulls.status(IMAGE, counted).pulling());
+    settle();
+    assertEquals(2, calls.get());
+  }
+
+  @Test
+  void aFailedWarmPullIsWarmedAgainOnlyAfterItsPause() throws Exception {
+    pulls.warm(IMAGE, counted);
+    awaitIdle();
+    clock.now = STARTED.plusSeconds(29);
+    pulls.newSession();
+    pulls.retryWarm();
+    pulls.warm(IMAGE, counted);
+    awaitIdle();
+    assertEquals(1, calls.get());
+
+    clock.now = STARTED.plusSeconds(30);
+    pulls.retryWarm();
+    pulls.warm(IMAGE, counted);
+    awaitIdle();
+    assertEquals(2, calls.get(), "a reconnect after the pause warms it again");
+  }
+
+  @Test
+  void aPrefetchInsideThePauseStartsNoPull() throws Exception {
+    assertTrue(pulls.status(IMAGE, counted).pulling());
+    settle();
+    pulls.prefetch(IMAGE, counted);
+    assertTrue(pulls.status(IMAGE, counted).failed(), "a convergence reports it");
+    clock.now = STARTED.plusSeconds(29);
+    pulls.retryReported();
+    pulls.prefetch(IMAGE, counted);
+    awaitIdle();
+    assertEquals(1, calls.get(), "no pre-pull inside the pause");
+
+    clock.now = STARTED.plusSeconds(30);
+    pulls.retryReported();
+    pulls.prefetch(IMAGE, counted);
+    settle();
+    assertEquals(2, calls.get());
+  }
+
+  @Test
+  void zeroPausesTryAgainAtTheNextEstate() throws Exception {
+    ImagePulls eager =
+        new ImagePulls(
+            executor, warmExecutor, settled::release, clock, Duration.ZERO, Duration.ZERO);
+    assertTrue(eager.status(IMAGE, counted).pulling());
+    settle();
+    assertTrue(eager.status(IMAGE, counted).failed());
+    eager.retryReported();
+    assertTrue(eager.status(IMAGE, counted).pulling());
+    settle();
+    assertEquals(2, calls.get());
+  }
+
+  /**
+   * The image failed at {@code clock.now}: one second before the pause is over an estate pulls
+   * nothing, and the lease is FAILED saying when; at its end an estate starts pull {@code
+   * expected}, which fails again.
+   */
+  private void assertPausedFor(Duration pause, int expected) throws Exception {
+    Instant failedAt = clock.now;
+    Instant retryAt = failedAt.plus(pause);
+    clock.now = retryAt.minusSeconds(1);
+    pulls.retryReported();
+    ImagePulls.Status paused = pulls.status(IMAGE, counted);
+    assertEquals(
+        ImagePulls.Status.failed(
+            REFUSED + " (next pull after " + retryAt.truncatedTo(ChronoUnit.SECONDS) + ")"),
+        paused,
+        "paused for " + pause);
+    assertEquals(expected - 1, calls.get(), "no pull inside a pause of " + pause);
+
+    clock.now = retryAt;
+    pulls.retryReported();
+    assertTrue(pulls.status(IMAGE, counted).pulling(), "pulled again after " + pause);
+    settle();
+    assertEquals(expected, calls.get());
+  }
+
+  private void settle() throws InterruptedException {
+    assertTrue(settled.tryAcquire(10, TimeUnit.SECONDS), "the pull settled");
+  }
+
+  /** Every pull, a warm one included, has settled. */
+  private void awaitIdle() throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (!pulls.stillPulling(clock.instant()).isEmpty()) {
+      assertTrue(System.nanoTime() < deadline, "the pulls never settled");
+      Thread.sleep(10);
+    }
   }
 
   private static Supplier<Optional<String>> blocking(
