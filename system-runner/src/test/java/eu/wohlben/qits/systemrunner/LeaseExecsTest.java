@@ -61,6 +61,7 @@ class LeaseExecsTest {
   private Path inspect;
   private Path fail;
   private final Map<String, LeaseEntry> estate = new HashMap<>();
+  private final Set<String> held = new java.util.HashSet<>(Set.of("rel-me", "rel-b"));
   private LeaseExecs execs;
 
   @BeforeEach
@@ -109,6 +110,7 @@ class LeaseExecsTest {
             new TargetNames(IDENTITY, TARGET),
             new LeaseContainers(IDENTITY, TARGET, runner),
             id -> Optional.ofNullable(estate.get(id)),
+            held::contains,
             base);
   }
 
@@ -253,6 +255,26 @@ class LeaseExecsTest {
   }
 
   @Test
+  void aPreparerCommandNamesOnlyAWellFormedWorkKeyHeldOnThisTarget() throws Exception {
+    preparer();
+    for (String key : List.of("rel-../x", "rel-a/b", "ws-1", "rel-", "rel-.git")) {
+      ExecResult r = ask(ExecOp.START, "k1", List.of("true"), Map.of(), null, null, key, null);
+      assertEquals(DockerStatus.REFUSED, r.status(), key);
+      assertTrue(r.detail().contains("not a release work key"), r.detail());
+    }
+    ExecResult missing =
+        ask(ExecOp.START, "k1", List.of("true"), Map.of(), null, null, "rel-other", null);
+    assertEquals(DockerStatus.REFUSED, missing.status());
+    assertTrue(missing.detail().contains("not held on this target"), missing.detail());
+    assertFalse(Files.exists(ed("k1")));
+    estate.put(L1, release(L1, null));
+    ExecResult ignored =
+        ask(ExecOp.START, "k2", List.of("true"), Map.of(), work.toString(), null, "rel-other", null);
+    assertEquals(DockerStatus.OK, ignored.status(), "a request's lease ignores the key");
+    awaitEnd("k2");
+  }
+
+  @Test
   void aStatesReadThatFailsIsAFailedAnswer() throws Exception {
     start("f0", Map.of(), "true");
     Files.writeString(failStates, "");
@@ -275,6 +297,7 @@ class LeaseExecsTest {
                 TARGET,
                 new RunnerDocker(IDENTITY, dir.resolve("docker").toString(), Duration.ofSeconds(20))),
             id -> Optional.ofNullable(estate.get(id)),
+            held::contains,
             base);
     for (Boolean secretEnv : java.util.Arrays.asList(true, null)) {
       ExecResult withheld =
@@ -518,6 +541,7 @@ class LeaseExecsTest {
             new TargetNames(IDENTITY, TARGET),
             new LeaseContainers(IDENTITY, TARGET, runner),
             id -> Optional.ofNullable(estate.get(id)),
+            held::contains,
             base);
     for (ExecOp op : ExecOp.values()) {
       ExecResult r =
@@ -553,6 +577,7 @@ class LeaseExecsTest {
             new TargetNames(IDENTITY, TARGET),
             new LeaseContainers(IDENTITY, TARGET, runner),
             id -> Optional.ofNullable(estate.get(id)),
+            held::contains,
             base);
     ExecResult r =
         odd.answer(
@@ -655,6 +680,7 @@ class LeaseExecsTest {
             id -> {
               throw new IllegalStateException("estate unreadable");
             },
+            key -> true,
             base);
     ExecResult r = throwing.answer(new Exec(UUID.randomUUID(), ExecOp.STATES, L1, null, null,
         null, null, null));

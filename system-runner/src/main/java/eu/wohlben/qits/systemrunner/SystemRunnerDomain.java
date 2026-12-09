@@ -637,7 +637,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.releaseWork =
         new ReleaseWork(
             identity, settings.runnerId(), docker, volumes, NodeMirrorPlane.ownImage(docker));
-    this.execs = new LeaseExecs(docker, names, containers, this::entryOf, LeaseExecs.BASE);
+    this.execs =
+        new LeaseExecs(docker, names, containers, this::entryOf, this::holdsReleaseWork, LeaseExecs.BASE);
     this.platformDns = new PlatformDns(docker, resolvConf);
     this.mirror =
         new NodeMirrorPlane(
@@ -1494,6 +1495,23 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       session.taken(leaseId);
     } else if (!outcome.running() && held) {
       session.released(leaseId);
+    }
+  }
+
+  /**
+   * Whether the latest estate holds {@code workKey}'s volume on this target, bound into the release
+   * work volume, and purges none of it (qits-3601): a preparer command works only in such a
+   * request's directory.
+   */
+  boolean holdsReleaseWork(String workKey) {
+    Estate e = estate;
+    if (e == null || !releaseWork.active() || !e.workVolumes().contains(workKey)) {
+      return false;
+    }
+    try {
+      return !e.purges().contains(volumes.work(workKey));
+    } catch (IllegalArgumentException unnameable) {
+      return false;
     }
   }
 

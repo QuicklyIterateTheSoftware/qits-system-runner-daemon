@@ -6,6 +6,7 @@ import eu.wohlben.qits.runner.toolkit.RunnerDocker;
 import eu.wohlben.qits.systemrunner.protocol.DesiredState;
 import eu.wohlben.qits.systemrunner.protocol.DockerStatus;
 import eu.wohlben.qits.systemrunner.protocol.Exec;
+import eu.wohlben.qits.systemrunner.protocol.ExecOp;
 import eu.wohlben.qits.systemrunner.protocol.ExecReport;
 import eu.wohlben.qits.systemrunner.protocol.ExecResult;
 import eu.wohlben.qits.systemrunner.protocol.ExecState;
@@ -25,6 +26,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import org.jboss.logging.Logger;
 
@@ -82,6 +84,12 @@ final class LeaseExecs {
 
   /** An exec id: a word that can be a directory name. */
   static final Pattern EXEC_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,63}");
+
+  /**
+   * A release work key a command may name in the preparer: {@code rel-} and a word, so it can be
+   * one path segment and never climb out ({@code /}, {@code ..}).
+   */
+  static final Pattern WORK_KEY = Pattern.compile("rel-[A-Za-z0-9][A-Za-z0-9_-]{0,95}");
 
   /** An environment key a shell can export. */
   static final Pattern ENV_KEY = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,127}");
@@ -233,6 +241,7 @@ final class LeaseExecs {
   private final LeaseContainers containers;
   private final Function<String, Optional<LeaseEntry>> estate;
   private final String base;
+  private final Predicate<String> bound;
   private final StdinRunner stdinRunner;
 
   /**
@@ -244,6 +253,8 @@ final class LeaseExecs {
 
   /**
    * @param estate the latest estate's entry for a lease id
+   * @param bound whether a work key's volume is held, bound into the release work volume, on this
+   *     target
    * @param base the prefix of the commands' directories in the container; {@link #BASE} but in a
    *     suite
    */
@@ -252,8 +263,9 @@ final class LeaseExecs {
       TargetNames names,
       LeaseContainers containers,
       Function<String, Optional<LeaseEntry>> estate,
+      Predicate<String> bound,
       String base) {
-    this(docker, names, containers, estate, base, LeaseExecs::forked);
+    this(docker, names, containers, estate, bound, base, LeaseExecs::forked);
   }
 
   LeaseExecs(
@@ -261,6 +273,7 @@ final class LeaseExecs {
       TargetNames names,
       LeaseContainers containers,
       Function<String, Optional<LeaseEntry>> estate,
+      Predicate<String> bound,
       String base,
       StdinRunner stdinRunner) {
     this.docker = docker;
@@ -268,6 +281,7 @@ final class LeaseExecs {
     this.containers = containers;
     this.estate = estate;
     this.base = base;
+    this.bound = bound;
     this.stdinRunner = stdinRunner;
   }
 
@@ -333,6 +347,15 @@ final class LeaseExecs {
               request.requestId(),
               DockerStatus.NOT_FOUND,
               "no running RELEASE lease " + request.leaseId() + " on this target"));
+    }
+    if (request.op() == ExecOp.START && entry.get().preparer() && request.workKey() != null) {
+      if (!WORK_KEY.matcher(request.workKey()).matches()) {
+        return refused(request, "not a release work key: " + request.workKey());
+      }
+      if (!bound.test(request.workKey())) {
+        return refused(
+            request, "the work volume of " + request.workKey() + " is not held on this target");
+      }
     }
     for (String key : request.env().keySet()) {
       if (!ENV_KEY.matcher(key).matches()) {

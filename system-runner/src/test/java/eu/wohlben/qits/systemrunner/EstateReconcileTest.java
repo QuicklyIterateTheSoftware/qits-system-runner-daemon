@@ -1083,6 +1083,28 @@ class EstateReconcileTest {
   }
 
   @Test
+  void aPreparerCommandMayNameOnlyAWorkKeyTheEstateHoldsAndDoesNotPurge() throws Exception {
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, ACK.extensions()));
+            h.send(
+                new Estate(
+                    List.of(preparer(L1, H1)),
+                    List.of(work("rel-gone")),
+                    List.of(),
+                    List.of(RR, "rel-gone", "bad key")));
+          }
+        };
+    start();
+    awaitTrue(() -> domain.releaseWork().active());
+    assertTrue(domain.holdsReleaseWork(RR));
+    assertFalse(domain.holdsReleaseWork("rel-gone"), "purged");
+    assertFalse(domain.holdsReleaseWork("rel-other"), "not held");
+    assertFalse(domain.holdsReleaseWork("bad key"), "no volume name");
+  }
+
+  @Test
   void aRequestBesideAPreparerNeedsTheRunnersOwnImageForItsBoundVolume() throws Exception {
     docker.answerFor("volume-inspect", work(RR), 1, "", "Error: No such volume: " + work(RR));
     estateThenAck(preparer(L1, H1), pipeline(L2, H2, null));
