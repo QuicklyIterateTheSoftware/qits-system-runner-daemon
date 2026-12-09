@@ -44,9 +44,10 @@ import org.jboss.logging.Logger;
  * lives on under the container's init. The values live in the command's own process environment,
  * and in this class's memory only to redact them from its log.
  *
- * <p><b>Who a command runs as.</b> As the container's user, in {@code /workspace} in a request's
- * lease and in {@code /work/<work key>} (or {@code /tmp} for no request) in the preparer, unless
- * the frame names a workdir. Repository code is trusted (the owner's ruling of 2026-12-09): there
+ * <p><b>Who a command runs as.</b> As the container's user, in {@code /work/<work key>} (or {@code
+ * /tmp} in the preparer for no request), unless the frame names a workdir. A request's lease sees
+ * its directory there as in the preparer, and at {@code /workspace} too; one whose key is not
+ * {@code rel-<word>} runs in {@code /workspace}. Repository code is trusted (the owner's ruling of 2026-12-09): there
  * is no wall between requests, and a request's lease may take a secret too.
  *
  * <p><b>Files</b>: the command's directory is 0711, its log 0600, the state files ({@code oom0},
@@ -419,7 +420,8 @@ final class LeaseExecs {
    */
   static String workdirOf(Exec request, LeaseEntry entry) {
     if (!entry.preparer()) {
-      return SlotPolicy.WORKSPACE_TARGET;
+      // qits-3601: the path the preparer made the request's worktrees at, where git finds them
+      return SlotPolicy.workAlias(entry.workVolume()).orElse(SlotPolicy.WORKSPACE_TARGET);
     }
     return request.workKey() == null
         ? "/tmp"

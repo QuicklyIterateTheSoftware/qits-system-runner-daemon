@@ -133,7 +133,9 @@ change to that table, reviewed as one, with the test cell beside it.
 - **The preparer** (qits-3601): a RELEASE entry with `role: PREPARER` runs under `SlotPolicy.PREPARER`
   — the target's release work volume whole at `/work`, restart unless-stopped. While the estate has
   one, each `rel-` work volume is made bound to its directory in that volume (`ReleaseWork`), so the
-  preparer sees every request and a request's lease only its own.
+  preparer sees every request and a request's lease only its own. A request's lease mounts its
+  volume at `/workspace` and at `/work/<work key>`, the preparer's path for it, which is also a
+  command's default workdir there: git worktree links are absolute paths.
 - **CI and RELEASE both read artifacts through the node mirror** (qits-3377): one cell,
   `SlotPolicy.NodeArtifacts`, says which types put the node's artifacts values (and
   `QITS_NODE_GOPROXY`) in the lease's environment and from which networks they must be reached —

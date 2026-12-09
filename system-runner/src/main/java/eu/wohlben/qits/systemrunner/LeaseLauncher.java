@@ -492,7 +492,9 @@ final class LeaseLauncher {
           policy.containerSpec(
               name,
               spec,
-              volumes.mounts(workVolume),
+              policy.step && !policy.preparer()
+                  ? volumes.mounts(workVolume).withWorkKey(entry.workVolume())
+                  : volumes.mounts(workVolume),
               build,
               leaseNetwork.name(),
               nodeArtifacts.apply(policy.nodeArtifacts));

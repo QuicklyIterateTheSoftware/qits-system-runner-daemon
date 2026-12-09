@@ -735,6 +735,41 @@ class SlotPolicyTest {
   }
 
   /**
+   * qits-3601: a RELEASE lease sees its work volume at /work/<key> too, the path the preparer made
+   * the request's worktrees at; git finds them there by their absolute links. Never for a key that
+   * is not rel-<word>, and the preparer keeps its own one mount.
+   */
+  @Test
+  void aReleaseLeaseSeesItsWorkVolumeAtWorkKeyTooWhereThePreparerSeesIt() {
+    String volume = "qits-system-runner-work-rel-qrels-rr-1-1a2b3c4d";
+    LeaseSpec spec =
+        new LeaseSpec(RELEASE_IMAGE, stepEnv(), "1001", new Limits("4000m", null, null, null, null));
+    SlotPolicy.Mounts mounts = releaseMounts().withWorkKey(RELEASE_KEY);
+    assertEquals(RELEASE_KEY, mounts.workKey());
+    assertEquals(
+        List.of(
+            new ContainerSpec.VolumeMount(volume, "/workspace"),
+            new ContainerSpec.VolumeMount(volume, "/work/" + RELEASE_KEY)),
+        SlotPolicy.RELEASE.containerSpec(NAME, spec, mounts, null, LEASES).volumeMounts());
+    assertEquals(
+        List.of(new ContainerSpec.VolumeMount(volume, "/workspace")),
+        SlotPolicy.RELEASE
+            .containerSpec(NAME, spec, releaseMounts().withWorkKey("rel-../x"), null, LEASES)
+            .volumeMounts(),
+        "a key that could climb out is never a path");
+    assertEquals(
+        List.of(new ContainerSpec.VolumeMount(volume, "/work")),
+        SlotPolicy.PREPARER
+            .containerSpec(NAME, new LeaseSpec(RELEASE_IMAGE, Map.of(), "1001",
+                new Limits("1g", null, null, null, null)), mounts, null, LEASES)
+            .volumeMounts(),
+        "the preparer mounts the whole release work volume once");
+    assertEquals(Optional.of("/work/rel-a_b-1"), SlotPolicy.workAlias("rel-a_b-1"));
+    assertEquals(Optional.empty(), SlotPolicy.workAlias(null));
+    assertEquals(Optional.empty(), SlotPolicy.workAlias("ws-x"));
+  }
+
+  /**
    * qits-3377: CI and RELEASE differ in one place. Both put the node mirror's artifacts values in
    * the lease's environment, each with the values reached from its own networks; the agent types
    * read the routing file instead.

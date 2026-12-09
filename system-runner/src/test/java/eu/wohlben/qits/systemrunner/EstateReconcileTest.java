@@ -946,7 +946,13 @@ class EstateReconcileTest {
         volumes.add(run.get(i + 1));
       }
     }
-    assertEquals(List.of(work(RR) + ":/workspace"), volumes, "the work volume and nothing else");
+    assertEquals(
+        List.of(work(RR) + ":/workspace", work(RR) + ":/work/" + RR),
+        volumes,
+        "the work volume and nothing else, at /work/<key> too, where the preparer sees it");
+    assertTrue(
+        run.contains("qits.system.runner.mounts=" + releaseMounts(work(RR))),
+        "the second mount leaves the mounts hash as it was: a running lease is not recreated");
     assertTrue(run.contains("QITS_RELEASE_STEP=" + STEP), run::toString);
     assertFalse(run.contains("CLAUDE_CONFIG_DIR=/claude-home/.claude"));
     assertTrue(run.stream().noneMatch(e -> e.startsWith("BUILDKIT_HOST")), run::toString);

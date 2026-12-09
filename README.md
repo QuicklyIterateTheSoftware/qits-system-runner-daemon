@@ -412,8 +412,9 @@ lease per step.
   lease id.
 - **Who a command runs as**: the container's user, always. Repository code is trusted (owner
   ruling 2026-12-09), so a request's lease may take a secret, and the preparer sees the whole
-  release work volume. In the preparer a command for a request (the frame's `workVolume`, `rel-…`)
-  runs in `/work/<work key>` by default, one for no request in `/tmp`. qits-system, not the runner,
+  release work volume. A command for a request (the frame's `workVolume`, `rel-…`) runs in
+  `/work/<work key>` by default, in the preparer and in the request's own lease alike; one for no
+  request runs in the preparer's `/tmp`. qits-system, not the runner,
   limits how many run at once.
 - **Redaction fails closed**: a page is read with the longest secret's length before and after it
   (in base64, so its bytes are exact), every secret found is replaced with `***`, and a page never
@@ -433,7 +434,11 @@ lease per step.
   Two root helpers from the runner's own image make it: one makes the directory (0777, never through
   a symlink) and keeps `/work` root's and 0755, so the preparer cannot swap a request's directory
   for a link; the next mounts the bound volume once, which creates it, labelled. A request's lease
-  still mounts it at `/workspace` and the kernel shows it its own directory alone. A purge removes
+  mounts it at `/workspace` and again at `/work/<work key>` (`SlotPolicy.workAlias`): git writes
+  absolute paths into a worktree's links, so a worktree the preparer made at `/work/<work key>/…`
+  works in the request's container only at that same path. The second mount is not in the mounts
+  hash, so no running lease is recreated for it; a lease made by an older runner lacks it until
+  its next create. The kernel shows the request its own directory alone. A purge removes
   the volume, then the directory with a third helper. Without a preparer, work volumes are plain as
   before; a plain one made earlier stays plain and the preparer does not see it. Why this and not a
   volume subpath: subpath needs Docker 26 on every target and is not in the driver; mounting
