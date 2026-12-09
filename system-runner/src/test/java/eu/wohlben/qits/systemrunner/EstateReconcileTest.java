@@ -2435,6 +2435,9 @@ class EstateReconcileTest {
     start();
 
     awaitTrue(() -> pullsOf(WARM) == 1);
+    // Settled before the clock moves: docker is called before the failure is kept, and a failure
+    // kept after the advance would start its pause there, so the next estate would fall inside it.
+    awaitTrue(() -> domain.pullingSince(WARM).isEmpty());
     Thread.sleep(500);
     assertEquals(1, pullsOf(WARM), "no retry loop without an estate");
     // The next estate after the failure's pause (qits-3604) tries it again.
