@@ -36,8 +36,8 @@ import org.jboss.logging.Logger;
  * shares in the target's preparer; each is a command started, read and maybe cancelled here.
  *
  * <p><b>How a command runs.</b> A {@code START} is one {@code docker exec -i} of {@link #START}.
- * The command's environment reaches it on stdin, one {@code KEY=<base64 value>} line each: never on
- * a command line (the host's process list) and never in a file. The script exports it, makes
+ * The command, its workdir and its environment reach it on stdin as base64 of their UTF-8 bytes:
+ * never on a command line (the host's process list, and the runner's locale) and never in a file. The script exports it, makes
  * {@code <prefix><execId>/} and starts the command in the background in its own process group.
  * That shell writes the command's stdout and stderr to {@code log} (mode 0600), then its exit code
  * and the lease's OOM kill count to {@code exit}. The {@code docker exec} ends at once; the command
@@ -126,22 +126,28 @@ final class LeaseExecs {
       """;
 
   /**
-   * {@code sh -c START qits-exec <inner> <dir> <workdir> <command…>}, the environment on stdin as
-   * {@code KEY=<base64 value>} lines: export it, make the command's directory (0711; its log 0600,
-   * the state files 0644, so the container's user reads the states of every command and only its
-   * own user the log), note the OOM kill count, and start {@link #INNER} in the background as its
+   * {@code sh -c START qits-exec <inner> <dir>}, with all else on stdin (see {@link #stdinOf}): the
+   * workdir, the command and its environment. No byte of them is on a command line, so neither a
+   * secret nor the runner's locale can touch them. Export the environment, make the command's
+   * directory (0711; its log 0600, the state files 0644, so the container's user reads the states
+   * of every command and only its own user the log), note the OOM kill count, and start {@link #INNER} in the background as its
    * own process group: {@code setsid} where the image has it, else the shell's job control ({@code
    * set -m}), which busybox refuses without a terminal. Exit 71 when the id is taken, 72 when a
    * value is not base64.
    */
   static final String START =
       """
-      inner=$1; d=$2; wd=$3; shift 3
+      inner=$1; d=$2; shift 2
       umask 077
+      dec() { printf '%s' "$1" | base64 -d && printf x; }
+      wd=/
+      set --
       while IFS= read -r line; do
-        k=${line%%=*}
-        v=$(printf '%s' "${line#*=}" | base64 -d) || exit 72
-        export "$k=$v"
+        case $line in
+          '@w '*) v=$(dec "${line#@w }") || exit 72; wd=${v%x} ;;
+          '@a '*) v=$(dec "${line#@a }") || exit 72; set -- "$@" "${v%x}" ;;
+          *) v=$(dec "${line#*=}") || exit 72; export "${line%%=*}=${v%x}" ;;
+        esac
       done
       mkdir "$d" || exit 71
       chmod 0711 "$d"
@@ -377,13 +383,12 @@ final class LeaseExecs {
 
   private ExecResult start(Exec request, LeaseEntry entry, String container) {
     String workdir = request.workdir() != null ? request.workdir() : workdirOf(request, entry);
-    List<String> command =
-        new ArrayList<>(List.of("sh", "-c", START, "qits-exec", INNER, dir(request.execId())));
-    command.add(workdir);
-    command.addAll(request.argv());
+    List<String> command = List.of("sh", "-c", START, "qits-exec", INNER, dir(request.execId()));
     RunnerDocker.Result ran =
         stdinRunner.run(
-            execArgv(container, true, command), stdinOf(request.env()), docker.deadline());
+            execArgv(container, true, command),
+            stdinOf(request.env(), workdir, request.argv()),
+            docker.deadline());
     if (ran.exitCode() == 71) {
       return refused(request, "exec " + request.execId() + " exists already").orElseThrow();
     }
@@ -690,18 +695,22 @@ final class LeaseExecs {
     return argv;
   }
 
-  /** The environment as START reads it: {@code KEY=<base64 of the UTF-8 value>} lines. */
-  static String stdinOf(Map<String, String> env) {
+  /**
+   * What START reads on stdin, one line each, every value as base64 of its UTF-8 bytes: {@code @w
+   * <workdir>}, {@code @a <argument>} per argument in order, and {@code KEY=<value>} per variable
+   * (a key never starts with {@code @}). The lines are plain ASCII, so the bytes reach the
+   * container whole whatever the runner's locale or default charset.
+   */
+  static String stdinOf(Map<String, String> env, String workdir, List<String> argv) {
     StringBuilder lines = new StringBuilder();
-    env.forEach(
-        (key, value) ->
-            lines
-                .append(key)
-                .append('=')
-                .append(
-                    Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8)))
-                .append('\n'));
+    lines.append("@w ").append(base64(workdir)).append('\n');
+    argv.forEach(arg -> lines.append("@a ").append(base64(arg)).append('\n'));
+    env.forEach((key, value) -> lines.append(key).append('=').append(base64(value)).append('\n'));
     return lines.toString();
+  }
+
+  private static String base64(String value) {
+    return Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8));
   }
 
   /** The values of {@code env}'s secret variables that are long enough to redact. */

@@ -73,8 +73,9 @@ class LeaseExecsTest {
     calls = dir.resolve("calls");
     failStates = dir.resolve("fail-states");
     Path docker = dir.resolve("docker");
-    // docker exec [-i] <container> <command…>, run here as this user; every argv is logged, so a
-    // suite sees that no value of the environment is on a command line.
+    // docker exec [-i] <container> <command…>, run here as this user with an empty environment, as
+    // a container starts without the docker CLI's; every argv is logged, so a suite sees that no
+    // value is on a command line.
     Files.writeString(
         docker,
         """
@@ -94,7 +95,7 @@ class LeaseExecsTest {
             shift
             printf '%%s %%s\n' "$u" "$*" >> "%3$s"
             case "$*" in *"for id in"*) [ -f "%4$s" ] && { echo "states broke" >&2; exit 1; } ;; esac
-            exec "$@" ;;
+            exec env -i PATH="$PATH" "$@" ;;
           inspect) cat "%2$s" 2>/dev/null; exit 0 ;;
         esac
         exit 0
@@ -186,9 +187,11 @@ class LeaseExecsTest {
     env.put("QITS_STEP_TOKEN", "step-token-abcdef");
     env.put("PLAIN", "plain value with spaces");
     env.put("UNICODE", "grün");
+    env.put("NEWLINE", "ends in a newline\n");
     ExecResult started =
-        start("e1", env, "sh", "-c", "pwd; echo $PLAIN; echo $UNICODE; echo $QITS_STEP_TOKEN;"
-            + " echo $QITS_TOKEN; echo oops >&2; exit 3");
+        start("e1", env, "sh", "-c", "pwd; echo $PLAIN; echo $UNICODE; echo \"$1\";"
+            + " printf '%s|' \"$NEWLINE\"; echo; echo $QITS_STEP_TOKEN;"
+            + " echo ${QITS_TOKEN-no runner token}; echo oops >&2; exit 3", "argv", "Straße ü");
     assertEquals(DockerStatus.OK, started.status(), started::toString);
     assertEquals(
         List.of(new ExecReport("e1", ExecState.RUNNING, null, null, null)), started.execs());
@@ -199,11 +202,12 @@ class LeaseExecsTest {
 
     ExecResult page = ask(ExecOp.LOG_PAGE, "e1", null, null, null, 0L, null, true);
     assertEquals(DockerStatus.OK, page.status());
-    assertEquals(work + "\nplain value with spaces\ngrün\n***\n\noops\n", page.text(),
-        "the step's secret redacted, stderr joined; the lease's own token is not in its env");
+    String plain = "\nplain value with spaces\ngrün\nStraße ü\nends in a newline\n|\n";
+    assertEquals(work + plain + "***\nno runner token\noops\n", page.text(),
+        "UTF-8 whole, the step's secret redacted, stderr joined; no runner variable leaks in");
     assertFalse(page.more());
     assertEquals(
-        (long) (work + "\nplain value with spaces\ngrün\nstep-token-abcdef\n\noops\n")
+        (long) (work + plain + "step-token-abcdef\nno runner token\noops\n")
             .getBytes(StandardCharsets.UTF_8).length,
         page.offset(),
         "the cursor counts the log's bytes, not the redacted text's");
@@ -217,6 +221,8 @@ class LeaseExecsTest {
     String argv = Files.readString(calls);
     assertFalse(argv.contains("step-token-abcdef"), "no value on a docker command line");
     assertFalse(argv.contains("plain value"), "no value on a docker command line");
+    assertFalse(argv.contains("Straße"), "nor the command, which the runner's locale would mangle");
+    assertFalse(argv.contains(work.toString()), "nor the workdir");
     assertEquals("rwx--x--x", perms(ed("e1")), "others enter it and read its states");
     assertEquals("rw-------", perms(ed("e1").resolve("log")), "only its user reads its log");
     assertEquals("rw-r--r--", perms(ed("e1").resolve("exit")));
@@ -352,6 +358,36 @@ class LeaseExecsTest {
   }
 
   @Test
+  void aSecretWithNonAsciiBytesIsRedactedOnAPageAndAcrossItsEdge() throws Exception {
+    String value = "tökén-ßecret-ü";
+    ExecResult started = start("u1", Map.of("QITS_STEP_TOKEN", value), "sh", "-c",
+        "echo \"před $QITS_STEP_TOKEN po\"");
+    assertEquals(DockerStatus.OK, started.status(), started::toString);
+    assertEquals(new ExecReport("u1", ExecState.EXITED, 0, false, null), awaitEnd("u1"));
+    ExecResult page = ask(ExecOp.LOG_PAGE, "u1", null, null, null, 0L, null, true);
+    assertEquals("před *** po\n", page.text());
+
+    byte[] secret = value.getBytes(StandardCharsets.UTF_8);
+    byte[] log = new byte[LeaseExecs.PAGE_BYTES + 100];
+    java.util.Arrays.fill(log, (byte) 'a');
+    int at = LeaseExecs.PAGE_BYTES - 3;
+    System.arraycopy(secret, 0, log, at, secret.length);
+    LeaseExecs.Page first = LeaseExecs.cut(log, 0, 0, log.length, List.of(secret));
+    assertTrue(first.text().endsWith("a***"), "the page takes the whole secret, not half a ö");
+    assertEquals(at + secret.length, first.next());
+    int from = at + 2;
+    LeaseExecs.Page inside =
+        LeaseExecs.cut(
+            java.util.Arrays.copyOfRange(log, at, log.length),
+            from - at,
+            at,
+            log.length,
+            List.of(secret));
+    assertTrue(inside.text().startsWith("***a"), inside.text().substring(0, 10));
+    assertFalse(inside.text().contains("\uFFFD"), "no broken character where the secret was");
+  }
+
+  @Test
   void aLongLineIsCutBetweenCharactersNeverInsideOne() {
     byte[] log = new byte[LeaseExecs.PAGE_BYTES + 10];
     java.util.Arrays.fill(log, (byte) 'a');
@@ -372,11 +408,14 @@ class LeaseExecsTest {
   }
 
   @Test
-  void theEnvironmentGoesOnStdinAsBase64Lines() {
+  void theWorkdirCommandAndEnvironmentGoOnStdinAsAsciiBase64Lines() {
     Map<String, String> env = new LinkedHashMap<>();
     env.put("A", "x y");
     env.put("B", "");
-    assertEquals("A=eCB5\nB=\n", LeaseExecs.stdinOf(env));
+    env.put("C", "ü");
+    assertEquals(
+        "@w L3c=\n@a ZWNobw==\n@a w7w=\nA=eCB5\nB=\nC=w7w=\n",
+        LeaseExecs.stdinOf(env, "/w", List.of("echo", "ü")));
   }
 
   @Test

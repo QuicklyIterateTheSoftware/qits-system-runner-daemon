@@ -397,8 +397,10 @@ lease per step.
 - **Held open**: a RELEASE spec without `QITS_RELEASE_STEP` runs `SlotPolicy.HOLD_WRAPPER` (`cd
   /workspace; exec tail -f /dev/null`).
 - **Commands** (`exec` frame, `LeaseExecs`): `START` runs `docker exec -i <lease> sh
-  -c …` once. The command's environment comes on **stdin**, one `KEY=<base64 value>` line each: never
-  in an argv (the host's process list) and never in a file. The script exports it, makes
+  -c …` once. The command, its workdir and its environment come on **stdin** as ASCII lines with
+  base64 of the UTF-8 bytes (`@w <workdir>`, `@a <argument>` each, `KEY=<value>` each): never in an
+  argv (the host's process list, and the runner's locale would mangle non-ASCII) and never in a
+  file. The script exports it, makes
   `/tmp/qits-exec.<execId>/` (0711; `log` 0600, the state files 0644) and starts the command in the
   background as its own process group (`setsid`, else `set -m`), under umask 022. The command's shell writes stdout
   and stderr to `log`, then `<exit code> <oom kills>` to `exit`. The runner keeps the secret values
