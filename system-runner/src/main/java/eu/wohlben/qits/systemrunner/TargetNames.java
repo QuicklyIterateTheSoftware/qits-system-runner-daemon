@@ -128,6 +128,15 @@ final class TargetNames {
     return ID.matcher(leaseId).matches() ? Optional.of(leaseId) : Optional.empty();
   }
 
+  /** The work key of a name {@link #isWorkVolume} accepts, else empty (qits-3601). */
+  Optional<String> workKeyOf(String name) {
+    if (!isWorkVolume(name)) {
+      return Optional.empty();
+    }
+    String prefix = identity.namePrefix() + "-" + WORK + "-";
+    return Optional.of(name.substring(prefix.length(), name.length() - id8().length() - 1));
+  }
+
   String id8() {
     return targetId.substring(0, Math.min(8, targetId.length()));
   }

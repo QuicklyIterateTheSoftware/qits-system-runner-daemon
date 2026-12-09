@@ -48,6 +48,10 @@ import java.util.UUID;
  * memoryMaxBytes}, its {@code builderMemoryBytes} (qits-2503) after that, its {@code
  * builderConcurrentBuilds} (qits-2568) after that, and its {@code memoryAvailableBytes}, {@code
  * swapTotalBytes}, {@code swapFreeBytes} and {@code memoryPressureFullAvg300} (qits-2844) last.
+ * qits-3601 added three more of that kind: a lease entry's {@code memory} and {@code role}, and a
+ * lease report's {@code memoryLimitBytes}, each left out when null. The {@code exec} and {@code
+ * exec-result} frames are refused without a uuid {@code requestId}, an {@code op}, {@code status}
+ * or exec {@code state} this version knows, or a lease; an exec's {@code execs} absent is none.
  * {@code healthCheck} and {@code healthChecked} are {@link HealthWire}'s, every runner kind's.
  */
 public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage> {
@@ -103,6 +107,17 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         map.put(Field.ARGV, m.argv() == null ? null : new ArrayList<>(m.argv()));
         map.put(Field.TIMEOUT_SECONDS, m.timeoutSeconds());
       }
+      case Exec m -> {
+        map.put(Field.TYPE, Type.EXEC);
+        map.put(Field.REQUEST_ID, m.requestId().toString());
+        map.put(Field.OP, m.op().name());
+        map.put(Field.LEASE_ID, m.leaseId());
+        map.put(Field.EXEC_ID, m.execId());
+        map.put(Field.ARGV, m.argv() == null ? null : new ArrayList<>(m.argv()));
+        map.put(Field.ENV, new LinkedHashMap<>(m.env()));
+        map.put(Field.WORKDIR, m.workdir());
+        map.put(Field.OFFSET, m.offset());
+      }
       case Inventory m -> {
         map.put(Field.TYPE, Type.INVENTORY);
         List<Object> leases = new ArrayList<>();
@@ -123,6 +138,7 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
           if (report.resolversStale()) {
             lease.put(Field.RESOLVERS_STALE, true);
           }
+          putPresent(lease, Field.MEMORY_LIMIT_BYTES, report.memoryLimitBytes());
           leases.add(lease);
         }
         map.put(Field.LEASES, leases);
@@ -168,6 +184,26 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         map.put(Field.EXIT_CODE, m.exitCode());
         map.put(Field.STDERR, m.stderr());
       }
+      case ExecResult m -> {
+        map.put(Field.TYPE, Type.EXEC_RESULT);
+        map.put(Field.REQUEST_ID, m.requestId().toString());
+        map.put(Field.STATUS, m.status().name());
+        map.put(Field.DETAIL, m.detail());
+        map.put(Field.TEXT, m.text());
+        map.put(Field.OFFSET, m.offset());
+        map.put(Field.MORE, m.more());
+        List<Object> execs = new ArrayList<>();
+        for (ExecReport report : m.execs()) {
+          Map<String, Object> exec = new LinkedHashMap<>();
+          exec.put(Field.EXEC_ID, report.execId());
+          exec.put(Field.STATE, report.state().name());
+          exec.put(Field.EXIT_CODE, report.exitCode());
+          exec.put(Field.OOM_KILLED, report.oomKilled());
+          exec.put(Field.DETAIL, report.detail());
+          execs.add(exec);
+        }
+        map.put(Field.EXECS, execs);
+      }
     }
     return map;
   }
@@ -197,6 +233,25 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
               WireMaps.str(map, Field.SINCE),
               map.get(Field.ARGV) == null ? null : WireMaps.stringList(map, Field.ARGV),
               integer(map, Field.TIMEOUT_SECONDS));
+      case Type.EXEC ->
+          new Exec(
+              uuid(map, Field.REQUEST_ID),
+              constant(ExecOp.class, WireMaps.str(map, Field.OP), Field.OP),
+              required(map, Field.LEASE_ID),
+              WireMaps.str(map, Field.EXEC_ID),
+              map.get(Field.ARGV) == null ? null : WireMaps.stringList(map, Field.ARGV),
+              WireMaps.stringMap(map, Field.ENV),
+              WireMaps.str(map, Field.WORKDIR),
+              longValue(map, Field.OFFSET));
+      case Type.EXEC_RESULT ->
+          new ExecResult(
+              uuid(map, Field.REQUEST_ID),
+              constant(DockerStatus.class, WireMaps.str(map, Field.STATUS), Field.STATUS),
+              WireMaps.str(map, Field.DETAIL),
+              WireMaps.str(map, Field.TEXT),
+              longValue(map, Field.OFFSET),
+              WireMaps.boolVal(map, Field.MORE),
+              execReports(map));
       case Type.INVENTORY ->
           new Inventory(reports(map), requiredStrings(map, Field.VOLUMES), node(map));
       case Type.LOGIN_STATE ->
@@ -247,6 +302,8 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
     if (e.generation() != 0) {
       map.put(Field.GENERATION, e.generation());
     }
+    putPresent(map, Field.MEMORY, e.memory());
+    putPresent(map, Field.ROLE, e.role());
     return map;
   }
 
@@ -281,7 +338,27 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         specHash,
         WireMaps.str(map, Field.WORK_VOLUME),
         adopt,
-        generation == null ? 0 : generation);
+        generation == null ? 0 : generation,
+        WireMaps.str(map, Field.MEMORY),
+        WireMaps.str(map, Field.ROLE));
+  }
+
+  /** An exec result's {@code execs}: absent is none. */
+  private static List<ExecReport> execReports(Map<String, Object> map) {
+    List<ExecReport> reports = new ArrayList<>();
+    if (map.get(Field.EXECS) == null) {
+      return reports;
+    }
+    for (Map<String, Object> exec : objects(map, Field.EXECS)) {
+      reports.add(
+          new ExecReport(
+              required(exec, Field.EXEC_ID),
+              constant(ExecState.class, WireMaps.str(exec, Field.STATE), Field.STATE),
+              integer(exec, Field.EXIT_CODE),
+              bool(exec, Field.OOM_KILLED),
+              WireMaps.str(exec, Field.DETAIL)));
+    }
+    return reports;
   }
 
   private static List<LeaseEntry> entries(Map<String, Object> map) {
@@ -308,7 +385,8 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
               longValue(lease, Field.MEMORY_PEAK_BYTES),
               bool(lease, Field.OOM_KILLED),
               WireMaps.stringList(lease, Field.RESOLVERS),
-              WireMaps.boolVal(lease, Field.RESOLVERS_STALE)));
+              WireMaps.boolVal(lease, Field.RESOLVERS_STALE),
+              longValue(lease, Field.MEMORY_LIMIT_BYTES)));
     }
     return reports;
   }

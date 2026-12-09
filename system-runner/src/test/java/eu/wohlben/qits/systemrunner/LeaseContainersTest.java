@@ -1,6 +1,7 @@
 package eu.wohlben.qits.systemrunner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
@@ -68,6 +69,15 @@ class LeaseContainersTest {
   }
 
   @Test
+  void theMemoryLimitIsTheLastFieldAndNoneReadsAsNull() {
+    assertEquals(1073741824L, parse(HEAD + "|null|0|bridge |1073741824").memoryBytes());
+    assertNull(parse(HEAD + "|null|0|bridge |0").memoryBytes(), "0 is no limit");
+    assertNull(parse(HEAD + "|null|0|bridge |x").memoryBytes());
+    assertNull(parse(HEAD + "|null|0|bridge ").memoryBytes(), "a shorter line");
+    assertNull(LeaseContainers.memoryBytes(null));
+  }
+
+  @Test
   void theInspectAsksForTheDnsAndTheGenerationLabelInTheSameFormat() {
     assertEquals("qits.system.runner.generation", LeaseContainers.generationLabel(IDENTITY));
     LeaseContainers containers = new LeaseContainers(IDENTITY, "r1", null);
@@ -76,7 +86,8 @@ class LeaseContainersTest {
         format.endsWith(
             "|{{.State.OOMKilled}}|{{json .HostConfig.Dns}}"
                 + "|{{index .Config.Labels \"qits.system.runner.generation\"}}"
-                + "|{{range $net, $endpoint := .NetworkSettings.Networks}}{{$net}} {{end}}"),
+                + "|{{range $net, $endpoint := .NetworkSettings.Networks}}{{$net}} {{end}}"
+                + "|{{.HostConfig.Memory}}"),
         format);
   }
 

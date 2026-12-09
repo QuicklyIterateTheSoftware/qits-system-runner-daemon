@@ -32,6 +32,9 @@ import java.util.List;
  *     created before the overlay existed or while the tunnel did not answer. Only reported: the
  *     runner never recreates a lease for it, the owner does, by raising the entry's {@link
  *     LeaseEntry#generation}
+ * @param memoryLimitBytes the memory limit the container has now, as docker's {@code
+ *     HostConfig.Memory} says it (qits-3601); null when unknown or there is no container. Left out
+ *     of the wire when null
  */
 public record LeaseReport(
     String leaseId,
@@ -44,7 +47,8 @@ public record LeaseReport(
     Long memoryPeakBytes,
     Boolean oomKilled,
     List<String> resolvers,
-    boolean resolversStale) {
+    boolean resolversStale,
+    Long memoryLimitBytes) {
 
   public LeaseReport {
     if (leaseId == null || leaseId.isBlank()) {
@@ -54,6 +58,34 @@ public record LeaseReport(
       throw new IllegalArgumentException("a lease report has no state");
     }
     resolvers = resolvers == null ? List.of() : List.copyOf(resolvers);
+  }
+
+  /** A report without the memory limit: the shape before qits-3601. */
+  public LeaseReport(
+      String leaseId,
+      LeaseState state,
+      String specHash,
+      Integer exitCode,
+      String detail,
+      Long oomKills,
+      Long oomEvents,
+      Long memoryPeakBytes,
+      Boolean oomKilled,
+      List<String> resolvers,
+      boolean resolversStale) {
+    this(
+        leaseId,
+        state,
+        specHash,
+        exitCode,
+        detail,
+        oomKills,
+        oomEvents,
+        memoryPeakBytes,
+        oomKilled,
+        resolvers,
+        resolversStale,
+        null);
   }
 
   /** A report without the resolvers: the shape before qits-2091 — none, and not stale. */

@@ -73,6 +73,19 @@ public final class SystemRunnerProtocol {
   /** The work key every RELEASE lease's volume starts with (qits-3372): {@code rel-<request>}. */
   public static final String RELEASE_WORK_KEY_PREFIX = "rel-";
 
+  /**
+   * The {@link LeaseEntry#role} of a target's standing release preparer (qits-3601): one RELEASE
+   * lease per target that offers release memory. It mounts the target's whole release work volume
+   * at {@link #PREPARER_WORK_DIR}, restarts when it dies, and holds no release memory.
+   */
+  public static final String ROLE_PREPARER = "PREPARER";
+
+  /** Where the preparer sees every request's work directory, as {@code <this>/<work key>}. */
+  public static final String PREPARER_WORK_DIR = "/work";
+
+  /** At most this many commands run at once in one lease ({@link Exec}, qits-3601). */
+  public static final int MAX_RUNNING_EXECS = 4;
+
   /** An {@code adopt} naming something outside the retired runners' patterns. */
   public static final String ADOPT_NOT_ALLOWED = "adopt name not allowed";
 
@@ -124,12 +137,15 @@ public final class SystemRunnerProtocol {
     public static final String SIGN_IN_CODE = "signInCode";
     public static final String SIGN_IN_CANCEL = "signInCancel";
     public static final String DOCKER = "docker";
+    // qits-3601: a command in a running lease
+    public static final String EXEC = "exec";
     // runner -> qits-system
     public static final String INVENTORY = "inventory";
     public static final String LOGIN_STATE = "loginState";
     public static final String HEALTH_CHECKED = "healthChecked";
     public static final String SIGN_IN_PROGRESS = "signInProgress";
     public static final String DOCKER_RESULT = "docker-result";
+    public static final String EXEC_RESULT = "exec-result";
 
     /** Every target type — what {@link SystemRunnerCodec#types()} answers. */
     public static final Set<String> ALL =
@@ -141,11 +157,13 @@ public final class SystemRunnerProtocol {
             SIGN_IN_CODE,
             SIGN_IN_CANCEL,
             DOCKER,
+            EXEC,
             INVENTORY,
             LOGIN_STATE,
             HEALTH_CHECKED,
             SIGN_IN_PROGRESS,
-            DOCKER_RESULT);
+            DOCKER_RESULT,
+            EXEC_RESULT);
 
     private Type() {}
   }
@@ -169,6 +187,8 @@ public final class SystemRunnerProtocol {
     public static final String ADOPT = "adopt";
     // a lease entry, qits-2091: left out when 0
     public static final String GENERATION = "generation";
+    // a lease entry, qits-3601: each left out when null (MEMORY is the spec's key below)
+    public static final String ROLE = "role";
     // adopt
     public static final String CONTAINER = "container";
     public static final String VOLUME = "volume";
@@ -210,6 +230,8 @@ public final class SystemRunnerProtocol {
     // inventory, qits-2091: a lease report's resolvers — left out when empty, and false
     public static final String RESOLVERS = "resolvers";
     public static final String RESOLVERS_STALE = "resolversStale";
+    // inventory, qits-3601: a lease report's memory limit, left out when null
+    public static final String MEMORY_LIMIT_BYTES = "memoryLimitBytes";
     // loginState (VOLUME above)
     public static final String CLAUDE = "claude";
     public static final String KIMI = "kimi";
@@ -234,6 +256,14 @@ public final class SystemRunnerProtocol {
     public static final String BODY = "body";
     public static final String TRUNCATED = "truncated";
     public static final String STDERR = "stderr";
+    // exec and exec-result, qits-3601 (REQUEST_ID, OP, ARGV, ENV, LEASE_ID, STATUS, DETAIL, STATE,
+    // EXIT_CODE and OOM_KILLED above)
+    public static final String EXEC_ID = "execId";
+    public static final String WORKDIR = "workdir";
+    public static final String OFFSET = "offset";
+    public static final String TEXT = "text";
+    public static final String MORE = "more";
+    public static final String EXECS = "execs";
     // the Hello capabilities extension
     public static final String SLOTS = "slots";
     public static final String ENGINE_ID = "engineId";

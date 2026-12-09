@@ -1,0 +1,80 @@
+package eu.wohlben.qits.systemrunner.protocol;
+
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * qits-system → runner: one operation on the commands of a running lease (qits-3601), answered by
+ * exactly one {@link ExecResult} with the same {@code requestId}. Nothing of it is kept in the
+ * estate: the environment travels once, in the {@link ExecOp#START} frame, and the runner holds
+ * its values only in memory, to redact them from the command's log.
+ *
+ * @param requestId the asker's id, echoed in the answer
+ * @param op what to do
+ * @param leaseId the lease whose container runs the command
+ * @param execId the command; null only for {@link ExecOp#STATES}
+ * @param argv {@link ExecOp#START}: the command; else null
+ * @param env {@link ExecOp#START}: environment for this command alone; else empty. Never printed
+ *     by {@link #toString()}
+ * @param workdir {@link ExecOp#START}: where it runs; null for {@code /workspace}
+ * @param offset {@link ExecOp#LOG_PAGE}: the byte offset to read the log from; else null
+ */
+public record Exec(
+    UUID requestId,
+    ExecOp op,
+    String leaseId,
+    String execId,
+    List<String> argv,
+    Map<String, String> env,
+    String workdir,
+    Long offset)
+    implements SystemRunnerMessage {
+
+  public Exec {
+    if (requestId == null) {
+      throw new IllegalArgumentException("an exec request has no requestId");
+    }
+    if (op == null) {
+      throw new IllegalArgumentException("an exec request has no op");
+    }
+    if (leaseId == null || leaseId.isBlank()) {
+      throw new IllegalArgumentException("an exec request names no lease");
+    }
+    if (op != ExecOp.STATES && (execId == null || execId.isBlank())) {
+      throw new IllegalArgumentException("an exec request names no exec");
+    }
+    if (op == ExecOp.START && (argv == null || argv.isEmpty())) {
+      throw new IllegalArgumentException("an exec start has no command");
+    }
+    if (offset != null && offset < 0) {
+      throw new IllegalArgumentException("an exec log offset is negative: " + offset);
+    }
+    argv = argv == null ? null : List.copyOf(argv);
+    env = env == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(env));
+  }
+
+  /** Every field but the environment's values: a frame in a log line never carries a secret. */
+  @Override
+  public String toString() {
+    return "Exec[requestId="
+        + requestId
+        + ", op="
+        + op
+        + ", leaseId="
+        + leaseId
+        + ", execId="
+        + execId
+        + ", argv="
+        + argv
+        + ", env="
+        + env.keySet()
+        + ", workdir="
+        + workdir
+        + ", offset="
+        + offset
+        + "]";
+  }
+}

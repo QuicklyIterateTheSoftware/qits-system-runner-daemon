@@ -25,6 +25,8 @@ import eu.wohlben.qits.systemrunner.protocol.Docker;
 import eu.wohlben.qits.systemrunner.protocol.DockerResult;
 import eu.wohlben.qits.systemrunner.protocol.DockerStatus;
 import eu.wohlben.qits.systemrunner.protocol.Estate;
+import eu.wohlben.qits.systemrunner.protocol.Exec;
+import eu.wohlben.qits.systemrunner.protocol.ExecResult;
 import eu.wohlben.qits.systemrunner.protocol.HealthCheck;
 import eu.wohlben.qits.systemrunner.protocol.HealthChecked;
 import eu.wohlben.qits.systemrunner.protocol.Inventory;
@@ -39,10 +41,12 @@ import eu.wohlben.qits.systemrunner.protocol.SignInCancel;
 import eu.wohlben.qits.systemrunner.protocol.SignInCode;
 import eu.wohlben.qits.systemrunner.protocol.SignInProgress;
 import eu.wohlben.qits.systemrunner.protocol.SignInState;
+import eu.wohlben.qits.systemrunner.protocol.SlotType;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerAck;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerCapabilities;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerCodec;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerMessage;
+import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -197,6 +201,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   private final ThreadPoolExecutor dockerWork;
 
   private final DockerOperations dockerOps;
+  private final ReleaseWork releaseWork;
+  private final LeaseExecs execs;
 
   /** The build plane under the environment's settings alone: what every {@code Ack} merges over. */
   private final BuildPlane basePlane;
@@ -628,6 +634,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             unlessClosing(pullWork), unlessClosing(warmWork), this::reconvergeSoon, clock);
     this.dockerWork = daemonPool("system-runner-docker", DOCKER_THREADS);
     this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker);
+    this.releaseWork =
+        new ReleaseWork(
+            identity, settings.runnerId(), docker, volumes, NodeMirrorPlane.ownImage(docker));
+    this.execs = new LeaseExecs(docker, names, containers, this::entryOf, LeaseExecs.BASE);
     this.platformDns = new PlatformDns(docker, resolvConf);
     this.mirror =
         new NodeMirrorPlane(
@@ -683,7 +693,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             leaseNetwork,
             loginProbe.firstRun(),
             () -> ack.probeImage(),
-            mirror::artifactsFor);
+            mirror::artifactsFor,
+            releaseWork);
     this.nodeResolvers = new NodeResolvers(platformDns, nodeTunnel, clock);
     this.healthChecks = new HealthChecks(docker.deadline().multipliedBy(3));
     TargetHealthChecks.registerDefaults(
@@ -1139,6 +1150,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       case SignInCode code -> signIns.code(code);
       case SignInCancel cancel -> signIns.cancel(cancel);
       case Docker request -> onDocker(request, session);
+      case Exec request -> onExec(request, session);
       default ->
           // inventory, loginState, healthChecked, signInProgress and docker-result are runner →
           // server; a host
@@ -1424,6 +1436,18 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       failures.keySet().retainAll(listed);
       pullingDetails.keySet().retainAll(listed);
       sendInventory(session, false);
+      // qits-3601: request volumes are bound into the release work volume while a preparer runs,
+      // and a command's secrets are kept only while its lease runs
+      Set<String> running = new LinkedHashSet<>();
+      boolean preparer = false;
+      for (LeaseEntry entry : e.leases()) {
+        if (entry.desired() == DesiredState.RUNNING) {
+          running.add(entry.leaseId());
+          preparer |= entry.slotType() == SlotType.RELEASE && entry.preparer();
+        }
+      }
+      releaseWork.active(preparer);
+      execs.retain(running);
       if (stopOutside(listed, session)) {
         session.own().reconcile(listed);
       }
@@ -1507,6 +1531,14 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       if (here.contains(volume) || purged.contains(volume)) {
         continue;
       }
+      if (releaseWork.active() && key.startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX)) {
+        // qits-3601: bound into the release work volume, where the preparer reaches it
+        releaseWork
+            .ensure(session.driver(), key, docker.deadline())
+            .ifPresent(
+                why -> LOG.warnf("system-runner could not make the work volume %s: %s", volume, why));
+        continue;
+      }
       ContainersDriver.OpResult made =
           volumes.ensureWork(session.driver(), key, docker.deadline());
       if (made.ok()) {
@@ -1554,7 +1586,13 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         LOG.infof("system-runner purged %s", volume);
       } else if (!TargetVolumes.absent(gone.detail())) {
         LOG.warnf("system-runner could not purge %s: %s", volume, gone.detail());
+        continue;
       }
+      // qits-3601: a bound request volume's data is its directory in the release work volume
+      names
+          .workKeyOf(volume)
+          .filter(key -> key.startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX))
+          .ifPresent(key -> releaseWork.remove(key, docker.deadline()));
     }
   }
 
@@ -1660,6 +1698,62 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
           session,
           DockerResult.of(request.requestId(), DockerStatus.FAILED, "the runner is stopping"));
     }
+  }
+
+  /**
+   * An {@code exec} request (qits-3601), run on the docker frames' threads ({@link LeaseExecs}) and
+   * answered with exactly one {@code exec-result} on the session it came on, as {@link #onDocker}.
+   */
+  private void onExec(Exec request, RunnerSession session) {
+    if (decommissioning) {
+      sendExec(
+          session,
+          ExecResult.of(
+              request.requestId(), DockerStatus.REFUSED, "the target is being decommissioned"));
+      return;
+    }
+    try {
+      dockerWork.execute(
+          () ->
+              sendExec(
+                  session,
+                  closing
+                      ? ExecResult.of(
+                          request.requestId(), DockerStatus.FAILED, "the runner is stopping")
+                      : execs.answer(request)));
+    } catch (RejectedExecutionException stopping) {
+      sendExec(
+          session,
+          ExecResult.of(request.requestId(), DockerStatus.FAILED, "the runner is stopping"));
+    }
+  }
+
+  /** An {@code exec-result}; dropped when the socket it answers went away. */
+  private static void sendExec(RunnerSession session, ExecResult result) {
+    try {
+      session.send(result);
+    } catch (RuntimeException e) {
+      LOG.debugf("system-runner could not send an exec result: %s", e.getMessage());
+    }
+  }
+
+  /** The latest estate's entry for {@code leaseId}, if it has one. */
+  private Optional<LeaseEntry> entryOf(String leaseId) {
+    Estate e = estate;
+    if (e == null) {
+      return Optional.empty();
+    }
+    return e.leases().stream().filter(entry -> entry.leaseId().equals(leaseId)).findFirst();
+  }
+
+  /** The release work, for a suite. */
+  ReleaseWork releaseWork() {
+    return releaseWork;
+  }
+
+  /** The commands in leases, for a suite. */
+  LeaseExecs execs() {
+    return execs;
   }
 
   /** A {@code docker-result}; dropped when the socket it answers went away. */
@@ -1898,7 +1992,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
               m.memoryPeakBytes(),
               state == LeaseState.EXITED ? seen.oomKilled() : null,
               seen.dns(),
-              resolversStale));
+              resolversStale,
+              state == LeaseState.EXITED ? null : seen.memoryBytes()));
     }
     warnStale(stale, choice);
     warnOffNetwork(offNetwork);
@@ -1920,7 +2015,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
                       seen.memoryPeakBytes(),
                       null,
                       seen.resolvers(),
-                      seen.resolversStale()));
+                      seen.resolversStale(),
+                      seen.memoryLimitBytes()));
         });
     Set<String> volumesHere = new TreeSet<>();
     Estate e = estate;

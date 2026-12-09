@@ -199,7 +199,176 @@ class SystemRunnerCodecTest {
         new Docker(R1, DockerOp.EXEC, LEASE_CONTAINER, null, null, List.of("ls", "-la", "/"), 60),
         new DockerResult(R1, DockerStatus.OK, "[]", false, null, null),
         new DockerResult(R1, DockerStatus.OK, "total 0\n", true, 2, "ls: oops"),
-        DockerResult.of(R1, DockerStatus.NOT_FOUND, "no container x of this target"));
+        DockerResult.of(R1, DockerStatus.NOT_FOUND, "no container x of this target"),
+        new Exec(
+            R1,
+            ExecOp.START,
+            L1,
+            "e1",
+            List.of("make", "build"),
+            Map.of("QITS_TOKEN", "t"),
+            "/workspace/repo",
+            null),
+        new Exec(R1, ExecOp.STATES, L1, null, null, null, null, null),
+        new Exec(R1, ExecOp.LOG_PAGE, L1, "e1", null, Map.of(), null, 4096L),
+        new ExecResult(
+            R1,
+            DockerStatus.OK,
+            null,
+            "",
+            null,
+            false,
+            List.of(
+                new ExecReport("e1", ExecState.RUNNING, null, null, null),
+                new ExecReport("e2", ExecState.EXITED, 137, true, "killed"))),
+        new ExecResult(R1, DockerStatus.OK, null, "line\n", 5L, true, List.of()),
+        ExecResult.of(R1, DockerStatus.NOT_FOUND, "no exec e9 in lease " + L1));
+  }
+
+  // --- commands in a lease, a lease's memory and the preparer (qits-3601) -----------------------
+
+  @Test
+  void anExecStartIsSpelledInRecordOrderAndNeverPrintsItsEnvironment() {
+    Exec start =
+        new Exec(
+            R1, ExecOp.START, L1, "e1", List.of("make"), Map.of("QITS_TOKEN", "s3cr3t"), "/w", null);
+    assertJson(
+        "{\"type\":\"exec\",\"requestId\":\""
+            + R1
+            + "\",\"op\":\"START\",\"leaseId\":\""
+            + L1
+            + "\",\"execId\":\"e1\",\"argv\":[\"make\"],\"env\":{\"QITS_TOKEN\":\"s3cr3t\"},"
+            + "\"workdir\":\"/w\",\"offset\":null}",
+        start);
+    assertFalse(start.toString().contains("s3cr3t"), start::toString);
+    assertTrue(start.toString().contains("QITS_TOKEN"), start::toString);
+  }
+
+  @Test
+  void anExecResultIsSpelledInRecordOrderAndAbsentExecsAreNone() {
+    assertJson(
+        "{\"type\":\"exec-result\",\"requestId\":\""
+            + R1
+            + "\",\"status\":\"OK\",\"detail\":null,\"text\":\"\",\"offset\":null,"
+            + "\"more\":false,\"execs\":[{\"execId\":\"e1\",\"state\":\"EXITED\","
+            + "\"exitCode\":0,\"oomKilled\":false,\"detail\":null}]}",
+        new ExecResult(
+            R1,
+            DockerStatus.OK,
+            null,
+            null,
+            null,
+            false,
+            List.of(new ExecReport("e1", ExecState.EXITED, 0, false, null))));
+    ExecResult bare =
+        (ExecResult)
+            CODEC.decode(Map.of("type", "exec-result", "requestId", R1.toString(), "status", "OK"));
+    assertEquals(List.of(), bare.execs());
+    assertEquals("", bare.text());
+  }
+
+  @Test
+  void anExecFrameWithoutItsKeysIsMalformed() {
+    String r = R1.toString();
+    assertMalformed(Map.of("type", "exec", "requestId", r, "op", "START", "execId", "e1"));
+    assertMalformed(Map.of("type", "exec", "requestId", r, "op", "START", "leaseId", L1));
+    assertMalformed(
+        Map.of("type", "exec", "requestId", r, "op", "START", "leaseId", L1, "execId", "e1"));
+    assertMalformed(Map.of("type", "exec", "requestId", r, "op", "LOG_PAGE", "leaseId", L1));
+    assertMalformed(Map.of("type", "exec", "requestId", r, "op", "EXPLODE", "leaseId", L1));
+    assertMalformed(Map.of("type", "exec", "requestId", "nope", "op", "STATES", "leaseId", L1));
+    assertMalformed(
+        Map.of(
+            "type", "exec", "requestId", r, "op", "LOG_PAGE", "leaseId", L1, "execId", "e1",
+            "offset", -1));
+    assertMalformed(Map.of("type", "exec-result", "requestId", r));
+    assertMalformed(
+        Map.of(
+            "type", "exec-result", "requestId", r, "status", "OK", "execs",
+            List.of(Map.of("execId", "e1", "state", "LOST"))));
+    assertMalformed(
+        Map.of(
+            "type", "exec-result", "requestId", r, "status", "OK", "execs",
+            List.of(Map.of("state", "RUNNING"))));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new ExecResult(null, DockerStatus.OK, null, null, null, false, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new ExecResult(R1, null, null, null, null, false, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new Exec(null, ExecOp.STATES, L1, null, null, null, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new Exec(R1, null, L1, null, null, null, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new Exec(R1, ExecOp.STATES, " ", null, null, null, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new Exec(R1, ExecOp.START, L1, "e1", List.of(), null, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new ExecReport("e1", null, null, null, null));
+  }
+
+  @Test
+  void aLeaseEntrysMemoryAndRoleAreSpelledLastAndLeftOutWhenNull() {
+    LeaseEntry preparer =
+        new LeaseEntry(
+            L1,
+            SlotType.RELEASE,
+            DesiredState.RUNNING,
+            new LeaseSpec(DESK_IMAGE, Map.of(), "1001", new Limits("1024m", null, null, null, null)),
+            "h",
+            null,
+            null,
+            0,
+            "2048m",
+            SystemRunnerProtocol.ROLE_PREPARER);
+    Estate estate = new Estate(List.of(preparer), List.of());
+    assertEquals(estate, CODEC.decode(CODEC.encode(estate)));
+    Map<?, ?> wire = (Map<?, ?>) ((List<?>) CODEC.encode(estate).get("leases")).getFirst();
+    assertEquals(
+        List.of(
+            "leaseId", "slotType", "desired", "spec", "specHash", "workVolume", "adopt", "memory",
+            "role"),
+        List.copyOf(wire.keySet()));
+    assertTrue(preparer.preparer());
+    LeaseEntry plain =
+        new LeaseEntry(L2, SlotType.RELEASE, DesiredState.ENDED, null, null, null, null, 0, " ", "");
+    assertNull(plain.memory());
+    assertNull(plain.role());
+    assertFalse(plain.preparer());
+    Map<?, ?> plainWire =
+        (Map<?, ?>)
+            ((List<?>) CODEC.encode(new Estate(List.of(plain), List.of())).get("leases")).getFirst();
+    assertFalse(plainWire.containsKey("memory"));
+    assertFalse(plainWire.containsKey("role"));
+  }
+
+  @Test
+  void aLeaseReportsMemoryLimitIsSpelledLastAndLeftOutWhenNull() {
+    LeaseReport report =
+        new LeaseReport(
+            L1, LeaseState.RUNNING, "h", null, null, null, null, null, null, List.of(), false,
+            1073741824L);
+    Inventory inventory = new Inventory(List.of(report), List.of());
+    assertEquals(inventory, CODEC.decode(CODEC.encode(inventory)));
+    Map<?, ?> wire = (Map<?, ?>) ((List<?>) CODEC.encode(inventory).get("leases")).getFirst();
+    assertEquals(1073741824L, ((Number) wire.get("memoryLimitBytes")).longValue());
+    Map<?, ?> without =
+        (Map<?, ?>)
+            ((List<?>)
+                    CODEC
+                        .encode(
+                            new Inventory(
+                                List.of(new LeaseReport(L1, LeaseState.RUNNING, "h", null, null)),
+                                List.of()))
+                        .get("leases"))
+                .getFirst();
+    assertFalse(without.containsKey("memoryLimitBytes"));
   }
 
   @Test

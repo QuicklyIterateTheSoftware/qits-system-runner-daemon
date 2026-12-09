@@ -253,6 +253,10 @@ final class TargetVolumes {
    * them recreates no CI lease that runs.
    */
   String mountsHash(SlotPolicy policy, String workVolume) {
+    if (policy.preparer()) {
+      // qits-3601: the preparer mounts the release work volume alone
+      return hash(String.join("\n", "PREPARER", workVolume == null ? "-" : workVolume));
+    }
     if (!policy.agentVolumes() && policy.workVolume) {
       // qits-3372: a RELEASE lease mounts its work volume alone
       return hash(String.join("\n", policy.type.name(), workVolume == null ? "-" : workVolume));

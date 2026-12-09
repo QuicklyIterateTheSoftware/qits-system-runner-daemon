@@ -70,11 +70,30 @@ final class LeaseContainers {
       Boolean oomKilled,
       List<String> dns,
       long generation,
-      List<String> networks) {
+      List<String> networks,
+      Long memoryBytes) {
 
     Seen {
       dns = dns == null ? List.of() : List.copyOf(dns);
       networks = networks == null ? List.of() : List.copyOf(networks);
+    }
+
+    /** A container read without its memory limit (qits-3601): none said. */
+    Seen(
+        String id,
+        String leaseId,
+        String status,
+        int exitCode,
+        String slotType,
+        String specHash,
+        String mounts,
+        Boolean oomKilled,
+        List<String> dns,
+        long generation,
+        List<String> networks) {
+      this(
+          id, leaseId, status, exitCode, slotType, specHash, mounts, oomKilled, dns, generation,
+          networks, null);
     }
 
     /** A container read without its networks: none said. */
@@ -140,7 +159,8 @@ final class LeaseContainers {
             + "\"}}|{{.State.OOMKilled}}|{{json .HostConfig.Dns}}|{{index .Config.Labels \""
             + generationLabel(identity)
             + "\"}}|"
-            + NETWORKS_FORMAT;
+            + NETWORKS_FORMAT
+            + "|{{.HostConfig.Memory}}";
   }
 
   /** {@code qits.system.runner.slot-type}. */
@@ -258,7 +278,7 @@ final class LeaseContainers {
 
   /**
    * {@code
-   * <id>|<status>|<exitCode>|<leaseId>|<slotType>|<specHash>|<mounts>|<oomKilled>|<dns>|<generation>|<networks>};
+   * <id>|<status>|<exitCode>|<leaseId>|<slotType>|<specHash>|<mounts>|<oomKilled>|<dns>|<generation>|<networks>|<memory>};
    * empty when it is not a lease container. A label the container lacks reads as null, and so does
    * an {@code oomKilled} that is neither {@code true} nor {@code false}; a {@code dns} that is not
    * a JSON array of strings reads as none, a generation that is no non-negative number as {@code
@@ -286,7 +306,24 @@ final class LeaseContainers {
             bool(nullable(fields, 7)),
             dns(nullable(fields, 8)),
             generation(nullable(fields, 9)),
-            networks(nullable(fields, 10))));
+            networks(nullable(fields, 10)),
+            memoryBytes(nullable(fields, 11))));
+  }
+
+  /**
+   * {@code {{.HostConfig.Memory}}} (qits-3601): the container's memory limit in bytes; null for
+   * none ({@code 0}), absent, or not a number.
+   */
+  static Long memoryBytes(String value) {
+    if (value == null) {
+      return null;
+    }
+    try {
+      long bytes = Long.parseLong(value);
+      return bytes > 0 ? bytes : null;
+    } catch (NumberFormatException notANumber) {
+      return null;
+    }
   }
 
   /**

@@ -11,13 +11,17 @@ import eu.wohlben.qits.runner.toolkit.RunnerSession;
 import eu.wohlben.qits.systemrunner.protocol.Adopt;
 import eu.wohlben.qits.systemrunner.protocol.DesiredState;
 import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
+import eu.wohlben.qits.systemrunner.protocol.LeaseSpec;
 import eu.wohlben.qits.systemrunner.protocol.LeaseState;
+import eu.wohlben.qits.systemrunner.protocol.Limits;
 import eu.wohlben.qits.systemrunner.protocol.SlotImages;
+import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -139,6 +143,7 @@ final class LeaseLauncher {
   private final ClaudeFirstRun firstRun;
   private final Supplier<String> probeImage;
   private final Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts;
+  private final ReleaseWork releaseWork;
 
   /**
    * @param leaseNetwork the network WORKSPACE, DESK and AGENT leases run on (qits-2269)
@@ -149,6 +154,8 @@ final class LeaseLauncher {
    *     spec's, by its type's {@link SlotPolicy.NodeArtifacts} (qits-3004, qits-3377, {@link
    *     NodeMirrorPlane#artifactsFor}); empty while not routed and for a type that reads them
    *     itself
+   * @param releaseWork the target's release work (qits-3601): the preparer's volume, and the
+   *     request volumes bound into it while the estate has a preparer
    */
   LeaseLauncher(
       RunnerIdentity identity,
@@ -163,7 +170,9 @@ final class LeaseLauncher {
       LeaseNetwork leaseNetwork,
       ClaudeFirstRun firstRun,
       Supplier<String> probeImage,
-      Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts) {
+      Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts,
+      ReleaseWork releaseWork) {
+    this.releaseWork = releaseWork;
     this.identity = identity;
     this.docker = docker;
     this.names = names;
@@ -187,7 +196,10 @@ final class LeaseLauncher {
     if (entry.adopt() != null) {
       return entry.adopt().volume();
     }
-    SlotPolicy policy = SlotPolicy.of(entry.slotType());
+    SlotPolicy policy = SlotPolicy.of(entry);
+    if (policy.preparer()) {
+      return releaseWork.volume();
+    }
     return policy.workVolume ? volumes.work(entry.workVolume()) : null;
   }
 
@@ -197,7 +209,7 @@ final class LeaseLauncher {
       return end(entry.leaseId(), session);
     }
     String leaseId = entry.leaseId();
-    SlotPolicy policy = SlotPolicy.of(entry.slotType());
+    SlotPolicy policy = SlotPolicy.of(entry);
     Optional<String> refused =
         policy.refusal(entry, images).or(() -> LegacyAdoption.refusal(entry));
     if (refused.isPresent()) {
@@ -220,6 +232,7 @@ final class LeaseLauncher {
         && entry.generation() == seen.get().generation()) {
       LeaseContainers.Seen s = seen.get();
       if (s.running()) {
+        resize(entry, s, name);
         return Outcome.of(LeaseState.RUNNING);
       }
       return s.starting() ? Outcome.of(LeaseState.STARTING) : Outcome.exited(s.exitCode());
@@ -255,6 +268,69 @@ final class LeaseLauncher {
       }
     }
     return create(entry, policy, name, workVolume, mounts, session);
+  }
+
+  /**
+   * The entry's {@link LeaseEntry#memory} applied to its running container with {@code docker
+   * update} when docker reports another limit (qits-3601): swap at twice the memory, as docker
+   * gives a container created with a memory limit alone. Never recreates the container; a failure
+   * is logged and tried again at the next convergence, and the inventory keeps reporting the limit
+   * the container has.
+   */
+  private void resize(LeaseEntry entry, LeaseContainers.Seen seen, String name) {
+    Long wanted = bytes(entry.memory());
+    if (wanted == null || wanted.equals(seen.memoryBytes())) {
+      return;
+    }
+    RunnerDocker.Result updated =
+        docker.run(DockerArgv.updateMemory(docker.binary(), name, wanted, wanted * 2));
+    if (updated.ok()) {
+      LOG.infof(
+          "system-runner set lease %s's memory to %s (was %s bytes)",
+          entry.leaseId(), entry.memory(), seen.memoryBytes());
+    } else {
+      LOG.warnf(
+          "system-runner could not set lease %s's memory to %s: %s",
+          entry.leaseId(), entry.memory(), brief(updated.detail()));
+    }
+  }
+
+  /**
+   * Docker's size format in bytes: a whole number with an optional {@code b}, {@code k}, {@code
+   * m} or {@code g}, in either case. Null for null or anything else.
+   */
+  static Long bytes(String size) {
+    if (size == null) {
+      return null;
+    }
+    String s = size.strip().toLowerCase(Locale.ROOT);
+    long unit = 1;
+    if (!s.isEmpty()) {
+      switch (s.charAt(s.length() - 1)) {
+        case 'b' -> s = s.substring(0, s.length() - 1);
+        case 'k' -> {
+          unit = 1L << 10;
+          s = s.substring(0, s.length() - 1);
+        }
+        case 'm' -> {
+          unit = 1L << 20;
+          s = s.substring(0, s.length() - 1);
+        }
+        case 'g' -> {
+          unit = 1L << 30;
+          s = s.substring(0, s.length() - 1);
+        }
+        default -> {
+          // bytes
+        }
+      }
+    }
+    try {
+      long n = Long.parseLong(s);
+      return n > 0 && n <= Long.MAX_VALUE / unit / 2 ? n * unit : null;
+    } catch (NumberFormatException notASize) {
+      return null;
+    }
   }
 
   /** Why a lease's container is recreated, for the log line: the spec first, then its volumes. */
@@ -325,6 +401,16 @@ final class LeaseLauncher {
     }
   }
 
+  /**
+   * Whether a RELEASE lease's work volume is made bound into the release work volume: while the
+   * estate has a preparer ({@link ReleaseWork#active}, qits-3601).
+   */
+  private boolean bound(LeaseEntry entry) {
+    return releaseWork.active()
+        && entry.workVolume() != null
+        && entry.workVolume().startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX);
+  }
+
   /** Stop and remove the lease's container, if there is one: the lease is over. */
   Outcome end(String leaseId, RunnerSession session) {
     String name;
@@ -388,12 +474,24 @@ final class LeaseLauncher {
           new SlotPolicy.Build(
               plane.names().network(), plane.names().address(), plane.concurrentBuilds());
     }
+    // qits-3601: the entry's memory, when it has one, replaces the spec's, so a recreate keeps a
+    // resize; swap is docker's default for it, twice the memory, as docker update sets it
+    LeaseSpec spec = entry.spec();
+    if (entry.memory() != null) {
+      Limits l = spec.limits();
+      spec =
+          new LeaseSpec(
+              spec.image(),
+              spec.env(),
+              spec.user(),
+              new Limits(entry.memory(), null, l.pidsLimit(), l.cpus(), l.oomScoreAdj()));
+    }
     ContainerSpec container;
     try {
       container =
           policy.containerSpec(
               name,
-              entry.spec(),
+              spec,
               volumes.mounts(workVolume),
               build,
               leaseNetwork.name(),
@@ -405,12 +503,26 @@ final class LeaseLauncher {
     if (notYet.isPresent()) {
       return notYet.get();
     }
-    if (policy.workVolume && entry.adopt() == null) {
-      ContainersDriver.OpResult work = volumes.ensureWork(driver, entry.workVolume(), deadline);
-      if (!work.ok()) {
+    if (policy.preparer()) {
+      ContainersDriver.OpResult root = releaseWork.ensureRoot(driver, deadline);
+      if (!root.ok()) {
         return failed(
             leaseId,
-            "docker could not create the volume " + workVolume + ": " + brief(work.detail()));
+            "docker could not create the volume " + workVolume + ": " + brief(root.detail()));
+      }
+    } else if (policy.workVolume && entry.adopt() == null) {
+      if (bound(entry)) {
+        Optional<String> notBound = releaseWork.ensure(driver, entry.workVolume(), deadline);
+        if (notBound.isPresent()) {
+          return failed(leaseId, notBound.get());
+        }
+      } else {
+        ContainersDriver.OpResult work = volumes.ensureWork(driver, entry.workVolume(), deadline);
+        if (!work.ok()) {
+          return failed(
+              leaseId,
+              "docker could not create the volume " + workVolume + ": " + brief(work.detail()));
+        }
       }
     }
     if (plane != null) {

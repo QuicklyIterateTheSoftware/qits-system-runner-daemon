@@ -359,7 +359,7 @@ the request's work volume, which already holds its checkouts and dependencies. N
 or cleaned up around it.
 
 - **The step**: the spec's environment carries the script as `QITS_RELEASE_STEP`; a spec without it
-  is `FAILED`. The container's command is fixed by the policy: `/bin/sh -c` a short wrapper
+  is held open for commands (see below, qits-3601). The container's command is fixed by the policy: `/bin/sh -c` a short wrapper
   (`SlotPolicy.STEP_WRAPPER`) that goes to `/workspace`, joins stderr to stdout, and `exec`s `bash
   -c "$QITS_RELEASE_STEP"` (`sh -c` where the image has no bash), as qits-ci-daemon picks its shell.
   The script is read from the environment by the shell, never spelled into the argv.
@@ -388,6 +388,50 @@ The known limits:
   from its timestamp plus 1 ns).
 - **A container removed by hand while its lease is still `RUNNING` is run again** at the next
   convergence, as any lease is. A step is only as safe to repeat as its script.
+
+### Commands in a release lease, memory in place, and the preparer (qits-3601)
+
+qits-release runs the steps of one request one after another in **one** container, instead of one
+lease per step.
+
+- **Held open**: a RELEASE spec without `QITS_RELEASE_STEP` runs `SlotPolicy.HOLD_WRAPPER` (`cd
+  /workspace; exec tail -f /dev/null`).
+- **Commands** (`exec` frame, `LeaseExecs`): `START` runs `docker exec <lease> sh -c …` once. It
+  exports the command's own environment, makes `/tmp/qits-exec/<execId>/` (0700), and starts the
+  command in the background as its own process group (`setsid`, else `set -m`). The command's shell
+  writes stdout and stderr to `log`, then `<exit code> <oom kills>` to `exit`. The environment's
+  values are in the `docker exec` argv for that one call only; the long-lived shell's command line
+  holds none, nothing writes them to a file, and the runner keeps the secret ones in memory only to
+  redact the log, until the lease ends. `STATES` reads every command's state from its files
+  (EXITED, CANCELLED, RUNNING, FAILED — a shell that died without an exit record). OOM killed is exit
+  137 while the lease's `memory.events` `oom_kill` rose. `LOG_PAGE` answers at most 256 KiB from a
+  byte offset, whole lines, redacted, with the next offset and whether more is there. `CANCEL` sends
+  TERM to the process group, waits 10 s, then KILL. Only into a RUNNING RELEASE lease of the
+  estate, named by its lease id.
+- **Memory in place**: an entry's `memory` (docker's size format) replaces the spec's limit at
+  create, and on a running container the runner applies it with `docker update --memory <m>
+  --memory-swap <2m>` when docker reports another limit. It is not in the spec hash, so nothing is
+  recreated. The inventory reports the container's limit as `memoryLimitBytes`.
+- **The preparer**: an entry with `role: PREPARER` is one standing RELEASE lease per target. Its
+  policy (`SlotPolicy.PREPARER`) is RELEASE's, but it mounts the target's release work volume
+  `qits-system-runner-release-work-<id8>` whole at `/work`, restarts unless stopped, and runs
+  `PREPARER_WRAPPER`: its `QITS_RELEASE_STEP` in `/work`, or held open for commands.
+- **Bound request volumes** (`ReleaseWork`): while the estate has a running preparer, a request's
+  work volume is made as a local volume bound to `<release work>/<work key>` (`type=none,o=bind`).
+  Two root helpers from the runner's own image make it: one makes the directory (0777, never through
+  a symlink) and keeps `/work` root's and 0755, so the preparer cannot swap a request's directory
+  for a link; the next mounts the bound volume once, which creates it, labelled. A request's lease
+  still mounts it at `/workspace` and the kernel shows it its own directory alone. A purge removes
+  the volume, then the directory with a third helper. Without a preparer, work volumes are plain as
+  before; a plain one made earlier stays plain and the preparer does not see it. Why this and not a
+  volume subpath: subpath needs Docker 26 on every target and is not in the driver; mounting
+  docker's volume directory into the preparer would show it every volume on the host.
+
+Limits: the preparer must not follow symlinks between request directories (a request's code can
+plant one in its own directory). Processes of one container run as one user and can read each
+other's environment, so a command with a token should not run beside repository code in the same
+lease. A runner restart forgets the secrets it held, so a log page read after it is not redacted of
+a command's own environment (the lease's own secrets still are).
 - **No image builds**: a RELEASE lease has no build plane and no `BUILDKIT_HOST`.
 - **No caches**: the request's volume holds its dependencies; nothing of the node's is shared.
 - **Dependencies through the node mirror** (qits-3377): a step gets no token, and the platform's
@@ -877,6 +921,8 @@ frames are this repository's (`SystemRunnerCodec`).
     signInCode{signInId, code}   signInCancel{signInId}          (loginState after SUCCEEDED)
     docker{requestId, op, name, tail, since, argv, timeoutSeconds} → docker-result{requestId, status, body,
            truncated, exitCode, stderr}
+    exec{requestId, op, leaseId, execId, argv, env{}, workdir, offset} → exec-result{requestId, status,
+           detail, text, offset, more, execs:[{execId, state, exitCode, oomKilled, detail}]}
     upgrade{…} … retire{…} … quarantined{…} … reinstated{…}
 
 `slotType` is `CI|WORKSPACE|DESK|AGENT|RELEASE`, `desired` `RUNNING|ENDED`, `state`
@@ -918,6 +964,12 @@ every RELEASE lease; the `estate`'s `workVolumes`, always written after `warmIma
 as empty; and the `docker` op `LOG_PAGE`. A runner before qits-3372 refuses an estate that names
 RELEASE and a `docker` frame that asks `LOG_PAGE`, so qits-system grants RELEASE only on a target an
 operator gave release memory, and an operator does that only on a runner that runs them.
+
+qits-3601 adds, with no capability bump: a lease entry's `memory` and `role` and a lease report's
+`memoryLimitBytes`, each left out while null; and the `exec`/`exec-result` frames (`op`
+`START|STATES|LOG_PAGE|CANCEL`, exec `state` `RUNNING|EXITED|FAILED|CANCELLED`). A runner before it
+drops an `exec` frame unanswered and ignores the new fields: a resize is not applied, and a RELEASE
+lease without a step script — the preparer too — is FAILED. So release the runner first.
 
 ## Layout
 

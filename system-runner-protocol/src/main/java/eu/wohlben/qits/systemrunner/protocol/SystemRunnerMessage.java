@@ -19,8 +19,10 @@ public sealed interface SystemRunnerMessage extends RunnerMessage
         SignInCode,
         SignInCancel,
         Docker,
+        Exec,
         Inventory,
         LoginState,
         HealthChecked,
         SignInProgress,
-        DockerResult {}
+        DockerResult,
+        ExecResult {}

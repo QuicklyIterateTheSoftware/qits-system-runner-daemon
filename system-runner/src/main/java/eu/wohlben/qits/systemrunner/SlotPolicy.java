@@ -35,13 +35,18 @@ import java.util.Set;
  *                     + qits-private (*)              + qits-private (*)       + qits-private (*)    + qits-private (*)    + qits-private (*)
  *   BUILDKIT_HOST     injected                        never                    never                 never                 never
  *   QITS_CI_BUILDER_SLOTS injected                    never                    never                 never                 never
- *   command           the image's                     the image's              the image's           the image's           STEP_WRAPPER: QITS_RELEASE_STEP once
+ *   command           the image's                     the image's              the image's           the image's           STEP_WRAPPER: QITS_RELEASE_STEP once,
+ *                                                                                                                       or HOLD_WRAPPER without it (qits-3601)
  *   cap-drop / nnp    yes / yes                       no / no                  no / no               no / no               yes / yes
  *   --init            yes                             yes                      yes                   yes                   yes
  *   restart           no                              no                       unless-stopped        unless-stopped        no
  *   on ENDED          container removed               container removed, work volume kept
  *
  *   resolvers         the node's (+)                  the node's (+)           the node's (+)        the node's (+)
+ *
+ *   PREPARER (qits-3601): a RELEASE lease with role PREPARER. RELEASE in every cell but these: the
+ *   target's release work volume whole at /work instead of a request's at /workspace, restart
+ *   unless-stopped, and PREPARER_WRAPPER as its command.
  *
  *   (*) where the node's daemon has qits-private, qits-dns's VIP the first resolver
  *   (+) qits-dns's VIP first with (*); else 100.96.0.1 first where the node tunnel's DNS answers
@@ -207,6 +212,32 @@ enum SlotPolicy {
       RunNetwork.LEASE,
       SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX,
       true,
+      NodeArtifacts.LEASE_NETWORK),
+  /**
+   * A target's standing release preparer (qits-3601): a RELEASE lease whose {@link
+   * LeaseEntry#role} is {@link SystemRunnerProtocol#ROLE_PREPARER}. RELEASE's hardening and
+   * network, but the target's whole release work volume at {@link
+   * SystemRunnerProtocol#PREPARER_WORK_DIR} — every request's directory — and {@code --restart
+   * unless-stopped}, since it serves every request and must not stay down. It runs {@link
+   * #PREPARER_WRAPPER}. It is the one container that mounts that volume whole; a request's own
+   * lease sees only its directory, through a volume bound to it ({@link ReleaseWork}).
+   */
+  PREPARER(
+      SlotType.RELEASE,
+      true,
+      false,
+      false,
+      List.of(),
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      RunNetwork.LEASE,
+      null,
+      false,
       NodeArtifacts.LEASE_NETWORK);
 
   /** Where the credential volume lands. */
@@ -243,6 +274,36 @@ enum SlotPolicy {
           + "exec sh -c \"$"
           + SystemRunnerProtocol.RELEASE_STEP
           + "\"\n";
+
+  /**
+   * The command a RELEASE lease runs when its spec has no {@link SystemRunnerProtocol#RELEASE_STEP}
+   * (qits-3601): it holds the container open in {@code /workspace}, and the owner runs each step in
+   * it as a command of its own ({@link LeaseExecs}).
+   */
+  static final String HOLD_WRAPPER = "cd " + WORKSPACE_TARGET + " || exit\nexec tail -f /dev/null\n";
+
+  /**
+   * The preparer's command (qits-3601), as {@code /bin/sh -c <this>}: in {@link
+   * SystemRunnerProtocol#PREPARER_WORK_DIR}, stderr joined to stdout; its spec's {@link
+   * SystemRunnerProtocol#RELEASE_STEP} with bash where the image has it, else sh — or, without
+   * one, it holds the container open for commands of the owner's ({@link LeaseExecs}).
+   */
+  static final String PREPARER_WRAPPER =
+      "cd "
+          + SystemRunnerProtocol.PREPARER_WORK_DIR
+          + " || exit\n"
+          + "exec 2>&1\n"
+          + "if [ -n \"$"
+          + SystemRunnerProtocol.RELEASE_STEP
+          + "\" ]; then\n"
+          + "  if command -v bash >/dev/null 2>&1; then exec bash -c \"$"
+          + SystemRunnerProtocol.RELEASE_STEP
+          + "\"; fi\n"
+          + "  exec sh -c \"$"
+          + SystemRunnerProtocol.RELEASE_STEP
+          + "\"\n"
+          + "fi\n"
+          + "exec tail -f /dev/null\n";
 
   /** Docker's default network: the one a CI lease runs on. */
   static final String NETWORK = "bridge";
@@ -402,6 +463,16 @@ enum SlotPolicy {
     this.nodeArtifacts = nodeArtifacts;
   }
 
+  /** The policy of {@code entry}: {@link #PREPARER} for a release preparer, else its type's. */
+  static SlotPolicy of(LeaseEntry entry) {
+    return entry.slotType() == SlotType.RELEASE && entry.preparer() ? PREPARER : of(entry.slotType());
+  }
+
+  /** Whether this is the release preparer's policy (qits-3601). */
+  boolean preparer() {
+    return this == PREPARER;
+  }
+
   /** The policy of {@code type}. */
   static SlotPolicy of(SlotType type) {
     return switch (type) {
@@ -422,7 +493,8 @@ enum SlotPolicy {
    * Why a RUNNING {@code entry} may not run under this policy, as the {@code FAILED} detail; empty
    * when it may. In this order: a type this runner version does not run, an image outside the
    * type's prefix, no user or root, a policy-owned environment key, a missing or misshapen work
-   * key. Legacy adoption's names are {@link LegacyAdoption}'s.
+   * key. A RELEASE spec without a step script is no longer refused (qits-3601): it is a lease the
+   * owner runs commands in. Legacy adoption's names are {@link LegacyAdoption}'s.
    */
   Optional<String> refusal(LeaseEntry entry, SlotImages images) {
     if (!enabled) {
@@ -449,16 +521,6 @@ enum SlotPolicy {
         return Optional.of("spec env " + key + " is set by the " + type + " slot policy");
       }
     }
-    if (step) {
-      String script = spec.env().get(SystemRunnerProtocol.RELEASE_STEP);
-      if (script == null || script.isBlank()) {
-        return Optional.of(
-            "a "
-                + type
-                + " lease needs its step script in spec env "
-                + SystemRunnerProtocol.RELEASE_STEP);
-      }
-    }
     if (workVolume) {
       String key = entry.workVolume();
       if (key == null
@@ -481,7 +543,8 @@ enum SlotPolicy {
 
   /**
    * The driver's spec of a lease container under this policy. Only for an entry {@link #refusal}
-   * passed. The spec's network is {@link #runNetwork}'s — the lease network for WORKSPACE, DESK and
+   * passed. A RELEASE spec without a step script is held open ({@link #HOLD_WRAPPER}, qits-3601).
+   * The spec's network is {@link #runNetwork}'s — the lease network for WORKSPACE, DESK and
    * AGENT (qits-2269), {@code bridge} for CI — the {@code docker create}'s {@code --network}, with
    * no extra network and no resolver: a CI lease's build network is {@link #networks}' and joined
    * by the runner's own connect ({@link BuildPlane#connect}) between the create and the start
@@ -577,7 +640,14 @@ enum SlotPolicy {
       b.mount(mounts.workVolume(), WORKSPACE_TARGET);
     }
     if (step) {
-      b.entrypoint("/bin/sh").args("-c", STEP_WRAPPER);
+      // qits-3601: without a step script the container is held open for the owner's commands
+      String script = spec.env().get(SystemRunnerProtocol.RELEASE_STEP);
+      b.entrypoint("/bin/sh")
+          .args("-c", script == null || script.isBlank() ? HOLD_WRAPPER : STEP_WRAPPER);
+    }
+    if (preparer()) {
+      b.mount(mounts.workVolume(), SystemRunnerProtocol.PREPARER_WORK_DIR);
+      b.entrypoint("/bin/sh").args("-c", PREPARER_WRAPPER);
     }
     if (credentialHome) {
       // The node's, not this lease's: the driver keeps the two apart for what a removal reads.

@@ -20,6 +20,13 @@ package eu.wohlben.qits.systemrunner.protocol;
  *     so a lease is made to pick up what the runner decides only at create (its resolvers) without
  *     a spec change. {@code 0} is none, and a container without the label reads as {@code 0}, so
  *     nothing is recreated until the owner raises it; never negative
+ * @param memory the memory limit the container should have now, in docker's size format ({@code
+ *     512m}), or null for the spec's own (qits-3601). It is not part of the spec hash: the runner
+ *     applies a change with {@code docker update} and never recreates the container for it. Left
+ *     out of the wire when null
+ * @param role what the lease is for beyond its slot type, or null for an ordinary lease
+ *     (qits-3601). {@link SystemRunnerProtocol#ROLE_PREPARER} is a target's standing release
+ *     preparer. Left out of the wire when null; a runner that does not know a role ignores it
  */
 public record LeaseEntry(
     String leaseId,
@@ -29,7 +36,9 @@ public record LeaseEntry(
     String specHash,
     String workVolume,
     Adopt adopt,
-    long generation) {
+    long generation,
+    String memory,
+    String role) {
 
   public LeaseEntry {
     if (leaseId == null || leaseId.isBlank()) {
@@ -52,6 +61,26 @@ public record LeaseEntry(
     if (generation < 0) {
       throw new IllegalArgumentException("a lease entry's generation is negative: " + generation);
     }
+    memory = memory == null || memory.isBlank() ? null : memory;
+    role = role == null || role.isBlank() ? null : role;
+  }
+
+  /** An entry without a memory override or a role: the shape before qits-3601. */
+  public LeaseEntry(
+      String leaseId,
+      SlotType slotType,
+      DesiredState desired,
+      LeaseSpec spec,
+      String specHash,
+      String workVolume,
+      Adopt adopt,
+      long generation) {
+    this(leaseId, slotType, desired, spec, specHash, workVolume, adopt, generation, null, null);
+  }
+
+  /** Whether this entry is a target's standing release preparer (qits-3601). */
+  public boolean preparer() {
+    return SystemRunnerProtocol.ROLE_PREPARER.equals(role);
   }
 
   /** An entry without a generation: the shape before qits-2091, generation {@code 0}. */

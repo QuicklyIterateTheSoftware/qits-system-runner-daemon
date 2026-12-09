@@ -1,0 +1,232 @@
+package eu.wohlben.qits.systemrunner;
+
+import eu.wohlben.qits.containers.driver.ContainersDriver;
+import eu.wohlben.qits.containers.driver.docker.DockerArgv;
+import eu.wohlben.qits.containers.driver.docker.HostRunArgv;
+import eu.wohlben.qits.containers.driver.spec.HostRunSpec;
+import eu.wohlben.qits.runner.toolkit.RunnerDocker;
+import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
+import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
+import java.time.Duration;
+import java.util.List;
+import java.util.Optional;
+import java.util.function.Supplier;
+import org.jboss.logging.Logger;
+
+/**
+ * The target's release work (qits-3601): where the standing preparer reaches every request's
+ * checkout, while a request's own lease reaches its own alone.
+ *
+ * <p><b>The shape.</b> One volume per target, {@code qits-system-runner-release-work-<id8>}, holds
+ * one directory per request, {@code <work key>/}. The preparer mounts it whole at {@code /work}.
+ * A request's work volume, {@code qits-system-runner-work-<work key>-<id8>}, is then not a volume
+ * of its own data but a local volume bound to that directory ({@code type=none,o=bind,device=
+ * <mountpoint>/<work key>}): a request's lease mounts it at {@code /workspace} as before, and the
+ * kernel shows it that directory and nothing above it. Repository code runs in a request's lease,
+ * so it must never see another request's files; the preparer runs the platform's own code.
+ *
+ * <p><b>Why not the alternatives.</b> A volume subpath mount ({@code volume-subpath}) needs Docker
+ * 26 on every target and is not in the driver yet. Mounting docker's volume directory into the
+ * preparer would show it every volume on the host. A bound volume works on every Docker version,
+ * needs nothing new of the driver, and leaves a request's container spec as it was.
+ *
+ * <p><b>Made by two short helpers</b> from the runner's own image, root and {@code --rm}: one makes
+ * the directory (refusing a symlink there) and keeps {@code /work} itself root's and 0755, so the
+ * preparer cannot put a symlink in a request's place; the second mounts the bound volume once,
+ * which makes it, labelled as any work volume. A purge removes the volume as before, then the
+ * directory with a third helper.
+ *
+ * <p>Only while the estate has a preparer: without one a work volume is a plain volume, as before.
+ * A plain one made earlier stays plain and is not seen by the preparer.
+ */
+final class ReleaseWork {
+
+  private static final Logger LOG = Logger.getLogger(ReleaseWork.class);
+
+  /** The node volume's purpose: {@code qits-system-runner-release-work-<id8>}. */
+  static final String PURPOSE = "release-work";
+
+  /** Where a helper mounts the release work volume. */
+  static final String ROOT = SystemRunnerProtocol.PREPARER_WORK_DIR;
+
+  /** {@code sh -c MKDIR sh <key>}: the request's directory, never through a symlink. */
+  static final String MKDIR =
+      "set -e\n"
+          + "chown 0:0 "
+          + ROOT
+          + "\nchmod 0755 "
+          + ROOT
+          + "\nd="
+          + ROOT
+          + "/$1\n"
+          + "if [ -L \"$d\" ]; then echo \"$d is a symlink\" >&2; exit 1; fi\n"
+          + "mkdir -p \"$d\"\n"
+          + "chmod 0777 \"$d\"\n";
+
+  /** {@code sh -c REMOVE sh <key>}: the request's directory, gone. */
+  static final String REMOVE = "rm -rf -- \"" + ROOT + "/$1\"\n";
+
+  private final RunnerIdentity identity;
+  private final String targetId;
+  private final RunnerDocker docker;
+  private final TargetVolumes volumes;
+  private final Supplier<Optional<String>> ownImage;
+  private volatile boolean active;
+
+  ReleaseWork(
+      RunnerIdentity identity,
+      String targetId,
+      RunnerDocker docker,
+      TargetVolumes volumes,
+      Supplier<Optional<String>> ownImage) {
+    this.identity = identity;
+    this.targetId = targetId;
+    this.docker = docker;
+    this.volumes = volumes;
+    this.ownImage = ownImage;
+  }
+
+  /** Whether the latest estate has a running preparer: request volumes are made bound then. */
+  boolean active() {
+    return active;
+  }
+
+  /** Set by each estate: whether it has a running preparer. */
+  void active(boolean active) {
+    this.active = active;
+  }
+
+  /** {@code qits-system-runner-release-work-<id8>}. */
+  String volume() {
+    return identity.nodeVolume(targetId, PURPOSE);
+  }
+
+  /** The release work volume, labelled with the runner's ownership label; idempotent. */
+  ContainersDriver.OpResult ensureRoot(ContainersDriver driver, Duration deadline) {
+    return volumes.ensureNode(driver, volume(), deadline);
+  }
+
+  /**
+   * The work volume of {@code workKey}, bound to its directory in the release work volume. Nothing
+   * when it exists already, bound or plain. Empty when it is there, else why not.
+   */
+  Optional<String> ensure(ContainersDriver driver, String workKey, Duration deadline) {
+    String name;
+    try {
+      name = volumes.work(workKey);
+      if (TargetVolumes.exists(docker, name)) {
+        return Optional.empty();
+      }
+    } catch (RuntimeException e) {
+      return Optional.of(e.getMessage());
+    }
+    ContainersDriver.OpResult root = ensureRoot(driver, deadline);
+    if (!root.ok()) {
+      return Optional.of(
+          "docker could not create the volume " + volume() + ": " + LeaseLauncher.brief(root.detail()));
+    }
+    Optional<String> image = ownImage.get();
+    if (image.isEmpty()) {
+      return Optional.of(
+          "system-runner knows no image of its own to make the release work directory with");
+    }
+    RunnerDocker.Result where =
+        docker.run(DockerArgv.volumeInspect(docker.binary(), volume(), "{{.Mountpoint}}"));
+    String mountpoint = where.stdout() == null ? "" : where.stdout().strip();
+    if (!where.ok() || !mountpoint.startsWith("/")) {
+      return Optional.of(
+          "docker did not say where " + volume() + " is: " + LeaseLauncher.brief(where.detail()));
+    }
+    RunnerDocker.Result made = docker.run(mkdirArgv(image.get(), workKey), deadline);
+    if (!made.ok()) {
+      return Optional.of(
+          "could not make the release work directory " + workKey + ": "
+              + LeaseLauncher.brief(made.detail()));
+    }
+    RunnerDocker.Result bound =
+        docker.run(bindArgv(image.get(), name, mountpoint + "/" + workKey, workKey), deadline);
+    if (!bound.ok()) {
+      return Optional.of(
+          "docker could not create the volume " + name + ": " + LeaseLauncher.brief(bound.detail()));
+    }
+    LOG.infof("system-runner made the work volume %s, bound to %s/%s", name, volume(), workKey);
+    return Optional.empty();
+  }
+
+  /**
+   * The directory of {@code workKey} removed, after its purge removed its volume. Nothing when
+   * there is no release work volume. Never throws; a failure is logged.
+   */
+  void remove(String workKey, Duration deadline) {
+    try {
+      if (!TargetVolumes.exists(docker, volume())) {
+        return;
+      }
+      volumes.work(workKey); // the key must be one a name can hold
+      Optional<String> image = ownImage.get();
+      if (image.isEmpty()) {
+        LOG.warnf("system-runner kept the release work directory %s: no image of its own", workKey);
+        return;
+      }
+      RunnerDocker.Result gone = docker.run(removeArgv(image.get(), workKey), deadline);
+      if (!gone.ok()) {
+        LOG.warnf(
+            "system-runner could not remove the release work directory %s: %s",
+            workKey, gone.detail());
+      }
+    } catch (RuntimeException e) {
+      LOG.warnf("system-runner could not remove the release work directory %s: %s", workKey, e);
+    }
+  }
+
+  /** The helper that makes the directory: root, the release work volume at {@link #ROOT}. */
+  List<String> mkdirArgv(String image, String workKey) {
+    return HostRunArgv.render(
+        docker.binary(),
+        helper(image)
+            .volume(volume() + ":" + ROOT)
+            .entrypoint("/bin/sh")
+            .args("-c", MKDIR, "sh", workKey)
+            .build());
+  }
+
+  /** The helper that removes the directory. */
+  List<String> removeArgv(String image, String workKey) {
+    return HostRunArgv.render(
+        docker.binary(),
+        helper(image)
+            .volume(volume() + ":" + ROOT)
+            .entrypoint("/bin/sh")
+            .args("-c", REMOVE, "sh", workKey)
+            .build());
+  }
+
+  /**
+   * The helper whose one mount makes the bound work volume: docker creates a named volume a mount
+   * names with its driver options when it does not exist, labelled as {@link
+   * TargetVolumes#ensureWork} labels one.
+   */
+  List<String> bindArgv(String image, String name, String device, String workKey) {
+    String mount =
+        "type=volume,source="
+            + name
+            + ",target=/v,volume-driver=local,volume-opt=type=none,volume-opt=o=bind,"
+            + "volume-opt=device="
+            + device
+            + ",volume-label="
+            + identity.ownerLabel()
+            + "="
+            + targetId
+            + ",volume-label="
+            + identity.driverNamespace()
+            + TargetVolumes.WORK_KEY_LABEL_SUFFIX
+            + "="
+            + workKey;
+    return HostRunArgv.render(
+        docker.binary(), helper(image).mount(mount).entrypoint("/bin/true").build());
+  }
+
+  private HostRunSpec.Builder helper(String image) {
+    return HostRunSpec.removed(image).label(identity.ownerLabel(), targetId);
+  }
+}

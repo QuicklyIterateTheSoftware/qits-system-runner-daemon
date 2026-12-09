@@ -970,19 +970,22 @@ class SlotPolicyTest {
   }
 
   @Test
-  void aReleaseLeaseNeedsItsStepScript() {
+  void aReleaseLeaseWithoutAStepScriptIsHeldOpenForTheOwnersCommands() {
     for (String none : new String[] {null, "", "  "}) {
       Map<String, String> env = env();
       if (none != null) {
         env.put(SystemRunnerProtocol.RELEASE_STEP, none);
       }
-      assertTrue(
-          SlotPolicy.RELEASE
-              .refusal(entry(SlotType.RELEASE, spec(RELEASE_IMAGE, env, "1001"), RELEASE_KEY), IMAGES)
-              .orElseThrow()
-              .contains("needs its step script in spec env QITS_RELEASE_STEP"),
-          String.valueOf(none));
+      LeaseSpec spec = spec(RELEASE_IMAGE, env, "1001");
+      assertEquals(
+          Optional.empty(),
+          SlotPolicy.RELEASE.refusal(entry(SlotType.RELEASE, spec, RELEASE_KEY), IMAGES),
+          "qits-3601: no step script is a lease the owner runs commands in");
+      ContainerSpec c = SlotPolicy.RELEASE.containerSpec(NAME, spec, releaseMounts(), LEASES);
+      assertEquals(List.of("/bin/sh"), c.entrypoint(), String.valueOf(none));
+      assertEquals(List.of("-c", SlotPolicy.HOLD_WRAPPER), c.args(), String.valueOf(none));
     }
+    assertEquals("cd /workspace || exit\nexec tail -f /dev/null\n", SlotPolicy.HOLD_WRAPPER);
     assertEquals(
         Optional.empty(),
         SlotPolicy.WORKSPACE.refusal(
@@ -994,6 +997,96 @@ class SlotPolicyTest {
             .entrypoint()
             .isEmpty(),
         "and none gets the wrapper, whatever its environment says");
+  }
+
+  // --- the preparer (qits-3601) ------------------------------------------------------------------
+
+  private static LeaseEntry preparerEntry(LeaseSpec spec) {
+    return new LeaseEntry(
+        "p1",
+        SlotType.RELEASE,
+        DesiredState.RUNNING,
+        spec,
+        "h1",
+        null,
+        null,
+        0,
+        null,
+        SystemRunnerProtocol.ROLE_PREPARER);
+  }
+
+  @Test
+  void aPreparerIsReleaseWithTheWholeReleaseWorkVolumeAndARestart() {
+    LeaseSpec spec =
+        new LeaseSpec(RELEASE_IMAGE, env(), "1001", new Limits("1024m", null, null, null, null));
+    assertEquals(SlotPolicy.PREPARER, SlotPolicy.of(preparerEntry(spec)));
+    assertEquals(SlotPolicy.RELEASE, SlotPolicy.of(entry(SlotType.RELEASE, spec, RELEASE_KEY)));
+    assertEquals(
+        SlotPolicy.WORKSPACE,
+        SlotPolicy.of(
+            new LeaseEntry(
+                "w1", SlotType.WORKSPACE, DesiredState.RUNNING, spec, "h", "ws-1", null, 0, null,
+                SystemRunnerProtocol.ROLE_PREPARER)),
+        "the role means something on a RELEASE lease alone");
+    SlotPolicy p = SlotPolicy.PREPARER;
+    assertTrue(p.preparer());
+    assertFalse(SlotPolicy.RELEASE.preparer());
+    assertEquals(SlotType.RELEASE, p.type);
+    assertFalse(p.workVolume, "no request's work key");
+    assertFalse(p.step);
+    assertTrue(p.restartUnlessStopped, "it serves every request: it comes back when it dies");
+    assertTrue(p.lifecycle().restartsUnlessStopped());
+    assertTrue(p.capDropAll);
+    assertTrue(p.noNewPrivileges);
+    assertTrue(p.init);
+    assertFalse(p.agentVolumes());
+    assertEquals(Optional.empty(), p.refusal(preparerEntry(spec), IMAGES), "no work key needed");
+    assertTrue(
+        p.refusal(preparerEntry(spec(WS_IMAGE, env(), "1001")), IMAGES).isPresent(),
+        "a release image alone");
+    assertTrue(
+        p.refusal(preparerEntry(spec(RELEASE_IMAGE, env(), "0")), IMAGES).isPresent(),
+        "never root");
+
+    SlotPolicy.Mounts mounts =
+        new SlotPolicy.Mounts(
+            "qits-system-runner-release-work-1a2b3c4d",
+            "qits_shared_dot_claude",
+            "qits_shared_m2",
+            "qits_shared_pnpm",
+            "qits-system-runner-ci-git-1a2b3c4d",
+            "qits-system-runner-ci-daemon-1a2b3c4d",
+            "qits-system-runner-node-git-1a2b3c4d");
+    ContainerSpec c = p.containerSpec(NAME, spec, mounts, LEASES);
+    assertEquals(
+        List.of(new ContainerSpec.VolumeMount("qits-system-runner-release-work-1a2b3c4d", "/work")),
+        c.volumeMounts(),
+        "the release work volume whole, and nothing else of the node's");
+    assertEquals(List.of(), c.sharedMounts());
+    assertEquals(List.of("/bin/sh"), c.entrypoint());
+    assertEquals(List.of("-c", SlotPolicy.PREPARER_WRAPPER), c.args());
+    assertEquals(
+        new ContainerSpec.SecurityPosture(true, true, "1024m", null, null, null, null),
+        c.security());
+    assertEquals(LEASES, c.network());
+  }
+
+  @Test
+  void thePreparerWrapperRunsItsStepInWorkOrHoldsTheContainerOpen(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path work) throws Exception {
+    String wrapper = SlotPolicy.PREPARER_WRAPPER.replace("/work", work.toString());
+    ProcessBuilder pb = new ProcessBuilder("/bin/sh", "-c", wrapper);
+    pb.environment().put(SystemRunnerProtocol.RELEASE_STEP, "pwd; echo err >&2; exit 4");
+    Process p = pb.start();
+    String out = new String(p.getInputStream().readAllBytes());
+    assertEquals(4, p.waitFor());
+    assertEquals(work + "\nerr\n", out);
+    assertTrue(SlotPolicy.PREPARER_WRAPPER.endsWith("exec tail -f /dev/null\n"));
+    ProcessBuilder held = new ProcessBuilder("/bin/sh", "-c", wrapper);
+    held.environment().remove(SystemRunnerProtocol.RELEASE_STEP);
+    Process h = held.start();
+    assertFalse(h.waitFor(300, java.util.concurrent.TimeUnit.MILLISECONDS), "held open");
+    h.destroyForcibly().waitFor();
   }
 
   @Test

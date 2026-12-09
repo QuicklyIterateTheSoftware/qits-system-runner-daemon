@@ -26,6 +26,9 @@ import eu.wohlben.qits.runner.toolkit.testing.FakeRunnerHost;
 import eu.wohlben.qits.systemrunner.protocol.Adopt;
 import eu.wohlben.qits.systemrunner.protocol.DesiredState;
 import eu.wohlben.qits.systemrunner.protocol.Estate;
+import eu.wohlben.qits.systemrunner.protocol.Exec;
+import eu.wohlben.qits.systemrunner.protocol.ExecOp;
+import eu.wohlben.qits.systemrunner.protocol.ExecResult;
 import eu.wohlben.qits.systemrunner.protocol.Docker;
 import eu.wohlben.qits.systemrunner.protocol.DockerOp;
 import eu.wohlben.qits.systemrunner.protocol.DockerResult;
@@ -53,6 +56,7 @@ import eu.wohlben.qits.systemrunner.protocol.SystemRunnerBinary;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerCapabilities;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerCodec;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerMessage;
+import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
 import io.vertx.core.Vertx;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1019,6 +1023,175 @@ class EstateReconcileTest {
     assertTrue(docker.volumes().containsKey(work(RR)));
     host.send(new Estate(List.of(), List.of(work(RR)), List.of(), List.of()));
     awaitTrue(() -> !docker.volumes().containsKey(work(RR)));
+  }
+
+  // ---- commands, memory in place and the preparer (qits-3601) ---------------------------------
+
+  private static final String RELEASE_WORK = "qits-system-runner-release-work-r1";
+
+  private static LeaseEntry preparer(String leaseId, String hash) {
+    return new LeaseEntry(
+        leaseId,
+        SlotType.RELEASE,
+        DesiredState.RUNNING,
+        new LeaseSpec(RELEASE_IMAGE, env(), "1001", new Limits("1024m", null, null, null, null)),
+        hash,
+        null,
+        null,
+        0,
+        null,
+        SystemRunnerProtocol.ROLE_PREPARER);
+  }
+
+  private static LeaseEntry pipeline(String leaseId, String hash, String memory) {
+    return new LeaseEntry(
+        leaseId,
+        SlotType.RELEASE,
+        DesiredState.RUNNING,
+        new LeaseSpec(RELEASE_IMAGE, env(), "1001", new Limits("1g", null, null, null, null)),
+        hash,
+        RR,
+        null,
+        0,
+        memory,
+        null);
+  }
+
+  @Test
+  void aPreparerRunsWithTheWholeReleaseWorkVolumeAndComesBackWhenItDies() throws Exception {
+    estateThenAck(preparer(L1, H1));
+    start();
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    List<String> run = runOf(lease(L1));
+    assertEquals(RELEASE_WORK + ":/work", run.get(run.indexOf("-v") + 1));
+    assertEquals(1, run.stream().filter("-v"::equals).count(), "the release work volume alone");
+    assertEquals("unless-stopped", run.get(run.indexOf("--restart") + 1));
+    assertTrue(run.contains("--cap-drop=ALL"), run::toString);
+    assertEquals("1024m", run.get(run.indexOf("--memory") + 1));
+    assertEquals(
+        List.of("--entrypoint", "/bin/sh", RELEASE_IMAGE, "-c", SlotPolicy.PREPARER_WRAPPER),
+        run.subList(run.size() - 5, run.size()));
+    assertTrue(
+        run.contains(
+            "qits.system.runner.mounts="
+                + new TargetVolumes(IDENTITY, TARGET, ExternalVolumes.NONE)
+                    .mountsHash(SlotPolicy.PREPARER, RELEASE_WORK)),
+        run::toString);
+    assertEquals(Map.of("qits.system.runner", TARGET), docker.volumes().get(RELEASE_WORK));
+    awaitTrue(() -> domain.releaseWork().active());
+  }
+
+  @Test
+  void aRequestBesideAPreparerNeedsTheRunnersOwnImageForItsBoundVolume() throws Exception {
+    docker.answerFor("volume-inspect", work(RR), 1, "", "Error: No such volume: " + work(RR));
+    estateThenAck(preparer(L1, H1), pipeline(L2, H2, null));
+    start();
+
+    Inventory failed =
+        awaitInventory(i -> leaseOf(i, L2, r -> r.state() == LeaseState.FAILED));
+    assertTrue(
+        report(failed, L2).detail().contains("no image of its own"), report(failed, L2)::detail);
+    assertFalse(docker.volumes().containsKey(work(RR)), "never made plain beside a preparer");
+  }
+
+  @Test
+  void aReleaseLeaseWithoutAStepIsHeldOpenWithTheEntrysMemory() throws Exception {
+    estateThenAck(pipeline(L1, H1, "3000m"));
+    start();
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    List<String> run = runOf(lease(L1));
+    assertEquals("3000m", run.get(run.indexOf("--memory") + 1), "the entry's, not the spec's 1g");
+    assertEquals(
+        List.of("--entrypoint", "/bin/sh", RELEASE_IMAGE, "-c", SlotPolicy.HOLD_WRAPPER),
+        run.subList(run.size() - 5, run.size()));
+    assertEquals(
+        Map.of("qits.system.runner", TARGET, "qits.system.runner.work-key", RR),
+        docker.volumes().get(work(RR)),
+        "no preparer: a plain work volume, as before");
+  }
+
+  @Test
+  void aRunningReleaseLeaseGetsItsNewMemoryInPlaceAndReportsTheLimitItHas() throws Exception {
+    String mounts = releaseMounts(work(RR));
+    docker.container(lease(L1), Map.of("qits.system.runner", TARGET, "qits.system.runner.lease", L1));
+    docker.answerFor(
+        "inspect",
+        lease(L1),
+        0,
+        "c-" + L1 + "|running|0|" + L1 + "|RELEASE|" + H1 + "|" + mounts + "|false|null|0|"
+            + LEASE_NET + " |1073741824\n",
+        "");
+    estateThenAck(pipeline(L1, H1, "2048m"));
+    start();
+
+    awaitCall(
+        calls ->
+            has(
+                calls,
+                List.of(
+                    "update", "--memory", "2147483648", "--memory-swap", "4294967296", lease(L1))));
+    assertTrue(runsOf(lease(L1)).isEmpty(), "never recreated for it");
+    assertFalse(touched("stop", lease(L1)));
+    Inventory inventory =
+        awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(1073741824L).equals(r.memoryLimitBytes())));
+    assertEquals(LeaseState.RUNNING, report(inventory, L1).state());
+
+    // the limit it has now is the entry's: nothing more to do
+    docker.answerFor(
+        "inspect",
+        lease(L1),
+        0,
+        "c-" + L1 + "|running|0|" + L1 + "|RELEASE|" + H1 + "|" + mounts + "|false|null|0|"
+            + LEASE_NET + " |2147483648\n",
+        "");
+    long updates = docker.calls("update").size();
+    host.send(new Estate(List.of(pipeline(L1, H1, "2048m")), List.of()));
+    awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(2147483648L).equals(r.memoryLimitBytes())));
+    assertEquals(updates, docker.calls("update").size());
+
+    // a failed update is logged and tried again at the next convergence
+    docker.answer("update", 1, "", "Minimum memory limit allowed is 6MB");
+    host.send(new Estate(List.of(pipeline(L1, H1, "1g")), List.of()));
+    awaitCall(calls -> has(calls, List.of(
+        "update", "--memory", "1073741824", "--memory-swap", "2147483648", lease(L1))));
+  }
+
+  @Test
+  void anExecFrameIsAnsweredOnItsSocket() throws Exception {
+    estateThenAck();
+    start();
+    host.await(Inventory.class);
+
+    UUID id = UUID.randomUUID();
+    host.send(new Exec(id, ExecOp.STATES, L1, null, null, null, null, null));
+    ExecResult answer = host.await(ExecResult.class);
+    assertEquals(id, answer.requestId());
+    assertEquals(DockerStatus.NOT_FOUND, answer.status());
+    assertTrue(answer.detail().contains("no running RELEASE lease"), answer.detail());
+    assertEquals(0, domain.execs().held());
+  }
+
+  @Test
+  void aPurgedRequestVolumeIsRemovedAndItsDirectoryAskedAfter() throws Exception {
+    docker.volume(work(RR), Map.of("qits.system.runner", TARGET));
+    docker.answerFor("volume-inspect", RELEASE_WORK, 0, RELEASE_WORK + "\n", "");
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, ACK.extensions()));
+            h.send(new Estate(List.of(), List.of(work(RR))));
+          }
+        };
+    start();
+
+    awaitTrue(() -> !docker.volumes().containsKey(work(RR)));
+    awaitCall(
+        calls ->
+            calls.stream()
+                .map(FakeDocker::withoutConfig)
+                .anyMatch(c -> c.size() > 2 && c.get(0).equals("volume") && c.contains(RELEASE_WORK)));
   }
 
   // ---- qits-dns on the platform host (qits-2062, qits-3261) ------------------------------------
