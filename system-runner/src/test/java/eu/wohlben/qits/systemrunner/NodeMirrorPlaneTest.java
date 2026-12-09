@@ -410,6 +410,51 @@ class NodeMirrorPlaneTest {
     assertEquals("", plane.written(), "no lease is routed to a mirror that is being replaced");
   }
 
+  /**
+   * qits-3545, seen on qits-laptop: a replace began, the runner that stopped the old mirror was
+   * retired before it removed it, and its successor could not write the routing (the node's disk was
+   * full). The stopped mirror serves nothing, so it is replaced without waiting for the routing.
+   */
+  @Test
+  void aStoppedMirrorIsReplacedEvenWhenItsRoutingCannotBeSentBack() throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    mirrorIs("0123456789abcdef", "exited", "");
+    docker.answerFor("run", NodeMirrorPlane.WRITER_ARG0, 125, "", "docker: no space left on device");
+
+    plane.converge(ON);
+
+    assertTrue(has(List.of("rm", "-f", MIRROR)), docker.calls()::toString);
+    assertEquals(1, docker.calls("create").size(), docker.calls()::toString);
+  }
+
+  @Test
+  void aRunningMirrorStillWaitsForItsRoutingBeforeItIsReplaced() throws Exception {
+    docker.volume(STATE, Map.of("qits.system.runner.mirror", "state"));
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written());
+    mirrorIs("0123456789abcdef", "running", "healthy");
+    docker.answerFor("run", NodeMirrorPlane.WRITER_ARG0, 125, "", "docker: no space left on device");
+
+    plane.converge(ON);
+
+    assertFalse(has(List.of("stop", "-t", "10", MIRROR)), docker.calls()::toString);
+    assertFalse(has(List.of("rm", "-f", MIRROR)), docker.calls()::toString);
+    assertTrue(docker.calls("create").isEmpty(), docker.calls()::toString);
+  }
+
+  @Test
+  void offRemovesAStoppedMirrorEvenWhenItsRoutingCannotBeSentBack() throws Exception {
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    plane.converge(ON);
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "exited", "");
+    docker.answerFor("run", NodeMirrorPlane.WRITER_ARG0, 125, "", "docker: no space left on device");
+
+    plane.converge(NodeMirror.OFF);
+
+    assertTrue(has(List.of("rm", "-f", MIRROR)), docker.calls()::toString);
+  }
+
   // --- off ----------------------------------------------------------------------------------------
 
   @Test
