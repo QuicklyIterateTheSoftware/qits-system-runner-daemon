@@ -32,8 +32,16 @@ import org.jboss.logging.Logger;
  *   <li><b>One pull per image reference at a time</b>: every lease of one image shares it.
  *   <li><b>A failed pull is kept</b> until a convergence has reported it — the lease is {@code
  *       FAILED} with docker's words, exactly as a synchronous pull failed it — and is tried again
- *       only from the next {@code estate} the server sends ({@link #retryReported}), so a lease is
- *       never left {@code STARTING} by a pull that failed before anybody saw it.
+ *       only from the next {@code estate} the server sends after its pause ({@link
+ *       #retryReported}), so a lease is never left {@code STARTING} by a pull that failed before
+ *       anybody saw it.
+ *   <li><b>A failed image is paused</b> (qits-3604): 30 seconds after its first failure, doubling
+ *       with every failure in a row up to 5 minutes, and back to the start once a pull of it
+ *       succeeds. Estates come every minute and at every lease change; without the pause a registry
+ *       outage made a node pull the same gigabytes from byte 0 every few seconds. While paused
+ *       nothing pulls it — no lease, no warm pull, no pre-pull — and a lease that needs it is
+ *       {@code FAILED} with docker's words and {@code (next pull after <instant>)}, the same words
+ *       for the whole pause. The pause is in memory only: a restarted runner starts afresh.
  *   <li><b>A pull that succeeded</b> answers {@code READY} once, even should docker not list the
  *       image afterwards, so a convergence never starts the same pull in a loop; the run's own
  *       {@code --pull missing} is the belt behind it.
@@ -42,9 +50,10 @@ import org.jboss.logging.Logger;
  *       rest queued here — so a lease's pull never waits behind one. A lease that needs an image a
  *       warm pull is fetching shares that pull; one whose warm pull is still queued takes it out of
  *       the queue and pulls it on the lease pool at once. A warm pull's end converges nothing
- *       again, its failure is never a lease's — a lease that asks for the image afterwards starts
- *       its own pull rather than inherit it — and is forgotten at the next {@code estate}, which
- *       names the image again.
+ *       again, and its failure is never a lease's once its pause is over — a lease that asks for
+ *       the image afterwards starts its own pull rather than inherit it — and is forgotten at the
+ *       first {@code estate} after its pause, which names the image again. Inside the pause a lease
+ *       that needs the image is {@code FAILED} like any other.
  *   <li><b>A pull that runs long says so</b>: {@link #stillPulling} names every running pull and how
  *       long it has run, which the domain logs once a minute.
  * </ul>
@@ -52,6 +61,12 @@ import org.jboss.logging.Logger;
 final class ImagePulls {
 
   private static final Logger LOG = Logger.getLogger(ImagePulls.class);
+
+  /** The pause after an image's first failed pull in a row; each further failure doubles it. */
+  static final Duration FIRST_PULL_RETRY = Duration.ofSeconds(30);
+
+  /** The longest pause after a failed pull, however many failed in a row. */
+  static final Duration MAX_PULL_RETRY = Duration.ofMinutes(5);
 
   /** Where one image's pull stands. */
   enum Phase {
@@ -87,16 +102,24 @@ final class ImagePulls {
   }
 
   private static final class Failure {
+    /** Docker's words and when the image may be pulled again: one spelling for the pause. */
     private final String detail;
     private final boolean warm;
     /** The {@link #session} it failed in. */
     private final long session;
+    /** Nothing pulls the image before this instant. */
+    private final Instant retryAt;
     private boolean reported;
 
-    private Failure(String detail, boolean warm, long session) {
+    private Failure(String detail, boolean warm, long session, Instant retryAt) {
       this.detail = detail;
       this.warm = warm;
       this.session = session;
+      this.retryAt = retryAt;
+    }
+
+    private boolean paused(Instant now) {
+      return now.isBefore(retryAt);
     }
   }
 
@@ -104,6 +127,8 @@ final class ImagePulls {
   private final Executor warmExecutor;
   private final Runnable settled;
   private final Clock clock;
+  private final Duration firstRetry;
+  private final Duration maxRetry;
 
   // All below under this object's monitor.
   private final Set<String> running = new HashSet<>();
@@ -113,6 +138,8 @@ final class ImagePulls {
   private final Set<String> warmOnly = new HashSet<>();
   private final Set<String> pulled = new HashSet<>();
   private final Map<String, Failure> failed = new HashMap<>();
+  /** How many pulls of each image failed in a row; a successful pull removes its count. */
+  private final Map<String, Integer> attempts = new HashMap<>();
   /** The connection the pulls settle in now: {@link #newSession} counts them. */
   private long session;
   /** The warm pull on {@link #warmExecutor} now, or null: one at a time. */
@@ -130,24 +157,50 @@ final class ImagePulls {
     this(executor, warmExecutor, settled, Clock.systemUTC());
   }
 
-  /** The same, with the clock a pull's start is read from. */
+  /** The same, with the clock a pull's start and a failure's pause are read from. */
   ImagePulls(Executor executor, Executor warmExecutor, Runnable settled, Clock clock) {
+    this(executor, warmExecutor, settled, clock, FIRST_PULL_RETRY, MAX_PULL_RETRY);
+  }
+
+  /**
+   * The same, with the pause after a failed pull: {@code firstRetry} after the first failure in a
+   * row, doubled with each further one, never more than {@code maxRetry}.
+   */
+  ImagePulls(
+      Executor executor,
+      Executor warmExecutor,
+      Runnable settled,
+      Clock clock,
+      Duration firstRetry,
+      Duration maxRetry) {
     this.executor = executor;
     this.warmExecutor = warmExecutor;
     this.settled = settled;
     this.clock = clock;
+    this.firstRetry = firstRetry;
+    this.maxRetry = maxRetry;
+  }
+
+  /** The pause after the {@code attempt}th failed pull in a row: doubling, capped. */
+  private Duration pause(int attempt) {
+    Duration pause = firstRetry;
+    for (int i = 1; i < attempt && pause.compareTo(maxRetry) < 0; i++) {
+      pause = pause.multipliedBy(2);
+    }
+    return pause.compareTo(maxRetry) > 0 ? maxRetry : pause;
   }
 
   /**
    * Where {@code image}'s pull stands for a convergence that needs it — started now when none runs
-   * and none failed. Never waits on the pull.
+   * and none failed. A failed warm pull is the lease's only while the image is paused; after that
+   * the lease starts its own. Never waits on the pull.
    *
    * @param pull the pull itself: empty on success, else docker's words
    */
   synchronized Status status(String image, Supplier<Optional<String>> pull) {
     warmOnly.remove(image);
     Failure failure = failed.get(image);
-    if (failure != null && failure.warm) {
+    if (failure != null && failure.warm && !failure.paused(clock.instant())) {
       failed.remove(image);
       failure = null;
     }
@@ -195,7 +248,7 @@ final class ImagePulls {
 
   /**
    * Start pulling {@code image} ahead of any lease that needs it, when no pull of it runs and none
-   * failed unreported: the pre-pull at the {@code Ack}.
+   * failed unreported or within its pause: the pre-pull at the {@code Ack}.
    */
   synchronized void prefetch(String image, Supplier<Optional<String>> pull) {
     if (failed.containsKey(image) || pulled.contains(image)) {
@@ -207,7 +260,7 @@ final class ImagePulls {
   /**
    * Start pulling {@code image} so it is here before any lease needs it: an {@code
    * estate.warmImages} entry not on the node. Nothing when a pull of it runs, or one settled since
-   * the last {@code estate} — a failed one is tried again only from the next.
+   * the last {@code estate} — a failed one is tried again only from the first after its pause.
    */
   synchronized void warm(String image, Supplier<Optional<String>> pull) {
     if (running.contains(image)
@@ -252,23 +305,26 @@ final class ImagePulls {
 
   /**
    * A new connection's {@code Ack}: a warm pull that failed on an earlier connection is tried again
-   * when it is named again. One this connection's own estate already made fail is kept until the
-   * next {@code estate}. Since qits-runner-javalib's Ack gate (qits-2513) this connection's estate
-   * cannot have arrived before this runs, so that case no longer happens on a first connection; the
-   * per-session guard stays, as a defence against an estate this connection's own re-convergence
-   * already failed, which would otherwise be pulled twice.
+   * when it is named again, once its pause is over. One this connection's own estate already made
+   * fail is kept until the next {@code estate}. Since qits-runner-javalib's Ack gate (qits-2513)
+   * this connection's estate cannot have arrived before this runs, so that case no longer happens
+   * on a first connection; the per-session guard stays, as a defence against an estate this
+   * connection's own re-convergence already failed, which would otherwise be pulled twice.
    */
   synchronized void retryWarm() {
-    failed.values().removeIf(f -> f.warm && f.session < session);
+    Instant now = clock.instant();
+    failed.values().removeIf(f -> f.warm && f.session < session && !f.paused(now));
   }
 
   /**
    * A new {@code estate} from the server: every failed pull a convergence has already reported is
-   * forgotten, so the next convergence that needs the image tries it again — and every failed warm
-   * pull, so the estate's {@code warmImages} try it again.
+   * forgotten once its pause is over, so the next convergence that needs the image tries it again —
+   * and every failed warm pull past its pause, so the estate's {@code warmImages} try it again. A
+   * failure still inside its pause is kept: estates come every minute and at every lease change.
    */
   synchronized void retryReported() {
-    failed.values().removeIf(f -> f.reported || f.warm);
+    Instant now = clock.instant();
+    failed.values().removeIf(f -> (f.reported || f.warm) && !f.paused(now));
     pulled.clear();
   }
 
@@ -304,13 +360,27 @@ final class ImagePulls {
     }
     String took = took(System.nanoTime() - started);
     boolean warm;
+    Instant retryAt = null;
     synchronized (this) {
       running.remove(image);
       since.remove(image);
       warm = warmOnly.remove(image);
       if (outcome.isPresent()) {
-        failed.put(image, new Failure(outcome.get(), warm, session));
+        int attempt = attempts.merge(image, 1, Integer::sum);
+        Instant failedAt = clock.instant();
+        retryAt = failedAt.plus(pause(attempt));
+        failed.put(
+            image,
+            new Failure(
+                outcome.get()
+                    + " (next pull after "
+                    + retryAt.truncatedTo(ChronoUnit.SECONDS)
+                    + ")",
+                warm,
+                session,
+                retryAt));
       } else {
+        attempts.remove(image);
         pulled.add(image);
       }
       if (image.equals(warmInFlight)) {
@@ -325,7 +395,8 @@ final class ImagePulls {
     }
     if (outcome.isPresent()) {
       LOG.warnf(
-          "system-runner could not pull %s%s: %s", warm ? "warm image " : "", image, outcome.get());
+          "system-runner could not pull %s%s: %s; next pull after %s",
+          warm ? "warm image " : "", image, outcome.get(), retryAt.truncatedTo(ChronoUnit.SECONDS));
     } else {
       LOG.infof("system-runner pulled %s%s in %s", warm ? "warm image " : "", image, took);
     }
