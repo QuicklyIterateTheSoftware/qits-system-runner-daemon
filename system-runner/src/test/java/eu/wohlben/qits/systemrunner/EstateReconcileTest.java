@@ -1163,6 +1163,30 @@ class EstateReconcileTest {
     assertTrue(docker.calls("exec").isEmpty(), docker.calls()::toString);
   }
 
+  @Test
+  void anEstateThatANewerOneOvertookWhileItWaitedIsSkipped() throws Exception {
+    // qits-3601: the first convergence is slow; three estates come meanwhile, and only the newest
+    // is converged after it, so a work volume it names is made at once rather than in turn
+    docker.answerFor("volume-create", work("rel-slow"), 0, work("rel-slow") + "\n", "");
+    docker.hang("volume-create+" + safe(work("rel-slow")), 3);
+    estateThenAck();
+    start();
+    host.await(Inventory.class);
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of("rel-slow")));
+    awaitTrue(() -> docker.calls("volume").stream().anyMatch(c -> c.contains(work("rel-slow"))));
+    // apart, so each frame's thread has taken its estate before the next comes
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of("rel-x")));
+    Thread.sleep(200);
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of("rel-y")));
+    Thread.sleep(200);
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of("rel-z")));
+
+    awaitTrue(() -> docker.volumes().containsKey(work("rel-z")));
+    Thread.sleep(500);
+    assertFalse(docker.volumes().containsKey(work("rel-x")), "overtaken while it waited");
+    assertFalse(docker.volumes().containsKey(work("rel-y")), "overtaken while it waited");
+  }
+
   // ---- commands, memory in place and the preparer (qits-3601) ---------------------------------
 
   private static final String RELEASE_WORK = "qits-system-runner-release-work-r1";

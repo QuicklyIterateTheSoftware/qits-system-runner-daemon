@@ -1423,6 +1423,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * One convergence of an estate under {@link #converging}: {@code given}, or — for a re-convergence —
    * the latest one, and then only while this connection has had one (nothing is removed before an
    * {@code estate} arrived on the current connection).
+   *
+   * <p>A {@code given} estate that is no longer the latest when its turn comes is skipped (qits-3601):
+   * each estate is the server's whole list, so the latest one, converged after it, does all it would.
+   * Each frame waits on its own thread, and on a slow docker every estate converged in turn made a
+   * queue that grew: a request's work volume was made minutes after its estate named it, and its
+   * preparer commands were refused all that time.
    */
   private void convergeEstate(Estate given, RunnerSession session, boolean again) {
     if (decommissioning || closing) {
@@ -1434,6 +1440,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     try {
       Estate e = given != null ? given : estate;
       if (e == null || decommissioning || closing || (again && (!live || !estateThisSession))) {
+        return;
+      }
+      if (given != null && given != estate) {
+        LOG.debugf("system-runner skipped an estate: a newer one came while it waited");
         return;
       }
       Set<String> listed = new LinkedHashSet<>();
