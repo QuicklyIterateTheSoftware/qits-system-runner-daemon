@@ -396,29 +396,23 @@ lease per step.
 
 - **Held open**: a RELEASE spec without `QITS_RELEASE_STEP` runs `SlotPolicy.HOLD_WRAPPER` (`cd
   /workspace; exec tail -f /dev/null`).
-- **Commands** (`exec` frame, `LeaseExecs`): `START` runs `docker exec -i [-u <user>] <lease> sh
+- **Commands** (`exec` frame, `LeaseExecs`): `START` runs `docker exec -i <lease> sh
   -c …` once. The command's environment comes on **stdin**, one `KEY=<base64 value>` line each: never
   in an argv (the host's process list) and never in a file. The script exports it, makes
   `/tmp/qits-exec.<execId>/` (0711; `log` 0600, the state files 0644) and starts the command in the
-  background as its own process group (`setsid`, else `set -m`), under umask 077: what the command
-  writes is its user's alone. The command's shell writes stdout
+  background as its own process group (`setsid`, else `set -m`), under umask 022. The command's shell writes stdout
   and stderr to `log`, then `<exit code> <oom kills>` to `exit`. The runner keeps the secret values
-  in memory only to redact the log, until the lease ends. `STATES` reads the state and user of the
-  commands the frame names (`execIds`; it never lists `/tmp`, where anyone can make a directory, and
-  a directory not owned by the user the runner started the command as reads FAILED) from its files (EXITED, CANCELLED, RUNNING, FAILED — a shell that died without an exit
+  in memory only to redact the log, until the lease ends. `STATES` reads the state of the
+  commands the frame names (`execIds`; it never lists `/tmp`) from their files (EXITED, CANCELLED, RUNNING, FAILED — a shell that died without an exit
   record). OOM killed is exit 137 while the lease's `memory.events` `oom_kill` rose. `LOG_PAGE`
   answers at most 256 KiB from a byte offset, whole lines, with the next offset and whether more is
-  there. `CANCEL` sends TERM to the process group, waits 10 s, then KILL. `LOG_PAGE` and `CANCEL`
-  run as the command's own user. Only into a RUNNING RELEASE lease of the estate, named by its
+  there. `CANCEL` sends TERM to the process group, waits 10 s, then KILL. Only into a RUNNING RELEASE lease of the estate, named by its
   lease id.
-- **Who a command runs as**: every lease drops every capability, so a user id is a hard wall
-  between processes. In a request's own lease a command runs as the container's user, and a
-  `START` with a variable `SecretKeys` names secret is refused: repository code runs there, so it
-  never gets a secret. In the preparer a command for a request (the frame's `workVolume`, `rel-…`)
-  runs as that request's own user in `/work/<work key>`; one for no request as the task user
-  200000 in `/tmp`. One command at a time per user; before each, `SWEEP` kills every process left
-  under that user, so nothing an earlier command left (a git hook) reads the next one's
-  environment.
+- **Who a command runs as**: the container's user, always. Repository code is trusted (owner
+  ruling 2026-12-09), so a request's lease may take a secret, and the preparer sees the whole
+  release work volume. In the preparer a command for a request (the frame's `workVolume`, `rel-…`)
+  runs in `/work/<work key>` by default, one for no request in `/tmp`. qits-system, not the runner,
+  limits how many run at once.
 - **Redaction fails closed**: a page is read with the longest secret's length before and after it
   (in base64, so its bytes are exact), every secret found is replaced with `***`, and a page never
   ends inside one, so a secret split across pages, or a cursor inside one, never shows any of it.
@@ -434,25 +428,18 @@ lease per step.
   `PREPARER_WRAPPER`: its `QITS_RELEASE_STEP` in `/work`, or held open for commands.
 - **Bound request volumes** (`ReleaseWork`): while the estate has a running preparer, a request's
   work volume is made as a local volume bound to `<release work>/<work key>` (`type=none,o=bind`).
-  Two root helpers from the runner's own image make it. The first makes the directory, never
-  through a symlink, and gives it a **user of its own**: the next id of `/work/.next-uid` from
-  200001, never used twice, owner of the directory with mode 0700; `/work` itself is root's, 0711,
-  so nobody lists it. The second mounts the bound volume once, which creates it, labelled with the
-  work key and `qits.system.runner.release-uid`. A request's lease mounts it at `/workspace`, sees
-  its own directory alone, and runs as that user whatever its spec names. A purge removes the
-  volume, then the directory with a third helper. Without a preparer, work volumes are plain as
+  Two root helpers from the runner's own image make it: one makes the directory (0777, never through
+  a symlink) and keeps `/work` root's and 0755, so the preparer cannot swap a request's directory
+  for a link; the next mounts the bound volume once, which creates it, labelled. A request's lease
+  still mounts it at `/workspace` and the kernel shows it its own directory alone. A purge removes
+  the volume, then the directory with a third helper. Without a preparer, work volumes are plain as
   before; a plain one made earlier stays plain and the preparer does not see it. Why this and not a
   volume subpath: subpath needs Docker 26 on every target and is not in the driver; mounting
   docker's volume directory into the preparer would show it every volume on the host.
 
-Isolation, tested against a real docker (`ReleaseIsolationDockerTest`, where docker and `alpine:3`
-are present): a link a request's repository plants to another request's directory, or to `/work`,
-ends in "permission denied" for the preparer's command of that request, and so do the other
-request's log and its command's environment. The kernel holds the line, not the scripts. Rules for
-the preparer's scripts all the same: never run git with a secret in a checkout with its hooks and
-config live (`-c core.hooksPath=/dev/null`, no `core.fsmonitor`, no `core.sshCommand` from the
-repository); a hook runs as the request's user and sees that command's environment. Values end
-with no newline: a value's trailing newlines are dropped.
+Values end with no newline: a value's trailing newlines are dropped. A command's process
+environment is readable by other processes of the same user in that container; that is accepted
+(owner ruling 2026-12-09).
 - **No image builds**: a RELEASE lease has no build plane and no `BUILDKIT_HOST`.
 - **No caches**: the request's volume holds its dependencies; nothing of the node's is shared.
 - **Dependencies through the node mirror** (qits-3377): a step gets no token, and the platform's

@@ -1096,26 +1096,6 @@ class EstateReconcileTest {
   }
 
   @Test
-  void aRequestOnABoundVolumeRunsAsTheRequestsOwnUser() throws Exception {
-    docker.answerFor("volume-inspect", work(RR), 0, work(RR) + "\n", "");
-    docker.answerFor(
-        "volume-inspect",
-        "{{index .Labels \"qits.system.runner.release-uid\"}}",
-        0,
-        "200005\n",
-        "");
-    estateThenAck(preparer(L1, H1), pipeline(L2, H2, null));
-    start();
-
-    awaitTrue(() -> !runsOf(lease(L2)).isEmpty());
-    List<String> run = runOf(lease(L2));
-    assertEquals(
-        "200005", run.get(run.indexOf("--user") + 1), "not the spec's 1001: " + run);
-    List<String> prep = runOf(lease(L1));
-    assertEquals("1001", prep.get(prep.indexOf("--user") + 1), "the preparer keeps its own");
-  }
-
-  @Test
   void aReleaseLeaseWithoutAStepIsHeldOpenWithTheEntrysMemory() throws Exception {
     estateThenAck(pipeline(L1, H1, "3000m"));
     start();

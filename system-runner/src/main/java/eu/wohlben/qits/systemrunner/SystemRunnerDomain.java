@@ -637,9 +637,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.releaseWork =
         new ReleaseWork(
             identity, settings.runnerId(), docker, volumes, NodeMirrorPlane.ownImage(docker));
-    this.execs =
-        new LeaseExecs(
-            docker, names, containers, this::entryOf, releaseWork::uidOf, LeaseExecs.BASE);
+    this.execs = new LeaseExecs(docker, names, containers, this::entryOf, LeaseExecs.BASE);
     this.platformDns = new PlatformDns(docker, resolvConf);
     this.mirror =
         new NodeMirrorPlane(

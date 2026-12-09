@@ -22,14 +22,13 @@ import java.util.UUID;
  * @param workdir {@link ExecOp#START}: where it runs; null for {@code /workspace}
  * @param offset {@link ExecOp#LOG_PAGE}: the byte offset to read the log from; else null
  * @param workKey {@link ExecOp#START} in a preparer: the request the command works for, {@code
- *     rel-<request>}. It runs as that request's own user, in {@code /work/<work key>}. Null: a
- *     command for no request, which runs as the preparer's task user and sees no request. Ignored
- *     in any other lease
+ *     rel-<request>}. It runs in {@code /work/<work key>} unless {@code workdir} says otherwise.
+ *     Null: a command for no request, in {@code /tmp}. Ignored in any other lease
  * @param secretEnv {@link ExecOp#LOG_PAGE}: whether the command was started with a variable that
  *     {@link SecretKeys} names secret. A runner that no longer holds that command's values (it
  *     restarted) then withholds the log rather than serve it unredacted. Null counts as true
  * @param execIds {@link ExecOp#STATES}: the commands to report, as qits-system knows them; the
- *     runner never lists them itself, so a name another user made can never pass for one. Empty
+ *     runner never lists them itself. Empty
  *     reports none; else empty
  */
 public record Exec(

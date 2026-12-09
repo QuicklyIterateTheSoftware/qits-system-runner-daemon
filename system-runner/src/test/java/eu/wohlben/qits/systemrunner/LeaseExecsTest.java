@@ -56,10 +56,7 @@ class LeaseExecsTest {
 
   private String base;
   private Path calls;
-  private Path sweeps;
   private Path failStates;
-  private Path failSweep;
-  private final Map<String, Integer> uids = new HashMap<>();
   private Path work;
   private Path inspect;
   private Path fail;
@@ -73,13 +70,10 @@ class LeaseExecsTest {
     inspect = dir.resolve("inspect");
     fail = dir.resolve("fail");
     calls = dir.resolve("calls");
-    sweeps = dir.resolve("sweeps");
     failStates = dir.resolve("fail-states");
-    failSweep = dir.resolve("fail-sweep");
     Path docker = dir.resolve("docker");
-    // docker exec [-i] [-u user] <container> <command…>, run here as this user; every argv is
-    // logged, so a suite sees that no value of the environment is on a command line. The sweep is
-    // logged and never run: here it would kill this user's every process.
+    // docker exec [-i] <container> <command…>, run here as this user; every argv is logged, so a
+    // suite sees that no value of the environment is on a command line.
     Files.writeString(
         docker,
         """
@@ -98,23 +92,15 @@ class LeaseExecsTest {
             done
             shift
             printf '%%s %%s\n' "$u" "$*" >> "%3$s"
-            for a in "$@"; do
-              if [ "$a" = qits-exec-sweep ]; then
-                echo "$u" >> "%4$s"
-                [ -f "%6$s" ] && { echo "sweep broke" >&2; exit 1; }
-                exit 0
-              fi
-            done
-            case "$*" in *"for id in"*) [ -f "%5$s" ] && { echo "states broke" >&2; exit 1; } ;; esac
+            case "$*" in *"for id in"*) [ -f "%4$s" ] && { echo "states broke" >&2; exit 1; } ;; esac
             exec "$@" ;;
           inspect) cat "%2$s" 2>/dev/null; exit 0 ;;
         esac
         exit 0
         """
-            .formatted(fail, inspect, calls, sweeps, failStates, failSweep));
+            .formatted(fail, inspect, calls, failStates));
     Files.setPosixFilePermissions(docker, PosixFilePermissions.fromString("rwx------"));
     running(L1);
-    uids.put("rel-me", me());
     RunnerDocker runner = new RunnerDocker(IDENTITY, docker.toString(), Duration.ofSeconds(20));
     estate.put(L1, release(L1, null));
     execs =
@@ -123,13 +109,7 @@ class LeaseExecsTest {
             new TargetNames(IDENTITY, TARGET),
             new LeaseContainers(IDENTITY, TARGET, runner),
             id -> Optional.ofNullable(estate.get(id)),
-            key -> Optional.ofNullable(uids.get(key)),
             base);
-  }
-
-  private static int me() throws Exception {
-    return Integer.parseInt(
-        new String(new ProcessBuilder("id", "-u").start().getInputStream().readAllBytes()).strip());
   }
 
   private Path ed(String execId) {
@@ -179,7 +159,7 @@ class LeaseExecsTest {
     estate.put(L1, release(L1, SystemRunnerProtocol.ROLE_PREPARER));
   }
 
-  /** In the preparer, a command for request rel-me, whose user is this one. */
+  /** In the preparer, a command for request rel-me. */
   private ExecResult start(String execId, Map<String, String> env, String... argv) {
     String key = SystemRunnerProtocol.ROLE_PREPARER.equals(estate.get(L1).role()) ? "rel-me" : null;
     return ask(ExecOp.START, execId, List.of(argv), env, work.toString(), null, key, null);
@@ -245,86 +225,40 @@ class LeaseExecsTest {
   }
 
   @Test
-  void aRequestsContainerTakesNoSecret() throws Exception {
-    ExecResult refused = start("s1", Map.of("QITS_STEP_TOKEN", "step-token-abcdef"), "true");
-    assertEquals(DockerStatus.REFUSED, refused.status());
-    assertTrue(refused.detail().contains("QITS_STEP_TOKEN"), refused.detail());
-    assertFalse(Files.exists(ed("s1")));
-    assertEquals(DockerStatus.OK, start("s2", Map.of("PLAIN", "x"), "true").status());
+  void aRequestsContainerTakesASecretTooAndRunsAsItsOwnUser() throws Exception {
+    ExecResult started = start("s1", Map.of("QITS_STEP_TOKEN", "step-token-abcdef"), "true");
+    assertEquals(DockerStatus.OK, started.status(), started::toString);
     assertFalse(Files.readString(calls).contains("-u"), "as the container's own user");
-    assertFalse(Files.exists(sweeps), "no sweep in a request's container");
+    assertFalse(Files.readString(calls).contains("step-token-abcdef"), "no value on a command line");
   }
 
   @Test
-  void aPreparerCommandForARequestRunsAsItsUserOneAtATimeAfterASweep() throws Exception {
+  void aPreparerCommandRunsInItsRequestsDirectoryOrInTmp() throws Exception {
     preparer();
-    int me = Integer.parseInt(
-        new String(new ProcessBuilder("id", "-u").start().getInputStream().readAllBytes()).strip());
-    uids.put("rel-a", me);
-    uids.put("rel-b", 200002);
-    ExecResult first =
-        ask(ExecOp.START, "p1", List.of("sleep", "60"), Map.of(), work.toString(), null, "rel-a", null);
-    assertEquals(DockerStatus.OK, first.status(), first::toString);
-    assertEquals(me + ":" + me + "\n", Files.readString(sweeps), "swept as rel-a's user first");
-    awaitTrue(() -> Files.exists(ed("p1").resolve("pid")));
-
-    ExecResult second =
-        ask(ExecOp.START, "p2", List.of("true"), Map.of(), work.toString(), null, "rel-a", null);
-    assertEquals(DockerStatus.REFUSED, second.status());
-    assertTrue(second.detail().contains("p1 for rel-a is still running"), second.detail());
-
-    ExecResult other =
-        ask(ExecOp.START, "p3", List.of("true"), Map.of(), work.toString(), null, "rel-b", null);
-    assertEquals(DockerStatus.OK, other.status(), "another request's runs beside it");
-    assertTrue(Files.readString(calls).contains("200002:200002 sh -c"), "as rel-b's user");
-
-    ExecResult none =
-        ask(ExecOp.START, "p4", List.of("pwd"), Map.of(), null, null, null, null);
+    ExecResult none = ask(ExecOp.START, "p4", List.of("pwd"), Map.of(), null, null, null, null);
     assertEquals(DockerStatus.OK, none.status());
-    assertTrue(Files.readString(sweeps).contains("200000:200000"), "the task user for no request");
     awaitEnd("p4");
     assertEquals("/tmp\n", ask(ExecOp.LOG_PAGE, "p4", null, null, null, 0L).text());
-
-    ExecResult own =
-        ask(ExecOp.START, "p5", List.of("pwd"), Map.of(), null, null, "rel-b", null);
+    ExecResult own = ask(ExecOp.START, "p5", List.of("pwd"), Map.of(), null, null, "rel-b", null);
+    assertEquals(DockerStatus.OK, own.status());
     awaitEnd("p5");
     assertTrue(
         ask(ExecOp.LOG_PAGE, "p5", null, null, null, 0L).text().contains("cannot enter /work/rel-b"),
         "a request's command runs in its directory");
-    assertEquals(DockerStatus.OK, own.status());
-    assertEquals(DockerStatus.OK, ask(ExecOp.CANCEL, "p1", null, null, null, null).status());
+    ExecResult two = ask(ExecOp.START, "p6", List.of("sleep", "30"), Map.of(), null, null, "rel-b", null);
+    ExecResult three = ask(ExecOp.START, "p7", List.of("true"), Map.of(), null, null, "rel-b", null);
+    assertEquals(DockerStatus.OK, two.status());
+    assertEquals(DockerStatus.OK, three.status(), "qits-system, not the runner, limits them");
+    assertEquals(DockerStatus.OK, ask(ExecOp.CANCEL, "p6", null, null, null, null).status());
   }
 
   @Test
-  void aPreparerCommandForARequestThatIsNotBoundIsRefused() throws Exception {
-    preparer();
-    uids.put("rel-same", 1001);
-    for (String key : List.of("rel-missing", "ws-1", "rel-same")) {
-      ExecResult r =
-          ask(ExecOp.START, "u1", List.of("true"), Map.of(), null, null, key, null);
-      assertEquals(DockerStatus.REFUSED, r.status(), key);
-      assertTrue(r.detail().contains("is not bound"), r.detail());
-    }
-  }
-
-  @Test
-  void aSweepOrAStatesReadThatFailsStopsThePreparersStart() throws Exception {
-    preparer();
-    Files.writeString(failSweep, "");
-    ExecResult swept = ask(ExecOp.START, "f1", List.of("true"), Map.of(), null, null, null, null);
-    assertEquals(DockerStatus.FAILED, swept.status());
-    assertTrue(swept.detail().contains("sweep broke"), swept.detail());
-    Files.delete(failSweep);
-    assertEquals(
-        DockerStatus.OK,
-        ask(ExecOp.START, "f0", List.of("true"), Map.of(), null, null, null, null).status(),
-        "nothing of this user known yet: no states to read");
+  void aStatesReadThatFailsIsAFailedAnswer() throws Exception {
+    start("f0", Map.of(), "true");
     Files.writeString(failStates, "");
-    ExecResult states = ask(ExecOp.START, "f2", List.of("true"), Map.of(), null, null, null, null);
+    ExecResult states = states("f0");
     assertEquals(DockerStatus.FAILED, states.status());
     assertTrue(states.detail().contains("states were not read"), states.detail());
-    assertFalse(Files.exists(ed("f1")));
-    assertFalse(Files.exists(ed("f2")));
   }
 
   @Test
@@ -341,7 +275,6 @@ class LeaseExecsTest {
                 TARGET,
                 new RunnerDocker(IDENTITY, dir.resolve("docker").toString(), Duration.ofSeconds(20))),
             id -> Optional.ofNullable(estate.get(id)),
-            key -> Optional.empty(),
             base);
     for (Boolean secretEnv : java.util.Arrays.asList(true, null)) {
       ExecResult withheld =
@@ -421,9 +354,6 @@ class LeaseExecsTest {
     env.put("A", "x y");
     env.put("B", "");
     assertEquals("A=eCB5\nB=\n", LeaseExecs.stdinOf(env));
-    assertEquals("1001", LeaseExecs.numericUser(" 1001:1001 "));
-    assertEquals("1001", LeaseExecs.numericUser("1001"));
-    assertNull(LeaseExecs.numericUser(null));
   }
 
   @Test
@@ -588,7 +518,6 @@ class LeaseExecsTest {
             new TargetNames(IDENTITY, TARGET),
             new LeaseContainers(IDENTITY, TARGET, runner),
             id -> Optional.ofNullable(estate.get(id)),
-            key -> Optional.empty(),
             base);
     for (ExecOp op : ExecOp.values()) {
       ExecResult r =
@@ -624,7 +553,6 @@ class LeaseExecsTest {
             new TargetNames(IDENTITY, TARGET),
             new LeaseContainers(IDENTITY, TARGET, runner),
             id -> Optional.ofNullable(estate.get(id)),
-            key -> Optional.empty(),
             base);
     ExecResult r =
         odd.answer(
@@ -634,12 +562,13 @@ class LeaseExecsTest {
   }
 
   @Test
-  void whatACommandWritesIsItsUsersAloneAndOnlyTheStateFilesAreReadable() throws Exception {
+  void aCommandRunsUnderUmask022AndItsStateFilesAreReadable() throws Exception {
     preparer();
     start("m1", Map.of(), "sh", "-c", "echo t > own-file; mkdir own-dir");
     awaitEnd("m1");
-    assertEquals("rw-------", perms(work.resolve("own-file")), "the command's umask is 077");
-    assertEquals("rwx------", perms(work.resolve("own-dir")));
+    assertEquals("rw-r--r--", perms(work.resolve("own-file")), "the command's umask is 022");
+    assertEquals("rwxr-xr-x", perms(work.resolve("own-dir")));
+    assertEquals("rw-------", perms(ed("m1").resolve("log")));
     for (String f : List.of("oom0", "pid", "exit")) {
       assertEquals("rw-r--r--", perms(ed("m1").resolve(f)), f);
     }
@@ -660,21 +589,6 @@ class LeaseExecsTest {
     assertEquals(1, states("n1", "nope").execs().size(), "an id without a directory is not there");
     ExecResult bad = states("n1", "../x");
     assertEquals(DockerStatus.REFUSED, bad.status(), "an id it cannot be is refused");
-  }
-
-  @Test
-  void aCommandWhoseDirectoryIsNotItsUsersReadsAsFailed() throws Exception {
-    preparer();
-    uids.put("rel-b", 200002);
-    ExecResult started =
-        ask(ExecOp.START, "o1", List.of("sleep", "30"), Map.of(), work.toString(), null, "rel-b",
-            null);
-    assertEquals(DockerStatus.OK, started.status());
-    // here every directory is this user's, not 200002's: what a forger would make
-    ExecReport report = state("o1");
-    assertEquals(ExecState.FAILED, report.state());
-    assertEquals("its directory is not its own user's", report.detail());
-    ask(ExecOp.CANCEL, "o1", null, null, null, null);
   }
 
   @Test
@@ -713,7 +627,7 @@ class LeaseExecsTest {
   }
 
   @Test
-  void secretsAreTheLongValuesOfSecretKeysAndAreKeptWhileTheirLeaseRuns() {
+  void secretsAreTheLongValuesOfSecretKeysAndAreKeptWhileTheirLeaseRuns() throws Exception {
     Map<String, String> env = new LinkedHashMap<>();
     env.put("QITS_TOKEN", "long-enough-token");
     env.put("API_TOKEN", "short");
@@ -728,6 +642,7 @@ class LeaseExecsTest {
     assertEquals(1, execs.held());
     execs.retain(Set.of());
     assertEquals(0, execs.held(), "forgotten when the lease ends");
+    awaitEnd("e13");
   }
 
   @Test
@@ -740,7 +655,6 @@ class LeaseExecsTest {
             id -> {
               throw new IllegalStateException("estate unreadable");
             },
-            key -> Optional.empty(),
             base);
     ExecResult r = throwing.answer(new Exec(UUID.randomUUID(), ExecOp.STATES, L1, null, null,
         null, null, null));

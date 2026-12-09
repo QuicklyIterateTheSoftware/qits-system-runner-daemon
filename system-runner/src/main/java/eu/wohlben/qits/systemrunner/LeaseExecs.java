@@ -42,28 +42,16 @@ import org.jboss.logging.Logger;
  * lives on under the container's init. The values live in the command's own process environment,
  * and in this class's memory only to redact them from its log.
  *
- * <p><b>Who a command runs as</b> (the security review of qits-3601). Every lease drops every
- * capability, so a user id is a hard wall: a process can read another's environment, log or files
- * only under the same id.
+ * <p><b>Who a command runs as.</b> As the container's user, in {@code /workspace} in a request's
+ * lease and in {@code /work/<work key>} (or {@code /tmp} for no request) in the preparer, unless
+ * the frame names a workdir. Repository code is trusted (the owner's ruling of 2026-12-09): there
+ * is no wall between requests, and a request's lease may take a secret too.
  *
- * <ul>
- *   <li>In a request's own lease, as the container's user. Repository code runs there, so it takes
- *       no secret: a START with a variable {@link SecretKeys} names secret is refused.
- *   <li>In the preparer, a command for a request ({@code workKey}) runs as that request's own user
- *       ({@link ReleaseWork}), in {@code /work/<work key>}; one for no request as {@link
- *       ReleaseWork#TASK_UID}, in {@code /tmp}. So a command for request A can reach neither the
- *       files nor the environment of a command for request B, even through a link A's repository
- *       planted. One command at a time for each user, and before each the runner kills every
- *       process left under that user ({@link #SWEEP}): nothing an earlier command left behind, a
- *       git hook for one, outlives it to read the next command's environment.
- * </ul>
+ * <p><b>Files</b>: the command's directory is 0711, its log 0600, the state files ({@code oom0},
+ * {@code pid}, {@code exit}) 0644; the command itself runs under umask 022.
  *
- * <p><b>Files</b>: the command itself runs under umask 077, so what it writes is its user's alone;
- * only the state files ({@code oom0}, {@code pid}, {@code exit}) are made 0644 on purpose.
- *
- * <p><b>States</b> are read for the commands qits-system names, never by listing {@code /tmp}, and
- * a directory not owned by the user this runner started the command as reads FAILED. They come
- * from the files: {@code exit} is EXITED; else a {@code cancelled} marker is
+ * <p><b>States</b> are read for the commands qits-system names, never by listing {@code /tmp}. They
+ * come from the files: {@code exit} is EXITED; else a {@code cancelled} marker is
  * CANCELLED; else a live pid is RUNNING; else FAILED (its shell died without an exit record). A
  * container that was recreated has an empty {@code /tmp}, so its old commands are simply not
  * reported, and qits-system reads that as FAILED.
@@ -110,7 +98,7 @@ final class LeaseExecs {
   static final String INNER =
       """
       d=$1; wd=$2; shift 2
-      umask 077
+      umask 022
       oom() {
         v=0
         if [ -r /sys/fs/cgroup/memory.events ]; then
@@ -234,20 +222,6 @@ final class LeaseExecs {
       exit 0
       """;
 
-  /**
-   * {@code sh -c SWEEP qits-exec-sweep}, in the preparer as a task user: kill every process of that
-   * user but this shell. Without capabilities a user signals only its own processes, so this never
-   * touches the preparer's own or another request's. Exit 64 below the task users: never as the
-   * container's own user, whose processes keep the container.
-   */
-  static final String SWEEP =
-      """
-      [ "$(id -u)" -ge %d ] || exit 64
-      kill -s KILL -1 2>/dev/null
-      exit 0
-      """
-          .formatted(ReleaseWork.TASK_UID);
-
   /** How the commands of one lease are run: as whom, and with which stdin. */
   @FunctionalInterface
   interface StdinRunner {
@@ -258,7 +232,6 @@ final class LeaseExecs {
   private final TargetNames names;
   private final LeaseContainers containers;
   private final Function<String, Optional<LeaseEntry>> estate;
-  private final Function<String, Optional<Integer>> requestUid;
   private final String base;
   private final StdinRunner stdinRunner;
 
@@ -269,12 +242,8 @@ final class LeaseExecs {
    */
   private final Map<String, List<String>> secrets = new ConcurrentHashMap<>();
 
-  /** Each known command's user, by lease and exec id. */
-  private final Map<String, String> owners = new ConcurrentHashMap<>();
-
   /**
    * @param estate the latest estate's entry for a lease id
-   * @param requestUid a request's user, from its work key ({@link ReleaseWork#uidOf})
    * @param base the prefix of the commands' directories in the container; {@link #BASE} but in a
    *     suite
    */
@@ -283,9 +252,8 @@ final class LeaseExecs {
       TargetNames names,
       LeaseContainers containers,
       Function<String, Optional<LeaseEntry>> estate,
-      Function<String, Optional<Integer>> requestUid,
       String base) {
-    this(docker, names, containers, estate, requestUid, base, LeaseExecs::forked);
+    this(docker, names, containers, estate, base, LeaseExecs::forked);
   }
 
   LeaseExecs(
@@ -293,14 +261,12 @@ final class LeaseExecs {
       TargetNames names,
       LeaseContainers containers,
       Function<String, Optional<LeaseEntry>> estate,
-      Function<String, Optional<Integer>> requestUid,
       String base,
       StdinRunner stdinRunner) {
     this.docker = docker;
     this.names = names;
     this.containers = containers;
     this.estate = estate;
-    this.requestUid = requestUid;
     this.base = base;
     this.stdinRunner = stdinRunner;
   }
@@ -386,50 +352,15 @@ final class LeaseExecs {
     return Optional.empty();
   }
 
-  /** Who a START runs as, and where. */
-  private record Runs(String user, String workdir, String who) {}
-
   private ExecResult start(Exec request, LeaseEntry entry, String container) {
-    Runs runs;
-    if (!entry.preparer()) {
-      Optional<String> secret =
-          request.env().keySet().stream().filter(SecretKeys::isSecret).findFirst();
-      if (secret.isPresent()) {
-        return refused(
-                request,
-                "a request's container runs repository code and takes no secret: "
-                    + secret.get()
-                    + " is one; run that command in the preparer")
-            .orElseThrow();
-      }
-      runs =
-          new Runs(
-              null,
-              request.workdir() != null ? request.workdir() : SlotPolicy.WORKSPACE_TARGET,
-              null);
-    } else {
-      Optional<Runs> preparer = preparerRuns(request, entry);
-      if (preparer.isEmpty()) {
-        return refused(
-                request,
-                "the work volume of "
-                    + request.workKey()
-                    + " is not bound to the release work volume on this target")
-            .orElseThrow();
-      }
-      runs = preparer.get();
-      Optional<ExecResult> busy = sweep(request, container, runs);
-      if (busy.isPresent()) {
-        return busy.get();
-      }
-    }
+    String workdir = request.workdir() != null ? request.workdir() : workdirOf(request, entry);
     List<String> command =
         new ArrayList<>(List.of("sh", "-c", START, "qits-exec", INNER, dir(request.execId())));
-    command.add(runs.workdir());
+    command.add(workdir);
     command.addAll(request.argv());
     RunnerDocker.Result ran =
         stdinRunner.run(
-            execArgv(container, runs.user(), true, command), stdinOf(request.env()), docker.deadline());
+            execArgv(container, true, command), stdinOf(request.env()), docker.deadline());
     if (ran.exitCode() == 71) {
       return refused(request, "exec " + request.execId() + " exists already").orElseThrow();
     }
@@ -439,12 +370,11 @@ final class LeaseExecs {
     if (request.env().keySet().stream().anyMatch(SecretKeys::isSecret)) {
       secrets.put(key(request), secretsOf(request.env()));
     }
-    if (runs.user() != null) {
-      owners.put(key(request), runs.user());
-    }
     LOG.infof(
         "system-runner started exec %s in lease %s%s",
-        request.execId(), request.leaseId(), runs.who() == null ? "" : " for " + runs.who());
+        request.execId(),
+        request.leaseId(),
+        request.workKey() == null ? "" : " for " + request.workKey());
     return new ExecResult(
         request.requestId(),
         DockerStatus.OK,
@@ -455,67 +385,17 @@ final class LeaseExecs {
         List.of(new ExecReport(request.execId(), ExecState.RUNNING, null, null, null)));
   }
 
-  /** A preparer command's user and workdir: its request's, or the task user's; empty: unbound. */
-  private Optional<Runs> preparerRuns(Exec request, LeaseEntry entry) {
-    if (request.workKey() == null) {
-      int uid = ReleaseWork.TASK_UID;
-      return Optional.of(
-          new Runs(
-              uid + ":" + uid, request.workdir() != null ? request.workdir() : "/tmp", "no request"));
-    }
-    if (!request.workKey().startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX)) {
-      return Optional.empty();
-    }
-    Optional<Integer> uid = requestUid.apply(request.workKey());
-    if (uid.isEmpty() || uid.get().toString().equals(numericUser(entry.spec().user()))) {
-      return Optional.empty();
-    }
-    return Optional.of(
-        new Runs(
-            uid.get() + ":" + uid.get(),
-            request.workdir() != null
-                ? request.workdir()
-                : SystemRunnerProtocol.PREPARER_WORK_DIR + "/" + request.workKey(),
-            request.workKey()));
-  }
-
   /**
-   * Before a preparer command: refused while another command of the same user runs, else every
-   * process left under that user killed. Empty when the command may start.
+   * Where a command runs when its frame names no workdir: {@code /workspace} in a request's lease;
+   * in the preparer {@code /work/<work key>}, or {@code /tmp} for no request.
    */
-  private Optional<ExecResult> sweep(Exec request, String container, Runs runs) {
-    String prefix = request.leaseId() + "/";
-    List<String> same =
-        owners.entrySet().stream()
-            .filter(e -> e.getKey().startsWith(prefix) && e.getValue().equals(runs.user()))
-            .map(e -> e.getKey().substring(prefix.length()))
-            .sorted()
-            .toList();
-    Optional<List<Line>> lines = readStates(request.leaseId(), container, same);
-    if (lines.isEmpty()) {
-      return Optional.of(failed(request, "the states were not read before the start"));
+  static String workdirOf(Exec request, LeaseEntry entry) {
+    if (!entry.preparer()) {
+      return SlotPolicy.WORKSPACE_TARGET;
     }
-    String uid = runs.user().substring(0, runs.user().indexOf(':'));
-    for (Line line : lines.get()) {
-      if (line.uid().equals(uid) && line.report().state() == ExecState.RUNNING) {
-        return refused(
-            request,
-            "exec "
-                + line.report().execId()
-                + " for "
-                + runs.who()
-                + " is still running; the preparer runs one command at a time for each request");
-      }
-    }
-    RunnerDocker.Result swept =
-        docker.run(
-            execArgv(container, runs.user(), false, List.of("sh", "-c", SWEEP, "qits-exec-sweep")),
-            docker.deadline());
-    if (!swept.ok()) {
-      return Optional.of(
-          failed(request, "what an earlier command left was not cleared: " + swept.detail()));
-    }
-    return Optional.empty();
+    return request.workKey() == null
+        ? "/tmp"
+        : SystemRunnerProtocol.PREPARER_WORK_DIR + "/" + request.workKey();
   }
 
   private ExecResult states(Exec request, String container) {
@@ -542,21 +422,9 @@ final class LeaseExecs {
   /** One line of {@link #STATES}: a command's report and its user. */
   record Line(ExecReport report, String uid) {}
 
-  /** {@link #STATES} read as the container's user; empty when it could not be. */
-  private Optional<List<Line>> readStates(String leaseId, String container, List<String> ids) {
-    try {
-      return Optional.of(statesOf(leaseId, container, ids));
-    } catch (IllegalStateException unread) {
-      LOG.warnf("system-runner could not read the exec states in %s: %s", container, unread);
-      return Optional.empty();
-    }
-  }
-
   /**
    * {@link #STATES} of {@code ids}, read as the container's user; throws, naming docker's answer,
-   * when not. A line for an id not asked for, a second line for one, and a command whose directory
-   * is not owned by the user this runner started it as, read as FAILED: none of them is a state the
-   * command itself wrote.
+   * when not. A line for an id not asked for, and a second line for one, are dropped.
    */
   private List<Line> statesOf(String leaseId, String container, List<String> ids) {
     if (ids.isEmpty()) {
@@ -564,7 +432,7 @@ final class LeaseExecs {
     }
     List<String> command = new ArrayList<>(List.of("sh", "-c", STATES, "qits-exec", base));
     command.addAll(ids);
-    RunnerDocker.Result ran = docker.run(execArgv(container, null, false, command), docker.deadline());
+    RunnerDocker.Result ran = docker.run(execArgv(container, false, command), docker.deadline());
     if (!ran.ok()) {
       throw new IllegalStateException("the states were not read: " + ran.detail());
     }
@@ -574,14 +442,6 @@ final class LeaseExecs {
       String id = line.report().execId();
       if (!asked.contains(id) || seen.containsKey(id)) {
         continue;
-      }
-      String owner = owners.get(leaseId + "/" + id);
-      if (owner != null && !owner.equals(line.uid() + ":" + line.uid())) {
-        line =
-            new Line(
-                new ExecReport(
-                    id, ExecState.FAILED, null, null, "its directory is not its own user's"),
-                line.uid());
       }
       seen.put(id, line);
     }
@@ -631,17 +491,6 @@ final class LeaseExecs {
     return lines;
   }
 
-  /** The user a command runs as: the one it started with here, else its directory's owner. */
-  private Optional<String> ownerOf(Exec request, String container) {
-    String known = owners.get(key(request));
-    if (known != null) {
-      return Optional.of(known);
-    }
-    return statesOf(request.leaseId(), container, List.of(request.execId())).stream()
-        .map(l -> l.uid() + ":" + l.uid())
-        .findFirst();
-  }
-
   private ExecResult page(Exec request, LeaseEntry entry, String container) {
     List<String> own = secrets.get(key(request));
     if (own == null && !Boolean.FALSE.equals(request.secretEnv())) {
@@ -652,10 +501,6 @@ final class LeaseExecs {
                   + " is withheld: it was started with a secret this runner no longer holds"
                   + " (it restarted), so it cannot be redacted")
           .orElseThrow();
-    }
-    Optional<String> owner = ownerOf(request, container);
-    if (owner.isEmpty()) {
-      return noSuchExec(request);
     }
     List<byte[]> hide = new ArrayList<>();
     for (String secret : secretsOf(entry.spec().env())) {
@@ -672,7 +517,6 @@ final class LeaseExecs {
         docker.run(
             execArgv(
                 container,
-                owner.get(),
                 false,
                 List.of(
                     "sh",
@@ -784,15 +628,10 @@ final class LeaseExecs {
   }
 
   private ExecResult cancel(Exec request, String container) {
-    Optional<String> owner = ownerOf(request, container);
-    if (owner.isEmpty()) {
-      return noSuchExec(request);
-    }
     RunnerDocker.Result ran =
         docker.run(
             execArgv(
                 container,
-                owner.get(),
                 false,
                 List.of(
                     "sh",
@@ -815,18 +654,13 @@ final class LeaseExecs {
   }
 
   /**
-   * {@code docker exec [-i] [-u <user>] <container> <command…>}: {@code -i} only for a START,
-   * whose environment comes on stdin; no {@code -t}, and no value of the environment.
+   * {@code docker exec [-i] <container> <command…>}: {@code -i} only for a START, whose environment
+   * comes on stdin; no {@code -t}, and no value of the environment.
    */
-  private List<String> execArgv(
-      String container, String user, boolean stdin, List<String> command) {
+  private List<String> execArgv(String container, boolean stdin, List<String> command) {
     List<String> argv = new ArrayList<>(List.of(docker.binary(), "exec"));
     if (stdin) {
       argv.add("-i");
-    }
-    if (user != null) {
-      argv.add("-u");
-      argv.add(user);
     }
     argv.add(container);
     argv.addAll(command);
@@ -845,16 +679,6 @@ final class LeaseExecs {
                     Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8)))
                 .append('\n'));
     return lines.toString();
-  }
-
-  /** The numeric user of a spec's {@code user[:group]}, or null when it names none. */
-  static String numericUser(String user) {
-    if (user == null) {
-      return null;
-    }
-    String uid = user.strip();
-    int colon = uid.indexOf(':');
-    return colon < 0 ? uid : uid.substring(0, colon);
   }
 
   /** The values of {@code env}'s secret variables that are long enough to redact. */
@@ -877,7 +701,6 @@ final class LeaseExecs {
    */
   void retain(Set<String> running) {
     secrets.keySet().removeIf(k -> !running.contains(k.substring(0, k.indexOf('/'))));
-    owners.keySet().removeIf(k -> !running.contains(k.substring(0, k.indexOf('/'))));
   }
 
   /** How many commands' secrets are held, for a suite. */
