@@ -1500,12 +1500,16 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /**
    * Whether the latest estate holds {@code workKey}'s volume on this target, bound into the release
-   * work volume, and purges none of it (qits-3601): a preparer command works only in such a
-   * request's directory.
+   * work volume, and purges none of it, and its directory is made (qits-3601): a preparer command
+   * works only in such a request's directory. The estate is stored before its convergence makes the
+   * directory, so a command that came between them found none.
    */
   boolean holdsReleaseWork(String workKey) {
     Estate e = estate;
-    if (e == null || !releaseWork.active() || !e.workVolumes().contains(workKey)) {
+    if (e == null
+        || !releaseWork.active()
+        || !e.workVolumes().contains(workKey)
+        || !releaseWork.made(workKey)) {
       return false;
     }
     try {
@@ -1546,15 +1550,19 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         }
         continue;
       }
-      if (here.contains(volume) || purged.contains(volume)) {
+      if (purged.contains(volume)) {
         continue;
       }
       if (releaseWork.active() && key.startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX)) {
-        // qits-3601: bound into the release work volume, where the preparer reaches it
+        // qits-3601: bound into the release work volume, where the preparer reaches it. One that is
+        // there already is still asked once, after a restart too, so its directory counts as made.
         releaseWork
             .ensure(session.driver(), key, docker.deadline())
             .ifPresent(
                 why -> LOG.warnf("system-runner could not make the work volume %s: %s", volume, why));
+        continue;
+      }
+      if (here.contains(volume)) {
         continue;
       }
       ContainersDriver.OpResult made =

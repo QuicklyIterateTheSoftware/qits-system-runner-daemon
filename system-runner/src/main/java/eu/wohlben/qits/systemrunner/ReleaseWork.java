@@ -10,6 +10,8 @@ import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import org.jboss.logging.Logger;
 
@@ -38,6 +40,11 @@ import org.jboss.logging.Logger;
  *
  * <p>Only while the estate has a preparer: without one a work volume is a plain volume, as before.
  * A plain one made earlier stays plain and is not seen by the preparer.
+ *
+ * <p><b>A request's directory is there only once it is {@link #made}</b>: its bound volume was made
+ * here, or found bound. A preparer command for a request whose directory is not made yet is
+ * refused, never started into a directory that is not there (qits-3601: a command that came
+ * between the estate and its convergence failed to enter it).
  */
 final class ReleaseWork {
 
@@ -73,6 +80,12 @@ final class ReleaseWork {
   private final Supplier<Optional<String>> ownImage;
   private volatile boolean active;
 
+  /** The work keys whose directory is made: their bound volume was made here, or found bound. */
+  private final Set<String> madeKeys = ConcurrentHashMap.newKeySet();
+
+  /** The work keys whose volume was found plain: made before a preparer ran, never bound. */
+  private final Set<String> plain = ConcurrentHashMap.newKeySet();
+
   ReleaseWork(
       RunnerIdentity identity,
       String targetId,
@@ -106,15 +119,26 @@ final class ReleaseWork {
     return volumes.ensureNode(driver, volume(), deadline);
   }
 
+  /** Whether the directory of {@code workKey} is made, so a preparer command may enter it. */
+  boolean made(String workKey) {
+    return madeKeys.contains(workKey);
+  }
+
   /**
    * The work volume of {@code workKey}, bound to its directory in the release work volume. Nothing
-   * when it exists already, bound or plain. Empty when it is there, else why not.
+   * when it exists already, bound or plain: a bound one is {@link #made}, a plain one never is.
+   * Empty when it is there, else why not.
    */
   Optional<String> ensure(ContainersDriver driver, String workKey, Duration deadline) {
+    if (madeKeys.contains(workKey) || plain.contains(workKey)) {
+      return Optional.empty();
+    }
     String name;
     try {
       name = volumes.work(workKey);
-      if (TargetVolumes.exists(docker, name)) {
+      Optional<String> device = device(name);
+      if (device.isPresent()) {
+        (device.get().endsWith("/" + workKey) ? madeKeys : plain).add(workKey);
         return Optional.empty();
       }
     } catch (RuntimeException e) {
@@ -149,8 +173,29 @@ final class ReleaseWork {
       return Optional.of(
           "docker could not create the volume " + name + ": " + LeaseLauncher.brief(bound.detail()));
     }
+    madeKeys.add(workKey);
     LOG.infof("system-runner made the work volume %s, bound to %s/%s", name, volume(), workKey);
     return Optional.empty();
+  }
+
+  /**
+   * The device a volume is bound to ({@code ""} for a plain one), or empty when there is no such
+   * volume. Throws when docker cannot say.
+   */
+  private Optional<String> device(String name) {
+    RunnerDocker.Result answered =
+        docker.run(
+            DockerArgv.volumeInspect(
+                docker.binary(), name, "{{.Name}}|{{index .Options \"device\"}}"));
+    String out = answered.stdout() == null ? "" : answered.stdout().strip();
+    if (answered.ok() && (out.equals(name) || out.startsWith(name + "|"))) {
+      return Optional.of(out.substring(name.length()).replaceFirst("^\\|", ""));
+    }
+    if (!answered.ok() && !answered.timedOut() && TargetVolumes.absent(answered.detail())) {
+      return Optional.empty();
+    }
+    throw new IllegalStateException(
+        "docker could not say whether volume " + name + " exists: " + answered.detail());
   }
 
   /**
@@ -158,6 +203,8 @@ final class ReleaseWork {
    * there is no release work volume. Never throws; a failure is logged.
    */
   void remove(String workKey, Duration deadline) {
+    madeKeys.remove(workKey);
+    plain.remove(workKey);
     try {
       if (!TargetVolumes.exists(docker, volume())) {
         return;

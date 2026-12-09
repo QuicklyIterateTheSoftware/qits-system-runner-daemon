@@ -73,7 +73,9 @@ class ReleaseWorkTest {
     work.active(true);
     assertTrue(work.active());
 
+    assertFalse(work.made(KEY));
     assertEquals(Optional.empty(), work.ensure(driver, KEY, DEADLINE));
+    assertTrue(work.made(KEY), "its directory is there now");
 
     assertEquals(Map.of("qits.system.runner", TARGET), docker.volumes().get(ROOT), "labelled");
     List<List<String>> runs = docker.calls("run");
@@ -103,9 +105,31 @@ class ReleaseWorkTest {
 
   @Test
   void aVolumeThatIsThereAlreadyIsKeptAsItIs() throws Exception {
-    docker.answerFor("volume-inspect", WORK, 0, WORK + "\n", "");
+    docker.answerFor("volume-inspect", WORK, 0, WORK + "|\n", "");
     assertEquals(Optional.empty(), work.ensure(driver, KEY, DEADLINE));
     assertTrue(docker.calls("run").isEmpty());
+    assertFalse(work.made(KEY), "a plain volume has no directory in the release work volume");
+    // a plain one is asked once: it never becomes bound
+    int inspects = docker.calls("volume").size();
+    assertEquals(Optional.empty(), work.ensure(driver, KEY, DEADLINE));
+    assertEquals(inspects, docker.calls("volume").size());
+  }
+
+  @Test
+  void aBoundVolumeThatIsThereAlreadyHasItsDirectory() throws Exception {
+    // after a restart: the volume was bound by the runner before
+    docker.answerFor("volume-inspect", WORK, 0, WORK + "|" + MOUNTPOINT + "/" + KEY + "\n", "");
+    assertEquals(Optional.empty(), work.ensure(driver, KEY, DEADLINE));
+    assertTrue(docker.calls("run").isEmpty());
+    assertTrue(work.made(KEY));
+    // known made: no docker call again
+    int inspects = docker.calls("volume").size();
+    assertEquals(Optional.empty(), work.ensure(driver, KEY, DEADLINE));
+    assertEquals(inspects, docker.calls("volume").size());
+    // a purge forgets it
+    absent(ROOT);
+    work.remove(KEY, DEADLINE);
+    assertFalse(work.made(KEY));
   }
 
   @Test
