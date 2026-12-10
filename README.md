@@ -4,7 +4,7 @@ The **qits target runner**: a container you start on any Linux machine with dock
 becomes an **execution target** of qits-system — a host with typed slots that runs the **leases**
 qits-system allocates it: coding workspaces (qits-workspaces) and project front desks
 (qits-projects), CI runs (qits-ci) and release steps (qits-release), one lease per run. It registers once, holds one outbound
-connection to qits-system through the platform's public edge, and keeps every lease it is told
+connection to qits-system's own host, `system.qits.<domain>`, and keeps every lease it is told
 about converged as a plain `docker run` container on this machine, under its slot type's fixed
 policy.
 
@@ -198,7 +198,7 @@ Only a CI lease is created on `bridge`; a WORKSPACE, DESK or AGENT lease is crea
 owner-labelled, with `com.docker.network.bridge.enable_icc=false` so two leases never reach each
 other over it. On docker's default `bridge` a lease's `--dns` servers go straight into its
 `/etc/resolv.conf`, and musl's resolver (the `qits` CLI's) asks them all at once — on a tunnel node
-the LAN upstream's public answer wins and the edge answers 421. On a user-defined network the lease
+the LAN upstream's public answer wins and the request misses the service. On a user-defined network the lease
 gets `nameserver 127.0.0.11`, docker's embedded DNS, which asks the `--dns` servers in order — from
 the `docker create` on, since the lease network is its `--network`. The runner looks the network up
 before every WORKSPACE, DESK or AGENT `docker create` and makes it only when docker says it
@@ -345,7 +345,8 @@ lease network already, so only CI needs the join for its resolvers. A container 
 `/etc/resolv.conf` as they are; once it is on a user-defined network, it has docker's embedded DNS
 (`127.0.0.11`), which asks them in order. On a tunnel node a CI lease started before the join saw
 the tunnel's resolver and a public one side by side, and musl in the ci-slot image asks both at
-once, so a private app could resolve to the public edge (exit 3, a 421 from the public edge). The
+once, so a private app could resolve to a public address (exit 3, a 421 from the public edge of
+that time). The
 builder needs no such step: it runs on the build network only, so it has docker's embedded DNS
 from its start. Its user is the spec's (1001 from qits-ci). WORKSPACE, DESK and AGENT get `CLAUDE_CONFIG_DIR=/claude-home/.claude`
 from the policy; a spec env key the policy owns — `BUILDKIT_HOST`, `HOME`, `CLAUDE_CONFIG_DIR` — is
