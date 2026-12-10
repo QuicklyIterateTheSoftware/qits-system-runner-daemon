@@ -20,6 +20,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -147,6 +148,7 @@ final class LeaseExecs {
         case $line in
           '@w '*) v=$(dec "${line#@w }") || exit 72; wd=${v%x} ;;
           '@a '*) v=$(dec "${line#@a }") || exit 72; set -- "$@" "${v%x}" ;;
+          '@u '*) unset "${line#@u }" ;;
           *) v=$(dec "${line#*=}") || exit 72; export "${line%%=*}=${v%x}" ;;
         esac
       done
@@ -249,6 +251,7 @@ final class LeaseExecs {
   private final Function<String, Optional<LeaseEntry>> estate;
   private final String base;
   private final Predicate<String> bound;
+  private final Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts;
   private final StdinRunner stdinRunner;
 
   /**
@@ -272,7 +275,18 @@ final class LeaseExecs {
       Function<String, Optional<LeaseEntry>> estate,
       Predicate<String> bound,
       String base) {
-    this(docker, names, containers, estate, bound, base, LeaseExecs::forked);
+    this(docker, names, containers, estate, bound, route -> Map.of(), base, LeaseExecs::forked);
+  }
+
+  LeaseExecs(
+      DockerCommand docker,
+      TargetNames names,
+      LeaseContainers containers,
+      Function<String, Optional<LeaseEntry>> estate,
+      Predicate<String> bound,
+      Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts,
+      String base) {
+    this(docker, names, containers, estate, bound, nodeArtifacts, base, LeaseExecs::forked);
   }
 
   LeaseExecs(
@@ -283,12 +297,25 @@ final class LeaseExecs {
       Predicate<String> bound,
       String base,
       StdinRunner stdinRunner) {
+    this(docker, names, containers, estate, bound, route -> Map.of(), base, stdinRunner);
+  }
+
+  LeaseExecs(
+      DockerCommand docker,
+      TargetNames names,
+      LeaseContainers containers,
+      Function<String, Optional<LeaseEntry>> estate,
+      Predicate<String> bound,
+      Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts,
+      String base,
+      StdinRunner stdinRunner) {
     this.docker = docker;
     this.names = names;
     this.containers = containers;
     this.estate = estate;
     this.base = base;
     this.bound = bound;
+    this.nodeArtifacts = nodeArtifacts;
     this.stdinRunner = stdinRunner;
   }
 
@@ -385,10 +412,11 @@ final class LeaseExecs {
   private ExecResult start(Exec request, LeaseEntry entry, String container) {
     String workdir = request.workdir() != null ? request.workdir() : workdirOf(request, entry);
     List<String> command = List.of("sh", "-c", START, "qits-exec", INNER, dir(request.execId()));
+    ExecEnv execEnv = envOf(request, entry);
     RunnerDocker.Result ran =
         stdinRunner.run(
             execArgv(container, true, command),
-            stdinOf(request.env(), workdir, request.argv()),
+            stdinOf(execEnv.env(), execEnv.unset(), workdir, request.argv()),
             docker.deadline());
     if (ran.exitCode() == 71) {
       return refused(request, "exec " + request.execId() + " exists already").orElseThrow();
@@ -697,16 +725,79 @@ final class LeaseExecs {
     return argv;
   }
 
+  /** The environment to export and the container variables to unset before starting a command. */
+  record ExecEnv(Map<String, String> env, List<String> unset) {}
+
+  /**
+   * The environment a START feeds to the command: {@code request.env()} with the node mirror's
+   * live artifacts and git addresses in place of any registry variable declared by the lease's spec
+   * or the command (qits-3545). A standing preparer or request container can start before the node
+   * mirror is routed or outlive a mirror restart, so reading the mirror at each exec keeps every
+   * command on the live mirror without recreating the container. Like {@link
+   * SlotPolicy#containerSpec}, a caller's own {@link NodeMirrorPlane#CI_GOPROXY} or {@link
+   * NodeMirrorPlane#NODE_GIT_URL} is dropped: only the runner sets them, and either is unset when
+   * the mirror is not currently routed.
+   */
+  ExecEnv envOf(Exec request, LeaseEntry entry) {
+    SlotPolicy policy = SlotPolicy.of(entry);
+    if (!policy.nodeArtifacts.inEnvironment()) {
+      return new ExecEnv(request.env(), List.of());
+    }
+    Map<String, String> node = nodeArtifacts.apply(policy.nodeArtifacts);
+    Map<String, String> specEnv =
+        entry.spec() != null && entry.spec().env() != null ? entry.spec().env() : Map.of();
+    Map<String, String> env = new LinkedHashMap<>();
+    request
+        .env()
+        .forEach(
+            (key, value) -> {
+              if (NodeMirrorPlane.CI_GOPROXY.equals(key)
+                  || NodeMirrorPlane.NODE_GIT_URL.equals(key)) {
+                return;
+              }
+              env.put(key, value);
+            });
+    for (String key : NodeMirrorPlane.ARTIFACTS_VARIABLES) {
+      if (specEnv.containsKey(key) || env.containsKey(key)) {
+        if (node.containsKey(key)) {
+          env.put(key, node.get(key));
+        } else if (!env.containsKey(key) && specEnv.containsKey(key)) {
+          env.put(key, specEnv.get(key));
+        }
+      }
+    }
+    List<String> unset = new ArrayList<>();
+    if ((specEnv.containsKey("GOPROXY") || env.containsKey("GOPROXY"))
+        && node.containsKey("GOPROXY")) {
+      env.put(NodeMirrorPlane.CI_GOPROXY, node.get("GOPROXY"));
+    } else {
+      unset.add(NodeMirrorPlane.CI_GOPROXY);
+    }
+    if (node.containsKey(NodeMirrorPlane.NODE_GIT_URL)) {
+      env.put(NodeMirrorPlane.NODE_GIT_URL, node.get(NodeMirrorPlane.NODE_GIT_URL));
+    } else {
+      unset.add(NodeMirrorPlane.NODE_GIT_URL);
+    }
+    return new ExecEnv(env, unset);
+  }
+
   /**
    * What START reads on stdin, one line each, every value as base64 of its UTF-8 bytes: {@code @w
-   * <workdir>}, {@code @a <argument>} per argument in order, and {@code KEY=<value>} per variable
-   * (a key never starts with {@code @}). The lines are plain ASCII, so the bytes reach the
-   * container whole whatever the runner's locale or default charset.
+   * <workdir>}, {@code @a <argument>} per argument in order, {@code @u <key>} per variable to
+   * unset, and {@code KEY=<value>} per variable (a key never starts with {@code @}). The lines are
+   * plain ASCII, so the bytes reach the container whole whatever the runner's locale or default
+   * charset.
    */
   static String stdinOf(Map<String, String> env, String workdir, List<String> argv) {
+    return stdinOf(env, List.of(), workdir, argv);
+  }
+
+  static String stdinOf(
+      Map<String, String> env, List<String> unset, String workdir, List<String> argv) {
     StringBuilder lines = new StringBuilder();
     lines.append("@w ").append(base64(workdir)).append('\n');
     argv.forEach(arg -> lines.append("@a ").append(base64(arg)).append('\n'));
+    unset.forEach(key -> lines.append("@u ").append(key).append('\n'));
     env.forEach((key, value) -> lines.append(key).append('=').append(base64(value)).append('\n'));
     return lines.toString();
   }

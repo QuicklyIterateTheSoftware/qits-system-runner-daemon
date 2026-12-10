@@ -761,6 +761,102 @@ class LeaseExecsTest {
   }
 
   @Test
+  void aCommandGetsTheLiveNodeMirrorAddressesAndDropsCallerNodeVars() throws Exception {
+    Map<String, String> specEnv = new LinkedHashMap<>();
+    specEnv.put("QITS_MAVEN_REPOSITORY_URL", "https://registry.example/artifacts/maven/maven");
+    specEnv.put("QITS_MAVEN_CENTRAL_URL", "https://mirror.example/mirror/maven/central");
+    specEnv.put("GOPROXY", "https://registry.example/artifacts/go/go,https://mirror.example/mirror/go/golang,off");
+    estate.put(
+        L1,
+        new LeaseEntry(
+            L1,
+            SlotType.RELEASE,
+            DesiredState.RUNNING,
+            new LeaseSpec(IMAGE, specEnv, "1001", new Limits("1g", null, null, null, null)),
+            "h",
+            null,
+            null,
+            0,
+            null,
+            SystemRunnerProtocol.ROLE_PREPARER));
+    java.util.concurrent.atomic.AtomicReference<Map<String, String>> routed =
+        new java.util.concurrent.atomic.AtomicReference<>(Map.of());
+    RunnerDocker runner =
+        new RunnerDocker(IDENTITY, dir.resolve("docker").toString(), Duration.ofSeconds(20));
+    LeaseExecs withMirror =
+        new LeaseExecs(
+            runner,
+            new TargetNames(IDENTITY, TARGET),
+            new LeaseContainers(IDENTITY, TARGET, runner),
+            id -> Optional.ofNullable(estate.get(id)),
+            held::contains,
+            route -> route == SlotPolicy.NodeArtifacts.LEASE_NETWORK ? routed.get() : Map.of(),
+            base);
+
+    // Mirror comes up AFTER the preparer started: the exec gets the live node URLs, and spoofed
+    // QITS_NODE_* values from the caller are ignored.
+    Map<String, String> live = new LinkedHashMap<>(NodeMirrorPlane.nodeArtifacts("172.18.0.1"));
+    live.put(NodeMirrorPlane.NODE_GIT_URL, "http://172.18.0.1:47380/git/");
+    routed.set(live);
+    Map<String, String> callerEnv = new LinkedHashMap<>();
+    callerEnv.put("QITS_NODE_GOPROXY", "http://evil/go");
+    callerEnv.put("QITS_NODE_GIT_URL", "http://evil/git/");
+    ExecResult started =
+        withMirror.answer(
+            new Exec(
+                UUID.randomUUID(),
+                ExecOp.START,
+                L1,
+                "e-mirror-on",
+                List.of(
+                    "sh",
+                    "-c",
+                    "printf '%s|%s|%s|%s|%s\\n' \"$QITS_MAVEN_CENTRAL_URL\" \"$QITS_MAVEN_REPOSITORY_URL\" \"$GOPROXY\" \"$QITS_NODE_GOPROXY\" \"$QITS_NODE_GIT_URL\""),
+                callerEnv,
+                work.toString(),
+                null,
+                "rel-me",
+                null));
+    assertEquals(DockerStatus.OK, started.status(), started::toString);
+    awaitTrue(() -> Files.exists(ed("e-mirror-on").resolve("exit")));
+    String outOn = Files.readString(ed("e-mirror-on").resolve("log")).trim();
+    assertEquals(
+        "http://172.18.0.1:47380/artifacts/mirror/mirror/maven/central"
+            + "|http://172.18.0.1:47380/artifacts/registry/artifacts/maven/maven"
+            + "|http://172.18.0.1:47380/artifacts/registry/artifacts/go/go,http://172.18.0.1:47380/artifacts/mirror/mirror/go/golang,off"
+            + "|http://172.18.0.1:47380/artifacts/registry/artifacts/go/go,http://172.18.0.1:47380/artifacts/mirror/mirror/go/golang,off"
+            + "|http://172.18.0.1:47380/git/",
+        outOn);
+
+    // Mirror later stops: the next exec falls back to the spec's addresses and unsets QITS_NODE_*.
+    routed.set(Map.of());
+    ExecResult stopped =
+        withMirror.answer(
+            new Exec(
+                UUID.randomUUID(),
+                ExecOp.START,
+                L1,
+                "e-mirror-off",
+                List.of(
+                    "sh",
+                    "-c",
+                    "printf '%s|%s|%s|%s\\n' \"$QITS_MAVEN_CENTRAL_URL\" \"$GOPROXY\" \"${QITS_NODE_GOPROXY-unset}\" \"${QITS_NODE_GIT_URL-unset}\""),
+                callerEnv,
+                work.toString(),
+                null,
+                "rel-me",
+                null));
+    assertEquals(DockerStatus.OK, stopped.status(), stopped::toString);
+    awaitTrue(() -> Files.exists(ed("e-mirror-off").resolve("exit")));
+    String outOff = Files.readString(ed("e-mirror-off").resolve("log")).trim();
+    assertEquals(
+        "https://mirror.example/mirror/maven/central"
+            + "|https://registry.example/artifacts/go/go,https://mirror.example/mirror/go/golang,off"
+            + "|unset|unset",
+        outOff);
+  }
+
+  @Test
   void anExceptionIsAFailedAnswerNamingIt() {
     LeaseExecs throwing =
         new LeaseExecs(

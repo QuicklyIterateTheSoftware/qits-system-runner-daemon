@@ -687,8 +687,6 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.releaseWork =
         new ReleaseWork(
             identity, settings.runnerId(), docker, volumes, selfImage);
-    this.execs =
-        new LeaseExecs(docker, names, containers, this::entryOf, this::holdsReleaseWork, LeaseExecs.BASE);
     this.platformDns = new PlatformDns(docker, resolvConf);
     this.mirror =
         new NodeMirrorPlane(
@@ -701,6 +699,15 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             settings.stateDir(),
             basePlane.names().network(),
             basePlane::ensureNetwork);
+    this.execs =
+        new LeaseExecs(
+            docker,
+            names,
+            containers,
+            this::entryOf,
+            this::holdsReleaseWork,
+            mirror::artifactsFor,
+            LeaseExecs.BASE);
     this.mirrorWork = daemonPool("system-runner-mirror", 1);
     RunnerDocker probeDocker =
         new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE);
