@@ -193,6 +193,7 @@ class SystemRunnerCodecTest {
             S1, "kimi", SignInState.AWAITING_BROWSER, KIMI_URL, "ABCD-1234", null),
         new SignInProgress(S1, null, SignInState.FAILED, null, null, "Login failed"),
         new Docker(R1, DockerOp.LIST_CONTAINERS, null, null, null, null, null),
+        new Docker(R1, DockerOp.DISK_USAGE, null, null, null, null, null),
         new Docker(R1, DockerOp.LOGS, LEASE_CONTAINER, 500, "10m", null, null),
         new Docker(
             R1, DockerOp.LOG_PAGE, LEASE_CONTAINER, null, "2026-12-07T16:00:00.1Z", null, null),
@@ -1054,6 +1055,17 @@ class SystemRunnerCodecTest {
             + "\",\"tail\":null,\"since\":\"0\",\"argv\":null,\"timeoutSeconds\":null}",
         new Docker(R1, DockerOp.LOG_PAGE, LEASE_CONTAINER, null, "0", null, null));
     assertTrue(DockerOp.LOG_PAGE.named());
+  }
+
+  @Test
+  void theNodesDiskUsageIsADockerOpThatNamesNothing() {
+    assertJson(
+        "{\"type\":\"docker\",\"requestId\":\""
+            + R1
+            + "\",\"op\":\"DISK_USAGE\",\"name\":null,"
+            + "\"tail\":null,\"since\":null,\"argv\":null,\"timeoutSeconds\":null}",
+        new Docker(R1, DockerOp.DISK_USAGE, null, null, null, null, null));
+    assertFalse(DockerOp.DISK_USAGE.named());
   }
 
   // --- the golden spelling ---------------------------------------------------------------------

@@ -1045,19 +1045,21 @@ class EstateReconcileTest {
   private static final LeaseRepository REPOSITORY = new LeaseRepository("p-1", "qits-ci-service");
   private static final String OBJECTS = "/qits-node-git/p-1/qits-ci-service.git/objects";
 
+  private static final NodeMirror GIT_MIRROR_ON =
+      NodeMirror.on(
+          REGISTRY + "qits-mirror-node:2026.1202.1",
+          "node-mirror-client",
+          "s3cr3t",
+          "https://idp.qits.example.eu/idp/token",
+          "https://githost.qits.example.eu/git",
+          "https://events.qits.example.eu",
+          "https://projects.qits.example.eu");
+
   /** An Ack with the node mirror's git option on, then {@code leases}; docker {@code version}. */
   private void gitMirrorOnThen(String version, LeaseEntry... leases) throws Exception {
-    NodeMirror on =
-        NodeMirror.on(
-            REGISTRY + "qits-mirror-node:2026.1202.1",
-            "node-mirror-client",
-            "s3cr3t",
-            "https://idp.qits.example.eu/idp/token",
-            "https://githost.qits.example.eu/git",
-            "https://events.qits.example.eu",
-            "https://projects.qits.example.eu");
     SystemRunnerAck withMirror =
-        new SystemRunnerAck(ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), on);
+        new SystemRunnerAck(
+            ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), GIT_MIRROR_ON);
     docker.answerFor(
         "inspect", "qits-system-runner-mirror-r1", 1, "", "Error: No such object: mirror");
     docker.answerFor("network-inspect", LEASE_NET, 0, "172.30.0.1 \n", "");
@@ -1098,6 +1100,45 @@ class EstateReconcileTest {
       }
     }
     return mounts;
+  }
+
+  /**
+   * qits-3677: the reconcile removes an owner-labelled container the estate does not hold and
+   * leaves the node mirror and its state volume alone — they carry the mirror's stamp label, never
+   * the owner label, which is what lets the docker listings show them without the cleanup taking
+   * them.
+   */
+  @Test
+  void theReconcileRemovesAStrayOwnedContainerAndLeavesTheNodeMirrorAndItsVolumeAlone()
+      throws Exception {
+    String mirror = "qits-system-runner-mirror-r1";
+    gitMirrorOnThen("26.1.5+dfsg1");
+    // The stamp the domain's plane computes, so the plane itself keeps the mirror as it is.
+    RunnerDocker plain = new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(10));
+    String stamp =
+        new NodeMirrorPlane(
+                IDENTITY,
+                TARGET,
+                plain,
+                new LeaseNetwork(IDENTITY, TARGET, plain),
+                () -> Optional.of("unused"),
+                image -> Optional.empty(),
+                state.resolve("stamp-only"))
+            .desired(GIT_MIRROR_ON, "172.30.0.1")
+            .stamp();
+    docker.container(mirror, Map.of("qits.system.runner.mirror", stamp));
+    docker.answerFor("inspect", mirror, 0, stamp + "|running|healthy\n", "");
+    docker.volume(MIRROR_STATE, Map.of("qits.system.runner.mirror", "state"));
+    seen(L2, "running", 0, "WORKSPACE", H1, mounts(work("ws-42")));
+    start();
+
+    awaitTrue(() -> !docker.containers().containsKey(lease(L2)));
+    awaitTrue(() -> touched("inspect", mirror)); // the plane has looked at its mirror too
+    assertTrue(docker.containers().containsKey(mirror), docker.containers()::toString);
+    assertTrue(docker.volumes().containsKey(MIRROR_STATE), docker.volumes()::toString);
+    assertFalse(
+        touched("stop", mirror) || touched("rm", mirror) || touched("volume-rm", MIRROR_STATE),
+        docker.calls()::toString);
   }
 
   @Test

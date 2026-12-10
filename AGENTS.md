@@ -217,6 +217,11 @@ A `LeaseSpec` arrives over a socket and becomes an argv to a root-equivalent dae
 - **Every listing and removal selects by the runner's own label or a name it derived** (or, for
   adoption and purges, a name matching a retired runner's pattern), never host-wide and never by
   `name=`.
+  The `docker` frame's view of the node mirror (qits-3677) selects by both: the mirror's stamp
+  label `qits.system.runner.mirror` and the exact names `NodeMirrorPlane` derives. The mirror
+  never gets the owner label: the toolkit's reconcile removes every owner-labelled container that
+  is not a held lease. `DISK_USAGE` (`docker system df`) is the one read of node-wide totals; it
+  answers no name.
 - **A spec's environment is never logged**: it carries the lease's token.
 
 ## The toolkit's calls are pacted here (qits-1163)

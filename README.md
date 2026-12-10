@@ -1028,6 +1028,21 @@ request it works for as `workVolume` and, on `LOG_PAGE`, `secretEnv`). A runner 
 drops an `exec` frame unanswered and ignores the new fields: a resize is not applied, and a RELEASE
 lease without a step script — the preparer too — is FAILED. So release the runner first.
 
+qits-3677 adds, with no capability bump: the `docker` op `DISK_USAGE` — `docker system df`, the
+node's four totals answered as `{"types": [{Type, TotalCount, Active, Size, Reclaimable}…]}`, no
+name in it, under a deadline of its own (120 s: docker sizes every volume to say it, qits-1621) —
+and the node mirror in the `docker` frame's view: `LIST_CONTAINERS` and `LIST_VOLUMES` add the
+mirror's container and its state, artifacts and image volumes as rows with `ownedBy: mirror`
+(the owner-labelled rows now carry `ownedBy: label` in the container listing too), and
+`INSPECT_CONTAINER`, `LOGS`, `LOG_PAGE` and `INSPECT_VOLUME` admit them. `EXEC`, `STOP` and
+`REMOVE` of the mirror are `REFUSED`, as for the runner's own container: the plane owns its
+lifecycle and a reset replaces it. One counts as the mirror when its name is exactly one the
+runner derives for it **and** it carries the mirror's stamp label `qits.system.runner.mirror`,
+which every mirror container and volume has carried since qits-3003 — so a mirror made before
+this change is seen as it is, with nothing relabelled. It still never carries the owner label,
+which the toolkit's reconcile removes containers by (`EstateReconcileTest` holds it). A runner
+before qits-3677 refuses a `docker` frame that asks `DISK_USAGE`.
+
 qits-3545 adds, with no capability bump: a lease entry's `repository` (`{projectId, name}`), left out
 while null and read as none when this version cannot read it (an estate never fails on it). A runner
 before it ignores the field, and the lease runs without the mirror's objects. So release the runner

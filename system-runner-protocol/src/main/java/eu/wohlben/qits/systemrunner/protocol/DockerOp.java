@@ -3,12 +3,17 @@ package eu.wohlben.qits.systemrunner.protocol;
 /**
  * What one {@link Docker} frame asks of the target's docker, spelled on the wire as the constant's
  * name. Every op is about the runner's own resources only — a container or volume carrying {@code
- * qits.system.runner=<targetId>}, or a volume such a container mounts — and one docker command
- * each; an op this version does not know is
- * a refused frame, never a guess.
+ * qits.system.runner=<targetId>}, a volume such a container mounts, or the runner's node mirror
+ * (its container and volumes, under their derived names and the mirror's stamp label {@code
+ * qits.system.runner.mirror}; qits-3677) — and one docker command each, except {@link
+ * #DISK_USAGE}, which reads the node's totals; an op this version does not know is a refused frame,
+ * never a guess.
  */
 public enum DockerOp {
-  /** {@code docker ps -a}, filtered by the owner label. */
+  /**
+   * {@code docker ps -a}, filtered by the owner label, plus the node mirror's container; each row's
+   * {@code ownedBy} says which ({@code label} or {@code mirror}).
+   */
   LIST_CONTAINERS,
   /** {@code docker inspect} of one container. */
   INSPECT_CONTAINER,
@@ -21,8 +26,9 @@ public enum DockerOp {
   /** {@code docker rm -f} of one container. */
   REMOVE,
   /**
-   * {@code docker volume ls}, filtered by the owner label, plus the volumes a container carrying it
-   * mounts; each row's {@code ownedBy} says which ({@code label} or {@code mount}).
+   * {@code docker volume ls}, filtered by the owner label, plus the node mirror's volumes and the
+   * volumes a container carrying the owner label mounts; each row's {@code ownedBy} says which
+   * ({@code label}, {@code mirror} or {@code mount}). No size: see {@link #DISK_USAGE}.
    */
   LIST_VOLUMES,
   /** {@code docker volume inspect} of one volume, labelled or mounted by an owned container. */
@@ -36,10 +42,18 @@ public enum DockerOp {
    * --since} includes that instant. Only the container's stdout: a RELEASE step's shell writes its
    * stderr there too. {@code tail} is ignored.
    */
-  LOG_PAGE;
+  LOG_PAGE,
+  /**
+   * {@code docker system df} (qits-3677): what the node's images, containers, local volumes and
+   * build cache hold, one row per type as docker's {@code {{json .}}} spells it ({@code Type},
+   * {@code TotalCount}, {@code Active}, {@code Size}, {@code Reclaimable}), answered as {@code
+   * {"types": [...]}}. The node's totals, never a name: docker walks every volume to say it, so it
+   * runs under a deadline of its own, longer than the other ops'. {@code name} is ignored.
+   */
+  DISK_USAGE;
 
   /** Whether the op names one container or volume, so {@link Docker#name()} is required. */
   public boolean named() {
-    return this != LIST_CONTAINERS && this != LIST_VOLUMES;
+    return this != LIST_CONTAINERS && this != LIST_VOLUMES && this != DISK_USAGE;
   }
 }
