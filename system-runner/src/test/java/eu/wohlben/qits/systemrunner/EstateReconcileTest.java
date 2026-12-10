@@ -633,8 +633,15 @@ class EstateReconcileTest {
     docker.volume(
         work("ws-42"), Map.of("qits.system.runner", TARGET, "qits.system.runner.work-key", "ws-42"));
     estateThenAck(workspace(L1, H1));
-    start();
-    awaitTrue(() -> runner.session().held().equals(List.of(L1)));
+    try (LogCapture log = LogCapture.start(SystemRunnerDomain.class)) {
+      start();
+      awaitTrue(() -> runner.session().held().equals(List.of(L1)));
+      // The first estate's own convergence before the ENDED one is sent (qits-3678): the lease is
+      // held from the session's start, before the host has even answered the Hello, so without it
+      // the ENDED estate can reach the runner ahead of the host's Ack and RUNNING estate — and the
+      // newest estate to arrive, the RUNNING one, is the one converged.
+      awaitTrue(() -> convergences(log) >= 1);
+    }
 
     // Once removed, docker's inspect of the name answers nothing.
     host.send(
