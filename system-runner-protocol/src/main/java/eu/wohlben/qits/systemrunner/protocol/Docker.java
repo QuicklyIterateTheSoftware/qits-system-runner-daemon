@@ -10,7 +10,7 @@ import java.util.UUID;
  *
  * @param requestId the asker's id, echoed in the answer
  * @param op what to do
- * @param name the container or volume, for every op but the two listings; else null
+ * @param name the container or volume, for every op {@link DockerOp#named()}; else null
  * @param tail {@link DockerOp#LOGS}: how many lines; null for the runner's default
  * @param since {@link DockerOp#LOGS}: docker's {@code --since}; null for all
  * @param argv {@link DockerOp#EXEC}: the command; else null

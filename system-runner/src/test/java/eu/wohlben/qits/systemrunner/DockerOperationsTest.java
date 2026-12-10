@@ -159,7 +159,10 @@ class DockerOperationsTest {
 
   @Test
   void theContainerListingSelectsByTheOwnerLabelAndAnswersOneJsonArray() {
-    answer("docker ps", "{\"Names\":\"" + LEASE + "\",\"State\":\"running\"}\n{\"Names\":\"b\"}\n");
+    answer(
+        "docker ps -a --filter label=qits.system.runner=r1",
+        "{\"Names\":\"" + LEASE + "\",\"State\":\"running\"}\n{\"Names\":\"b\"}\n");
+    answer("docker ps -a --filter label=qits.system.runner.mirror", "");
 
     DockerResult result = ask(DockerOp.LIST_CONTAINERS, null);
 
@@ -172,6 +175,14 @@ class DockerOperationsTest {
                 "--filter",
                 "label=qits.system.runner=r1",
                 "--format",
+                "{{json .}}"),
+            List.of(
+                "docker",
+                "ps",
+                "-a",
+                "--filter",
+                "label=qits.system.runner.mirror",
+                "--format",
                 "{{json .}}")),
         calls);
     assertEquals(DockerStatus.OK, result.status());
@@ -179,6 +190,7 @@ class DockerOperationsTest {
     JsonArray rows = new JsonArray(result.body());
     assertEquals(2, rows.size());
     assertEquals(LEASE, rows.getJsonObject(0).getString("Names"));
+    assertEquals("label", rows.getJsonObject(0).getString("ownedBy"));
     assertFalse(result.truncated());
   }
 
@@ -199,7 +211,8 @@ class DockerOperationsTest {
         calls.getFirst());
     assertEquals(VOLUME, new JsonArray(result.body()).getJsonObject(0).getString("Name"));
     assertEquals("label", new JsonArray(result.body()).getJsonObject(0).getString("ownedBy"));
-    assertEquals(2, calls.size(), "the labelled listing and the owned containers: " + calls);
+    assertEquals(
+        3, calls.size(), "the labelled listing, the mirror's and the owned containers: " + calls);
 
     answers.clear();
     answer("docker volume ls", 1, "", "Cannot connect to the Docker daemon");
@@ -302,6 +315,159 @@ class DockerOperationsTest {
     assertTrue(
         calls.stream().noneMatch(c -> List.of("stop", "rm", "exec").contains(c.get(1))),
         calls::toString);
+  }
+
+  // --- the node mirror (qits-3677) ---------------------------------------------------------------
+
+  private static final String MIRROR = IDENTITY.nodeName(TARGET, NodeMirrorPlane.MIRROR);
+  private static final String MIRROR_STATE = IDENTITY.nodeVolume(TARGET, NodeMirrorPlane.STATE);
+  private static final String MIRROR_IMAGES = IDENTITY.nodeVolume(TARGET, NodeMirrorPlane.IMAGES);
+
+  /** Another runner's mirror on the same node: the same label, a name this runner never derives. */
+  private static final String OTHER_MIRROR = IDENTITY.nodeName("r2", NodeMirrorPlane.MIRROR);
+
+  private static final String OTHER_STATE = IDENTITY.nodeVolume("r2", NodeMirrorPlane.STATE);
+
+  @Test
+  void theContainerListingAddsTheNodeMirrorByItsStampLabelAndDerivedNameAndNoOtherRunnersMirror() {
+    answer(
+        "docker ps -a --filter label=qits.system.runner=r1",
+        "{\"Names\":\"" + LEASE + "\",\"State\":\"running\"}\n");
+    answer(
+        "docker ps -a --filter label=qits.system.runner.mirror",
+        "{\"Names\":\""
+            + OTHER_MIRROR
+            + "\",\"State\":\"running\"}\n{\"Names\":\""
+            + MIRROR
+            + "\",\"State\":\"running\",\"Status\":\"Up 3 hours (healthy)\"}\n");
+
+    DockerResult result = ask(DockerOp.LIST_CONTAINERS, null);
+
+    assertEquals(DockerStatus.OK, result.status(), result.body());
+    JsonArray rows = new JsonArray(result.body());
+    assertEquals(2, rows.size(), rows::encode);
+    assertEquals(LEASE, rows.getJsonObject(0).getString("Names"));
+    assertEquals("label", rows.getJsonObject(0).getString("ownedBy"));
+    assertEquals(MIRROR, rows.getJsonObject(1).getString("Names"));
+    assertEquals("mirror", rows.getJsonObject(1).getString("ownedBy"));
+    assertEquals("Up 3 hours (healthy)", rows.getJsonObject(1).getString("Status"));
+
+    answers.clear();
+    answer("docker ps -a --filter label=qits.system.runner=r1", "");
+    answer("docker ps -a --filter label=qits.system.runner.mirror", 1, "", "daemon gone");
+    DockerResult failed = ask(DockerOp.LIST_CONTAINERS, null);
+    assertEquals(DockerStatus.FAILED, failed.status(), "never a listing without the mirror");
+  }
+
+  @Test
+  void theVolumeListingAddsTheNodeMirrorsVolumesByItsStampLabelAndDerivedNames() {
+    noOwnedContainers();
+    answer(
+        "docker volume ls --filter label=qits.system.runner=r1",
+        "{\"Name\":\"" + VOLUME + "\"}\n");
+    answer(
+        "docker volume ls --filter label=qits.system.runner.mirror",
+        "{\"Name\":\""
+            + MIRROR_STATE
+            + "\",\"Labels\":\"qits.system.runner.mirror=state\"}\n{\"Name\":\""
+            + OTHER_STATE
+            + "\"}\n{\"Name\":\""
+            + MIRROR_IMAGES
+            + "\"}\n");
+
+    JsonArray rows = new JsonArray(ask(DockerOp.LIST_VOLUMES, null).body());
+
+    assertEquals(3, rows.size(), rows::encode);
+    assertEquals(VOLUME, rows.getJsonObject(0).getString("Name"));
+    assertEquals("label", rows.getJsonObject(0).getString("ownedBy"));
+    assertEquals(MIRROR_STATE, rows.getJsonObject(1).getString("Name"));
+    assertEquals("mirror", rows.getJsonObject(1).getString("ownedBy"));
+    assertEquals(MIRROR_IMAGES, rows.getJsonObject(2).getString("Name"));
+    assertEquals("mirror", rows.getJsonObject(2).getString("ownedBy"));
+  }
+
+  @Test
+  void theNodeMirrorsVolumeIsInspectableUnderItsStampLabelAndOnlyUnderIt() {
+    noOwnedContainers();
+    volume(MIRROR_STATE, Map.of("qits.system.runner.mirror", "state"));
+    DockerResult inspected = ask(DockerOp.INSPECT_VOLUME, MIRROR_STATE);
+    assertEquals(DockerStatus.OK, inspected.status(), inspected.body());
+    assertEquals(MIRROR_STATE, new JsonObject(inspected.body()).getString("Name"));
+
+    volume(MIRROR_IMAGES, Map.of());
+    assertEquals(
+        DockerStatus.NOT_FOUND,
+        ask(DockerOp.INSPECT_VOLUME, MIRROR_IMAGES).status(),
+        "a volume under the mirror's name without its label is somebody else's");
+  }
+
+  @Test
+  void theNodeMirrorMayBeInspectedAndReadButIsRefusedForExecStopAndRemove() {
+    answer(
+        "docker inspect --type container " + MIRROR,
+        inspect(
+            Map.of("qits.system.runner.mirror", "f00d"),
+            "QITS_MIRROR_NODE_CLIENT_SECRET=" + TOKEN));
+    answer("docker logs", "mirror up with " + TOKEN + "\n");
+
+    assertEquals(DockerStatus.OK, ask(DockerOp.INSPECT_CONTAINER, MIRROR).status());
+    assertEquals("mirror up with ***\n", ask(DockerOp.LOGS, MIRROR).body());
+    for (DockerOp op : List.of(DockerOp.STOP, DockerOp.REMOVE)) {
+      DockerResult refused = ask(op, MIRROR);
+      assertEquals(DockerStatus.REFUSED, refused.status(), op.name());
+      assertTrue(refused.body().contains("reset-mirror"), refused.body());
+    }
+    assertEquals(
+        DockerStatus.REFUSED,
+        ops.answer(new Docker(ID, DockerOp.EXEC, MIRROR, null, null, List.of("df"), null))
+            .status());
+    assertTrue(
+        calls.stream().noneMatch(c -> List.of("stop", "rm", "exec").contains(c.get(1))),
+        calls::toString);
+  }
+
+  @Test
+  void aContainerUnderTheMirrorsNameWithoutItsStampLabelIsNotFound() {
+    answer("docker inspect --type container " + MIRROR, inspect(Map.of()));
+    assertEquals(DockerStatus.NOT_FOUND, ask(DockerOp.INSPECT_CONTAINER, MIRROR).status());
+    answer(
+        "docker inspect --type container " + OTHER_MIRROR,
+        inspect(Map.of("qits.system.runner.mirror", "f00d")));
+    assertEquals(
+        DockerStatus.NOT_FOUND,
+        ask(DockerOp.INSPECT_CONTAINER, OTHER_MIRROR).status(),
+        "another runner's mirror is not this target's");
+  }
+
+  // --- the node's disk use (qits-3677) -----------------------------------------------------------
+
+  @Test
+  void theDiskUsageIsDockerSystemDfUnderItsOwnDeadlineAnsweredAsTypes() {
+    answer(
+        "docker system df",
+        "{\"Type\":\"Images\",\"TotalCount\":\"12\",\"Active\":\"3\",\"Size\":\"8.1GB\","
+            + "\"Reclaimable\":\"5GB (61%)\"}\n"
+            + "{\"Type\":\"Local Volumes\",\"TotalCount\":\"9\",\"Active\":\"4\","
+            + "\"Size\":\"40GB\",\"Reclaimable\":\"1GB (2%)\"}\n");
+
+    DockerResult result = ask(DockerOp.DISK_USAGE, null);
+
+    assertEquals(DockerStatus.OK, result.status(), result.body());
+    assertEquals(
+        List.of(List.of("docker", "system", "df", "--format", "{{json .}}")), calls);
+    assertEquals(Duration.ofSeconds(DockerOperations.DISK_USAGE_SECONDS), deadlines.getFirst());
+    JsonArray types = new JsonObject(result.body()).getJsonArray("types");
+    assertEquals(2, types.size());
+    assertEquals("Local Volumes", types.getJsonObject(1).getString("Type"));
+    assertEquals("40GB", types.getJsonObject(1).getString("Size"));
+
+    answers.clear();
+    answers.put(
+        "docker system df",
+        new RunnerDocker.Result(-1, "", "docker system df did not answer", true, false));
+    DockerResult late = ask(DockerOp.DISK_USAGE, null);
+    assertEquals(DockerStatus.FAILED, late.status());
+    assertTrue(late.body().contains("120s"), late.body());
   }
 
   // --- one container -----------------------------------------------------------------------------
@@ -590,6 +756,14 @@ class DockerOperationsTest {
                 "ls",
                 "--filter",
                 "label=qits.system.runner=r1",
+                "--format",
+                "{{json .}}"),
+            List.of(
+                "docker",
+                "volume",
+                "ls",
+                "--filter",
+                "label=qits.system.runner.mirror",
                 "--format",
                 "{{json .}}"),
             List.of(

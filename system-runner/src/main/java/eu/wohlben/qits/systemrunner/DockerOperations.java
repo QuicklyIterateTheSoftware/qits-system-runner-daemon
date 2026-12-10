@@ -40,7 +40,24 @@ import org.jboss.logging.Logger;
  * ({@code qits.system.runner.process=<targetId>}), which may be inspected and read but never exec'd
  * into, stopped or removed ({@code REFUSED}). "Not there" and "not this target's" read the same, so
  * a frame cannot probe another runner's resources by name. The container listing selects by the
- * owner label alone, as every listing of the runner does.
+ * owner label, as every listing of the runner does — and adds the node mirror (below).
+ *
+ * <p><b>The node mirror is this target's too</b> (qits-3677). {@link NodeMirrorPlane}'s container
+ * and its state, artifacts and image volumes deliberately never carry the owner label: the
+ * toolkit's reconcile removes every owner-labelled container that is not a held lease. They carry
+ * the mirror's stamp label {@code qits.system.runner.mirror} instead, and have since the first
+ * mirror (qits-3003), so a mirror made before this change is seen as it is. One counts as this
+ * target's when it carries that label <b>and</b> its name is exactly one this runner derives for
+ * its mirror — the label alone is any runner's on the node, the name alone could be anybody's. The
+ * listings add those rows with {@code ownedBy: mirror}; the inspects, {@code LOGS} and {@code
+ * LOG_PAGE} admit them; {@code EXEC}, {@code STOP} and {@code REMOVE} of the mirror container are
+ * {@code REFUSED}, as for the runner's own process container: the plane owns its lifecycle, and a
+ * reset ({@code qits targets reset-mirror}) is the way to replace it. The cleanup is unchanged: it
+ * selects by the owner label, which the mirror still does not carry.
+ *
+ * <p><b>The node's disk use</b> ({@code DISK_USAGE}, qits-3677) is {@code docker system df}: the
+ * node's four totals, no name in them, under {@value #DISK_USAGE_SECONDS}s of its own — docker
+ * walks every volume to say it (qits-1621).
  *
  * <p><b>A volume is also owned by being mounted.</b> A lease adopted from the retired
  * qits-workspaces-runner mounts volumes under that runner's names ({@code
@@ -79,6 +96,9 @@ final class DockerOperations {
   static final int MAX_EXEC_SECONDS = 120;
   static final int STOP_SECONDS = 10;
 
+  /** {@code docker system df}'s deadline: it sizes every volume on the node (qits-1621). */
+  static final int DISK_USAGE_SECONDS = 120;
+
   /** Every text answer's cap, in UTF-8 bytes: the log, an exec's stdout and its stderr each. */
   static final int OUTPUT_CAP = 1024 * 1024;
 
@@ -94,10 +114,26 @@ final class DockerOperations {
   private final String targetId;
   private final DockerCommand docker;
 
+  /** {@code qits.system.runner.mirror}: the node mirror's stamp label, never the owner label. */
+  private final String mirrorLabel;
+
+  /** {@code qits-system-runner-mirror-<id8>}. */
+  private final String mirrorContainer;
+
+  /** The mirror's state, artifacts and image volumes, by their derived names. */
+  private final Set<String> mirrorVolumes;
+
   DockerOperations(RunnerIdentity identity, String targetId, DockerCommand docker) {
     this.identity = identity;
     this.targetId = targetId;
     this.docker = docker;
+    this.mirrorLabel = identity.driverNamespace() + NodeMirrorPlane.STAMP_LABEL_SUFFIX;
+    this.mirrorContainer = identity.nodeName(targetId, NodeMirrorPlane.MIRROR);
+    this.mirrorVolumes =
+        Set.of(
+            identity.nodeVolume(targetId, NodeMirrorPlane.STATE),
+            identity.nodeVolume(targetId, NodeMirrorPlane.ARTIFACTS),
+            identity.nodeVolume(targetId, NodeMirrorPlane.IMAGES));
   }
 
   /** The one answer to {@code request}; never throws. */
@@ -113,6 +149,7 @@ final class DockerOperations {
         case REMOVE -> remove(request);
         case INSPECT_VOLUME -> inspectVolume(request);
         case LOG_PAGE -> logPage(request);
+        case DISK_USAGE -> diskUsage(request.requestId());
       };
     } catch (RuntimeException e) {
       LOG.warnf("system-runner's docker %s of %s failed: %s", request.op(), request.name(), e);
@@ -122,16 +159,56 @@ final class DockerOperations {
 
   // --- the listings ------------------------------------------------------------------------------
 
+  /**
+   * The owner-labelled containers, then the node mirror's, each row with {@code ownedBy} ({@code
+   * label} or {@code mirror}). The mirror's row comes from a listing by the mirror's stamp label,
+   * any other row of which — another runner's mirror on the same node — is left out.
+   */
   private DockerResult listContainers(UUID requestId) {
-    return listing(
+    DockerResult labelled =
+        listing(
+            requestId,
+            DockerArgv.ps(docker.binary(), true, List.of(ownerFilter()), "{{json .}}"));
+    if (labelled.status() != DockerStatus.OK) {
+      return labelled;
+    }
+    DockerResult mirror =
+        listing(
+            requestId,
+            DockerArgv.ps(docker.binary(), true, List.of(mirrorFilter()), "{{json .}}"));
+    if (mirror.status() != DockerStatus.OK) {
+      return mirror;
+    }
+    JsonArray rows = new JsonArray(labelled.body());
+    Set<String> listed = new LinkedHashSet<>();
+    for (int i = 0; i < rows.size(); i++) {
+      JsonObject row = rows.getJsonObject(i);
+      row.put("ownedBy", "label");
+      listed.add(row.getString("Names"));
+    }
+    JsonArray mirrors = new JsonArray(mirror.body());
+    for (int i = 0; i < mirrors.size(); i++) {
+      JsonObject row = mirrors.getJsonObject(i);
+      String name = row.getString("Names");
+      if (mirrorContainer.equals(name) && listed.add(name)) {
+        rows.add(row.put("ownedBy", "mirror"));
+      }
+    }
+    return new DockerResult(
         requestId,
-        DockerArgv.ps(docker.binary(), true, List.of(ownerFilter()), "{{json .}}"));
+        DockerStatus.OK,
+        rows.encode(),
+        labelled.truncated() || mirror.truncated(),
+        null,
+        null);
   }
 
   /**
-   * The labelled volumes, then those an owned container mounts that carry no label of this target,
-   * each row with {@code ownedBy}. The mounted ones' rows come from an unfiltered {@code docker
-   * volume ls}, so every row has docker's own shape; any other volume in it is left out.
+   * The labelled volumes, then the node mirror's, then those an owned container mounts that carry
+   * no label of this target, each row with {@code ownedBy} ({@code label}, {@code mirror} or {@code
+   * mount}). The mirror's rows come from a listing by its stamp label, the mounted ones' from an
+   * unfiltered {@code docker volume ls}, so every row has docker's own shape; any other volume in
+   * either is left out.
    */
   private DockerResult listVolumes(UUID requestId) {
     DockerResult labelled =
@@ -139,6 +216,13 @@ final class DockerOperations {
             requestId, DockerArgv.volumeLs(docker.binary(), List.of(ownerFilter()), "{{json .}}"));
     if (labelled.status() != DockerStatus.OK) {
       return labelled;
+    }
+    DockerResult mirror =
+        listing(
+            requestId,
+            DockerArgv.volumeLs(docker.binary(), List.of(mirrorFilter()), "{{json .}}"));
+    if (mirror.status() != DockerStatus.OK) {
+      return mirror;
     }
     Mounted mounted = mountedVolumes();
     if (mounted.failure != null) {
@@ -151,9 +235,17 @@ final class DockerOperations {
       row.put("ownedBy", "label");
       listed.add(row.getString("Name"));
     }
+    JsonArray mirrors = new JsonArray(mirror.body());
+    for (int i = 0; i < mirrors.size(); i++) {
+      JsonObject row = mirrors.getJsonObject(i);
+      String name = row.getString("Name");
+      if (mirrorVolumes.contains(name) && listed.add(name)) {
+        rows.add(row.put("ownedBy", "mirror"));
+      }
+    }
     Set<String> unlisted = new LinkedHashSet<>(mounted.names);
     unlisted.removeAll(listed);
-    boolean truncated = labelled.truncated();
+    boolean truncated = labelled.truncated() || mirror.truncated();
     if (!unlisted.isEmpty()) {
       DockerResult all =
           listing(requestId, DockerArgv.volumeLs(docker.binary(), "{{json .}}"));
@@ -182,9 +274,22 @@ final class DockerOperations {
         identity.ownerLabel(), ContainersIdentifiers.requireReference("runner", targetId));
   }
 
+  /** {@code label=qits.system.runner.mirror}: any runner's mirror, its name decides whose. */
+  private String mirrorFilter() {
+    return SwarmArgv.labelFilter(mirrorLabel);
+  }
+
   /** One JSON object per line, answered as one array; a line cut by the cap is left out. */
   private DockerResult listing(UUID requestId, List<String> argv) {
-    RunnerDocker.Result listed = docker.run(argv);
+    return listing(requestId, argv, docker.deadline());
+  }
+
+  private DockerResult listing(UUID requestId, List<String> argv, Duration deadline) {
+    RunnerDocker.Result listed = docker.run(argv, deadline);
+    if (listed.timedOut()) {
+      return failed(
+          requestId, "docker did not answer within " + deadline.toSeconds() + "s: " + argv.get(1));
+    }
     if (!listed.ok()) {
       return failed(requestId, listed.detail());
     }
@@ -203,6 +308,28 @@ final class DockerOperations {
     }
     return new DockerResult(
         requestId, DockerStatus.OK, rows.encode(), listed.stdoutTruncated(), null, null);
+  }
+
+  /**
+   * {@code docker system df} as {@code {"types": [...]}}, one docker row per type. An object, so
+   * the per-volume sizes of this target's volumes can join it later without a new shape.
+   */
+  private DockerResult diskUsage(UUID requestId) {
+    DockerResult types =
+        listing(
+            requestId,
+            DockerArgv.systemDf(docker.binary(), "{{json .}}"),
+            Duration.ofSeconds(DISK_USAGE_SECONDS));
+    if (types.status() != DockerStatus.OK) {
+      return types;
+    }
+    return new DockerResult(
+        requestId,
+        DockerStatus.OK,
+        new JsonObject().put("types", new JsonArray(types.body())).encode(),
+        types.truncated(),
+        null,
+        null);
   }
 
   // --- one container -----------------------------------------------------------------------------
@@ -292,8 +419,8 @@ final class DockerOperations {
     if (found.answer != null) {
       return found.answer;
     }
-    if (found.process) {
-      return ownProcess(request);
+    if (found.readOnly) {
+      return readOnly(request);
     }
     int seconds = execSeconds(request.timeoutSeconds());
     List<String> argv;
@@ -344,8 +471,8 @@ final class DockerOperations {
     if (found.answer != null) {
       return found.answer;
     }
-    if (found.process) {
-      return ownProcess(request);
+    if (found.readOnly) {
+      return readOnly(request);
     }
     RunnerDocker.Result done = docker.run(argv.apply(request.name()), deadline);
     if (!done.ok()) {
@@ -355,9 +482,13 @@ final class DockerOperations {
     return ok(request.requestId(), done.stdout().strip());
   }
 
-  /** What a request about one container found: the answer already, or the container. */
+  /**
+   * What a request about one container found: the answer already, or the container — {@code
+   * readOnly} for the runner's own process container and its node mirror, which may be inspected
+   * and read but never exec'd into, stopped or removed.
+   */
   private record Lookup(
-      DockerResult answer, JsonObject inspected, boolean process, List<String> secrets) {
+      DockerResult answer, JsonObject inspected, boolean readOnly, List<String> secrets) {
 
     static Lookup answered(DockerResult answer) {
       return new Lookup(answer, null, false, List.of());
@@ -366,6 +497,7 @@ final class DockerOperations {
 
   /**
    * The named container, when it is this target's: owned by name, then inspected, then owned by
+   * the owner label, the process label, or — under the mirror's derived name — the mirror's stamp
    * label. Anything else is the answer.
    */
   private Lookup container(Docker request) {
@@ -388,26 +520,32 @@ final class DockerOperations {
     JsonObject labels = object(config, "Labels");
     boolean owned = targetId.equals(labels.getString(identity.ownerLabel()));
     boolean process = targetId.equals(labels.getString(identity.processLabel()));
-    if (!owned && !process) {
+    boolean mirror = mirrorContainer.equals(name) && labels.containsKey(mirrorLabel);
+    if (!owned && !process && !mirror) {
       return Lookup.answered(notFound(id, "container", name));
     }
-    return new Lookup(null, container, process && !owned, secrets(config.getJsonArray("Env")));
+    return new Lookup(
+        null, container, (process || mirror) && !owned, secrets(config.getJsonArray("Env")));
   }
 
-  private DockerResult ownProcess(Docker request) {
+  private DockerResult readOnly(Docker request) {
+    String what =
+        mirrorContainer.equals(request.name())
+            ? " is this runner's node mirror (qits targets reset-mirror replaces it)"
+            : " is this runner's own container";
     return refused(
-        request.requestId(),
-        request.name() + " is this runner's own container: no " + request.op() + " through it");
+        request.requestId(), request.name() + what + ": no " + request.op() + " through it");
   }
 
   // --- one volume --------------------------------------------------------------------------------
 
   /**
    * {@code docker volume inspect} alone, answered as docker says it: owned by the runner's name and
-   * the owner label, or mounted by a container that carries it. A name outside the runner's prefix
-   * is inspected only once an owned container is found mounting it. No size: {@code docker system
-   * df -v} walks every volume on the node and outlasted the service's wait on a node with large
-   * caches (qits-1621).
+   * the owner label, one of the node mirror's volumes by its derived name and the mirror's stamp
+   * label, or mounted by a container that carries the owner label. A name outside the runner's
+   * prefix is inspected only once an owned container is found mounting it. No size: {@code docker
+   * system df -v} walks every volume on the node and outlasted the service's wait on a node with
+   * large caches (qits-1621); {@code DISK_USAGE} asks it under a deadline of its own.
    */
   private DockerResult inspectVolume(Docker request) {
     UUID id = request.requestId();
@@ -435,7 +573,8 @@ final class DockerOperations {
     }
     JsonObject volume = all.getJsonObject(0);
     JsonObject labels = object(volume, "Labels");
-    if (targetId.equals(labels.getString(identity.ownerLabel()))) {
+    if (targetId.equals(labels.getString(identity.ownerLabel()))
+        || (mirrorVolumes.contains(name) && labels.containsKey(mirrorLabel))) {
       return ok(id, volume.encode());
     }
     if (mounted == null) {
