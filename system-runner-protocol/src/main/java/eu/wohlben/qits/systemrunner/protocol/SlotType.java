@@ -20,5 +20,11 @@ public enum SlotType {
    * rel-<request>}, the request's standing checkout. The container runs the step script in {@link
    * SystemRunnerProtocol#RELEASE_STEP} once and exits; its exit code is the step's result.
    */
-  RELEASE
+  RELEASE,
+  /**
+   * A platform-owned image build (qits-3379): runs {@code buildctl} against the target's {@code
+   * BuildPlane} under a release-memory lease, with no repository script and no push credential in
+   * any {@code RUN} step.
+   */
+  IMAGE_BUILD
 }

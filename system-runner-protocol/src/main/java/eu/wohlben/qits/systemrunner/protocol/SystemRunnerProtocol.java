@@ -103,6 +103,19 @@ public final class SystemRunnerProtocol {
    */
   public static final String NODE_GIT_MIRROR = "QITS_NODE_GIT_MIRROR";
 
+  /**
+   * The trailer line prefix an {@link SlotType#IMAGE_BUILD} wrapper writes when {@code buildctl}
+   * produces an image digest (qits-3379).
+   */
+  public static final String IMAGE_DIGEST_PREFIX = "QITS_IMAGE_DIGEST=";
+
+  /**
+   * Optional registry auth JSON ({@code DOCKER_CONFIG/config.json} body) passed by qits-system to
+   * an {@link SlotType#IMAGE_BUILD} lease container for BuildKit's push session alone — never
+   * exposed as a {@code --secret} to any Dockerfile {@code RUN} step (qits-3379).
+   */
+  public static final String IMAGE_BUILD_REGISTRY_AUTH = "QITS_IMAGE_BUILD_REGISTRY_AUTH";
+
   /** At most this many commands run at once in one lease ({@link Exec}, qits-3601). */
   public static final int MAX_RUNNING_EXECS = 4;
 
@@ -212,6 +225,16 @@ public final class SystemRunnerProtocol {
     // a lease entry, qits-3545: left out when null; {projectId, name}
     public static final String REPOSITORY = "repository";
     public static final String PROJECT_ID = "projectId";
+    // a lease entry, qits-3379: left out when null; structured IMAGE_BUILD spec
+    public static final String IMAGE_BUILD = "imageBuild";
+    public static final String WORKTREE = "worktree";
+    public static final String CONTEXT = "context";
+    public static final String DOCKERFILE_DIR = "dockerfileDir";
+    public static final String DOCKERFILE = "dockerfile";
+    public static final String TARGET = "target";
+    public static final String PUSH = "push";
+    public static final String OUTPUT_DIR = "outputDir";
+    public static final String BUILD_ARGS = "buildArgs";
     // adopt
     public static final String CONTAINER = "container";
     public static final String VOLUME = "volume";
@@ -255,6 +278,8 @@ public final class SystemRunnerProtocol {
     public static final String RESOLVERS_STALE = "resolversStale";
     // inventory, qits-3601: a lease report's memory limit, left out when null
     public static final String MEMORY_LIMIT_BYTES = "memoryLimitBytes";
+    // inventory, qits-3379: an IMAGE_BUILD lease report's image digest, left out when null
+    public static final String DIGEST = "digest";
     // loginState (VOLUME above)
     public static final String CLAUDE = "claude";
     public static final String KIMI = "kimi";

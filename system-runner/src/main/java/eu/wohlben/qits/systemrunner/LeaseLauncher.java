@@ -501,13 +501,15 @@ final class LeaseLauncher {
           policy.containerSpec(
               name,
               spec,
-              policy.step && !policy.preparer()
+              (policy.step || policy.type == eu.wohlben.qits.systemrunner.protocol.SlotType.IMAGE_BUILD)
+                      && !policy.preparer()
                   ? volumes.mounts(workVolume).withWorkKey(entry.workVolume())
                   : volumes.mounts(workVolume),
               build,
               leaseNetwork.name(),
               nodeArtifacts.apply(policy.nodeArtifacts),
-              mirrorObjects.env());
+              mirrorObjects.env(),
+              entry.imageBuild());
     } catch (IllegalArgumentException | IllegalStateException refused) {
       return failed(leaseId, "the lease spec was refused: " + refused.getMessage());
     }

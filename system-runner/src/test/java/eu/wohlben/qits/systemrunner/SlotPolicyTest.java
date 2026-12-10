@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import eu.wohlben.qits.containers.driver.spec.ContainerSpec;
 import eu.wohlben.qits.systemrunner.SlotPolicy.Cache;
 import eu.wohlben.qits.systemrunner.protocol.DesiredState;
+import eu.wohlben.qits.systemrunner.protocol.ImageBuild;
 import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
 import eu.wohlben.qits.systemrunner.protocol.LeaseSpec;
 import eu.wohlben.qits.systemrunner.protocol.Limits;
@@ -1212,6 +1213,21 @@ class SlotPolicyTest {
   }
 
   private static LeaseEntry entry(SlotType type, LeaseSpec spec, String workKey) {
+    if (type == SlotType.IMAGE_BUILD) {
+      return new LeaseEntry(
+          "l1",
+          type,
+          DesiredState.RUNNING,
+          spec,
+          "h1",
+          workKey,
+          null,
+          0,
+          null,
+          null,
+          null,
+          new ImageBuild("worktrees/fold", ".", "docker", "Dockerfile", null, null, false, null, Map.of()));
+    }
     return new LeaseEntry("l1", type, DesiredState.RUNNING, spec, "h1", workKey, null);
   }
 
@@ -1221,7 +1237,7 @@ class SlotPolicyTest {
       case WORKSPACE -> WS_IMAGE;
       case DESK -> DESK_IMAGE;
       case AGENT -> AGENT_IMAGE;
-      case RELEASE -> RELEASE_IMAGE;
+      case RELEASE, IMAGE_BUILD -> RELEASE_IMAGE;
     };
   }
 
@@ -1231,7 +1247,93 @@ class SlotPolicyTest {
       case WORKSPACE -> "ws-42";
       case DESK -> "desk-7";
       case AGENT -> "agent-9";
-      case RELEASE -> RELEASE_KEY;
+      case RELEASE, IMAGE_BUILD -> RELEASE_KEY;
     };
+  }
+
+  @Test
+  void imageBuildRunsFixedWrapperWithBuildPlaneAndNodeMirrorArgs() {
+    SlotPolicy policy = SlotPolicy.of(SlotType.IMAGE_BUILD);
+    assertTrue(policy.buildNetwork);
+    assertTrue(policy.injectsBuildkitHost);
+    assertTrue(policy.workVolume);
+    assertTrue(policy.capDropAll);
+    assertTrue(policy.noNewPrivileges);
+    assertFalse(policy.step);
+
+    ImageBuild build =
+        new ImageBuild(
+            "worktrees/fold",
+            ".",
+            "docker",
+            "Dockerfile",
+            "sbom",
+            null,
+            false,
+            ".sbom",
+            Map.of("QITS_DOMAIN", "example.eu"));
+    LeaseEntry valid =
+        new LeaseEntry(
+            "l1",
+            SlotType.IMAGE_BUILD,
+            DesiredState.RUNNING,
+            spec(RELEASE_IMAGE, Map.of(), "build"),
+            "h1",
+            RELEASE_KEY,
+            null,
+            0,
+            null,
+            null,
+            null,
+            build);
+    assertEquals(Optional.empty(), policy.refusal(valid, IMAGES));
+
+    LeaseEntry noBuild =
+        new LeaseEntry(
+            "l1",
+            SlotType.IMAGE_BUILD,
+            DesiredState.RUNNING,
+            spec(RELEASE_IMAGE, Map.of(), "build"),
+            "h1",
+            RELEASE_KEY,
+            null);
+    assertTrue(policy.refusal(noBuild, IMAGES).orElse("").contains("imageBuild"));
+
+    LeaseEntry withStep =
+        new LeaseEntry(
+            "l1",
+            SlotType.IMAGE_BUILD,
+            DesiredState.RUNNING,
+            spec(RELEASE_IMAGE, stepEnv(), "build"),
+            "h1",
+            RELEASE_KEY,
+            null,
+            0,
+            null,
+            null,
+            null,
+            build);
+    assertTrue(
+        policy.refusal(withStep, IMAGES).orElse("").contains(SystemRunnerProtocol.RELEASE_STEP));
+
+    ContainerSpec cs =
+        policy.containerSpec(
+            NAME,
+            valid.spec(),
+            ALL_MOUNTS.withWorkKey(RELEASE_KEY),
+            BUILD,
+            LEASES,
+            Map.of("GOPROXY", "http://172.18.0.1:47380/artifacts/registry/artifacts/go/go"),
+            Map.of(),
+            build);
+    assertEquals(BUILD.buildkitHost(), cs.env().get(SlotPolicy.BUILDKIT_HOST));
+    assertEquals(List.of("/bin/sh"), cs.entrypoint());
+    String script = cs.args().get(1);
+    assertTrue(script.contains("buildctl build --frontend dockerfile.v0"));
+    assertTrue(script.contains("build-arg:GOPROXY=http://172.18.0.1:47380/artifacts/registry/artifacts/go/go"));
+    assertTrue(script.contains("build-arg:QITS_DOMAIN=example.eu"));
+    assertTrue(script.contains("--opt target='sbom'"));
+    assertTrue(script.contains("--output 'type=local,dest=.sbom'"));
+    assertFalse(script.contains("--secret"));
   }
 }

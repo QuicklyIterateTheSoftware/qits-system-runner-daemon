@@ -144,6 +144,7 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
             lease.put(Field.RESOLVERS_STALE, true);
           }
           putPresent(lease, Field.MEMORY_LIMIT_BYTES, report.memoryLimitBytes());
+          putPresent(lease, Field.DIGEST, report.digest());
           leases.add(lease);
         }
         map.put(Field.LEASES, leases);
@@ -318,6 +319,9 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
       repository.put(Field.NAME, e.repository().name());
       map.put(Field.REPOSITORY, repository);
     }
+    if (e.imageBuild() != null) {
+      map.put(Field.IMAGE_BUILD, imageBuild(e.imageBuild()));
+    }
     return map;
   }
 
@@ -355,7 +359,43 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         generation == null ? 0 : generation,
         WireMaps.str(map, Field.MEMORY),
         WireMaps.str(map, Field.ROLE),
-        repository(map));
+        repository(map),
+        imageBuild(map));
+  }
+
+  private static Map<String, Object> imageBuild(ImageBuild b) {
+    Map<String, Object> m = new LinkedHashMap<>();
+    putPresent(m, Field.WORKTREE, b.worktree());
+    putPresent(m, Field.CONTEXT, b.context());
+    putPresent(m, Field.DOCKERFILE_DIR, b.dockerfileDir());
+    putPresent(m, Field.DOCKERFILE, b.dockerfile());
+    putPresent(m, Field.TARGET, b.target());
+    putPresent(m, Field.IMAGE, b.image());
+    if (b.push()) {
+      m.put(Field.PUSH, true);
+    }
+    putPresent(m, Field.OUTPUT_DIR, b.outputDir());
+    if (!b.buildArgs().isEmpty()) {
+      m.put(Field.BUILD_ARGS, new LinkedHashMap<>(b.buildArgs()));
+    }
+    return m;
+  }
+
+  private static ImageBuild imageBuild(Map<String, Object> map) {
+    Map<String, Object> b = WireMaps.object(map, Field.IMAGE_BUILD);
+    if (b == null) {
+      return null;
+    }
+    return new ImageBuild(
+        WireMaps.str(b, Field.WORKTREE),
+        WireMaps.str(b, Field.CONTEXT),
+        WireMaps.str(b, Field.DOCKERFILE_DIR),
+        WireMaps.str(b, Field.DOCKERFILE),
+        WireMaps.str(b, Field.TARGET),
+        WireMaps.str(b, Field.IMAGE),
+        WireMaps.boolVal(b, Field.PUSH),
+        WireMaps.str(b, Field.OUTPUT_DIR),
+        WireMaps.stringMap(b, Field.BUILD_ARGS));
   }
 
   /**
@@ -423,7 +463,8 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
               bool(lease, Field.OOM_KILLED),
               WireMaps.stringList(lease, Field.RESOLVERS),
               WireMaps.boolVal(lease, Field.RESOLVERS_STALE),
-              longValue(lease, Field.MEMORY_LIMIT_BYTES)));
+              longValue(lease, Field.MEMORY_LIMIT_BYTES),
+              WireMaps.str(lease, Field.DIGEST)));
     }
     return reports;
   }

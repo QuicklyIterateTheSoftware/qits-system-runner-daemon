@@ -290,6 +290,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /** The last convergence's STARTING words per lease for {@code inventory}: the pull it awaits. */
   private final Map<String, String> pullingDetails = new ConcurrentHashMap<>();
+  private final Map<String, Optional<String>> imageDigests = new ConcurrentHashMap<>();
 
   /** The latest {@code estate}, kept across reconnects; null before the first. */
   private volatile Estate estate;
@@ -1536,6 +1537,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
           again ? " again, after a pull or the Ack" : "", listed.size(), e.purges().size());
       failures.keySet().retainAll(listed);
       pullingDetails.keySet().retainAll(listed);
+      imageDigests.keySet().retainAll(listed);
       sendInventory(session, false);
       // qits-3601: request volumes are bound into the release work volume while a preparer runs,
       // and a command's secrets are kept only while its lease runs
@@ -2105,6 +2107,14 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
               ? LeaseState.RUNNING
               : seen.starting() ? LeaseState.STARTING : LeaseState.EXITED;
       MemorySampler.LeaseMemory m = memory.lease(seen.leaseId());
+      String digest =
+          state == LeaseState.EXITED
+                  && SlotType.IMAGE_BUILD.name().equals(seen.slotType())
+                  && seen.exitCode() == 0
+              ? imageDigests
+                  .computeIfAbsent(seen.leaseId(), ignored -> readImageDigest(seen.id()))
+                  .orElse(null)
+              : null;
       leases.put(
           seen.leaseId(),
           new LeaseReport(
@@ -2119,7 +2129,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
               state == LeaseState.EXITED ? seen.oomKilled() : null,
               seen.dns(),
               resolversStale,
-              state == LeaseState.EXITED ? null : seen.memoryBytes()));
+              state == LeaseState.EXITED ? null : seen.memoryBytes(),
+              digest));
     }
     warnStale(stale, choice);
     warnOffNetwork(offNetwork);
@@ -2242,6 +2253,37 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             leaseId, which, address);
       }
     }
+  }
+
+  private Optional<String> readImageDigest(String containerId) {
+    RunnerDocker.Result logs =
+        docker.run(DockerArgv.logsTailSince(docker.binary(), containerId, 20, null));
+    if (!logs.ok()) {
+      return Optional.empty();
+    }
+    String combined = (logs.stdout() == null ? "" : logs.stdout())
+        + "\n"
+        + (logs.stderr() == null ? "" : logs.stderr());
+    return extractImageDigest(combined);
+  }
+
+  static Optional<String> extractImageDigest(String log) {
+    if (log == null || log.isEmpty()) {
+      return Optional.empty();
+    }
+    String found = null;
+    for (String line : log.split("\n")) {
+      String trimmed = line.strip();
+      int idx = trimmed.indexOf(SystemRunnerProtocol.IMAGE_DIGEST_PREFIX);
+      if (idx >= 0) {
+        String candidate =
+            trimmed.substring(idx + SystemRunnerProtocol.IMAGE_DIGEST_PREFIX.length()).strip();
+        if (candidate.matches("sha256:[0-9a-f]{64}")) {
+          found = candidate;
+        }
+      }
+    }
+    return Optional.ofNullable(found);
   }
 
   private RunnerSession session() {

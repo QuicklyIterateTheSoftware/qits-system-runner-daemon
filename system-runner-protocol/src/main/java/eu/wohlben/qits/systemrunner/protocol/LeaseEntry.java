@@ -32,6 +32,8 @@ package eu.wohlben.qits.systemrunner.protocol;
  *     repository's object store from the node git mirror read-only at {@link
  *     LeaseRepository#objectsPath()} when the mirror holds it. Not part of the spec hash, like
  *     {@code memory}. Left out of the wire when null; a runner that does not know it ignores it
+ * @param imageBuild the structured build specification of an {@link SlotType#IMAGE_BUILD} lease,
+ *     or null for every other slot type (qits-3379). Left out of the wire when null
  */
 public record LeaseEntry(
     String leaseId,
@@ -44,7 +46,8 @@ public record LeaseEntry(
     long generation,
     String memory,
     String role,
-    LeaseRepository repository) {
+    LeaseRepository repository,
+    ImageBuild imageBuild) {
 
   public LeaseEntry {
     if (leaseId == null || leaseId.isBlank()) {
@@ -69,6 +72,34 @@ public record LeaseEntry(
     }
     memory = memory == null || memory.isBlank() ? null : memory;
     role = role == null || role.isBlank() ? null : role;
+  }
+
+  /** An entry without an image build: the shape before qits-3379. */
+  public LeaseEntry(
+      String leaseId,
+      SlotType slotType,
+      DesiredState desired,
+      LeaseSpec spec,
+      String specHash,
+      String workVolume,
+      Adopt adopt,
+      long generation,
+      String memory,
+      String role,
+      LeaseRepository repository) {
+    this(
+        leaseId,
+        slotType,
+        desired,
+        spec,
+        specHash,
+        workVolume,
+        adopt,
+        generation,
+        memory,
+        role,
+        repository,
+        null);
   }
 
   /** An entry without a repository: the shape before qits-3545. */

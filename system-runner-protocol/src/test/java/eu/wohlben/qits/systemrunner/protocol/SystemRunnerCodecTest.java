@@ -1715,4 +1715,57 @@ class SystemRunnerCodecTest {
     assertEquals(NodeMirror.OFF, NodeMirror.of(stray));
     assertEquals(Map.of("git", false), NodeMirror.OFF.toWire());
   }
+
+  @Test
+  void imageBuildEntryAndDigestReportRoundTrip() {
+    ImageBuild build =
+        new ImageBuild(
+            "worktrees/fold",
+            ".",
+            "docker",
+            "Dockerfile",
+            null,
+            "registry.qits.example.eu/qits/app:2026.1210.1",
+            true,
+            null,
+            Map.of("QITS_DOMAIN", "example.eu"));
+    LeaseEntry entry =
+        new LeaseEntry(
+            "lease-img-1",
+            SlotType.IMAGE_BUILD,
+            DesiredState.RUNNING,
+            new LeaseSpec("registry.qits.example.eu/qits/build-images/ci-slot:1", Map.of(), "build", Limits.NONE),
+            "h-img",
+            "rel-qrels-rr-1",
+            null,
+            0,
+            null,
+            null,
+            null,
+            build);
+    Estate estate = new Estate(List.of(entry), List.of(), List.of(), List.of("rel-qrels-rr-1"));
+    Estate decodedEstate = (Estate) CODEC.decode(CODEC.encode(estate));
+    assertEquals(estate, decodedEstate);
+
+    String digest = "sha256:" + "a".repeat(64);
+    LeaseReport report =
+        new LeaseReport(
+            "lease-img-1",
+            LeaseState.EXITED,
+            "h-img",
+            0,
+            null,
+            null,
+            null,
+            null,
+            false,
+            List.of(),
+            false,
+            null,
+            digest);
+    Inventory inv = new Inventory(List.of(report), List.of(), null);
+    Inventory decodedInv = (Inventory) CODEC.decode(CODEC.encode(inv));
+    assertEquals(inv, decodedInv);
+    assertEquals(digest, decodedInv.leases().getFirst().digest());
+  }
 }

@@ -2,6 +2,7 @@ package eu.wohlben.qits.systemrunner;
 
 import eu.wohlben.qits.containers.driver.spec.ContainerSpec;
 import eu.wohlben.qits.containers.driver.spec.LifecyclePolicy;
+import eu.wohlben.qits.systemrunner.protocol.ImageBuild;
 import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
 import eu.wohlben.qits.systemrunner.protocol.LeaseSpec;
 import eu.wohlben.qits.systemrunner.protocol.SlotImages;
@@ -247,6 +248,29 @@ enum SlotPolicy {
       false,
       RunNetwork.LEASE,
       null,
+      false,
+      NodeArtifacts.LEASE_NETWORK),
+  /**
+   * A platform-owned image build (qits-3379): runs {@link #imageBuildWrapper} (invoking {@code
+   * buildctl} against {@link BuildPlane}) under the request's work volume and release memory pool,
+   * never running a repository script from {@code QITS_RELEASE_STEP} and never exposing push
+   * credentials to Dockerfile {@code RUN} steps.
+   */
+  IMAGE_BUILD(
+      SlotType.IMAGE_BUILD,
+      true,
+      false,
+      true,
+      List.of(),
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      RunNetwork.LEASE,
+      SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX,
       false,
       NodeArtifacts.LEASE_NETWORK);
 
@@ -550,6 +574,7 @@ enum SlotPolicy {
       case DESK -> DESK;
       case AGENT -> AGENT;
       case RELEASE -> RELEASE;
+      case IMAGE_BUILD -> IMAGE_BUILD;
     };
   }
 
@@ -574,9 +599,19 @@ enum SlotPolicy {
     if (prefix == null || prefix.isBlank()) {
       return Optional.of("no " + type + " image is pinned for this target yet");
     }
-    if (!spec.image().startsWith(prefix) || (step && !underDirectory(spec.image(), prefix))) {
+    if (!spec.image().startsWith(prefix)
+        || ((step || type == SlotType.IMAGE_BUILD) && !underDirectory(spec.image(), prefix))) {
       return Optional.of(
           "image " + spec.image() + " is not a " + type + " image (" + prefix + "…)");
+    }
+    if (type == SlotType.IMAGE_BUILD) {
+      if (entry.imageBuild() == null) {
+        return Optional.of("an IMAGE_BUILD lease must declare imageBuild");
+      }
+      if (spec.env().containsKey(SystemRunnerProtocol.RELEASE_STEP)) {
+        return Optional.of(
+            "an IMAGE_BUILD lease may not set " + SystemRunnerProtocol.RELEASE_STEP);
+      }
     }
     String user = spec.user();
     if (user == null || user.isBlank()) {
@@ -676,11 +711,26 @@ enum SlotPolicy {
       String leaseNetwork,
       Map<String, String> nodeArtifacts,
       Map<String, String> nodeGitEnv) {
+    return containerSpec(name, spec, mounts, build, leaseNetwork, nodeArtifacts, nodeGitEnv, null);
+  }
+
+  ContainerSpec containerSpec(
+      String name,
+      LeaseSpec spec,
+      Mounts mounts,
+      Build build,
+      String leaseNetwork,
+      Map<String, String> nodeArtifacts,
+      Map<String, String> nodeGitEnv,
+      ImageBuild imageBuild) {
     if (!enabled) {
       throw new IllegalStateException(SystemRunnerProtocol.CI_NOT_ENABLED);
     }
     if (injectsBuildkitHost && (build == null || build.buildkitHost() == null)) {
       throw new IllegalStateException("a " + type + " lease needs its build plane");
+    }
+    if (this == IMAGE_BUILD && imageBuild == null) {
+      throw new IllegalStateException("an IMAGE_BUILD lease needs its imageBuild");
     }
     ContainerSpec.Builder b =
         ContainerSpec.builder(spec.image())
@@ -742,7 +792,7 @@ enum SlotPolicy {
     }
     if (workVolume) {
       b.mount(mounts.workVolume(), WORKSPACE_TARGET);
-      if (step) {
+      if (step || type == SlotType.IMAGE_BUILD) {
         workAlias(mounts.workKey()).ifPresent(alias -> b.mount(mounts.workVolume(), alias));
       }
     }
@@ -751,6 +801,9 @@ enum SlotPolicy {
       String script = spec.env().get(SystemRunnerProtocol.RELEASE_STEP);
       b.entrypoint("/bin/sh")
           .args("-c", script == null || script.isBlank() ? HOLD_WRAPPER : STEP_WRAPPER);
+    }
+    if (this == IMAGE_BUILD) {
+      b.entrypoint("/bin/sh").args("-c", imageBuildWrapper(imageBuild, nodeArtifacts));
     }
     if (preparer()) {
       b.mount(mounts.workVolume(), SystemRunnerProtocol.PREPARER_WORK_DIR);
@@ -846,6 +899,95 @@ enum SlotPolicy {
     }
     char next = image.charAt(prefix.length());
     return next == '/' || next == ':' || next == '@';
+  }
+
+  /**
+   * The fixed platform script an {@link #IMAGE_BUILD} container runs (qits-3379): invokes {@code
+   * buildctl} against {@link BuildPlane} using only validated {@link ImageBuild} fields and the
+   * runner's node-mirror artifact URLs. Any push credential arrives in {@link
+   * SystemRunnerProtocol#IMAGE_BUILD_REGISTRY_AUTH}, is written to a private temporary {@code
+   * DOCKER_CONFIG/config.json} for BuildKit's client auth session alone, and is unset before {@code
+   * buildctl} starts — never passed as a {@code --secret} into any Dockerfile {@code RUN} step.
+   */
+  static String imageBuildWrapper(ImageBuild b, Map<String, String> nodeArtifacts) {
+    String workdir =
+        b.worktree() == null ? WORKSPACE_TARGET : WORKSPACE_TARGET + "/" + b.worktree();
+    String context = b.context() == null ? "." : b.context();
+    String dockerfile = b.dockerfile() == null ? "Dockerfile" : b.dockerfile();
+    StringBuilder s = new StringBuilder();
+    s.append("set -eu\n");
+    s.append("exec 2>&1\n");
+    s.append("cd ").append(shellQuote(workdir)).append(" || exit 1\n");
+    s.append("_cfg=''\n");
+    s.append("_meta=$(mktemp /tmp/qits-build-meta.XXXXXX)\n");
+    s.append("trap 'rm -rf -- \"$_cfg\" \"$_meta\"' EXIT\n");
+    s.append("if [ -n \"${")
+        .append(SystemRunnerProtocol.IMAGE_BUILD_REGISTRY_AUTH)
+        .append(":-}\" ]; then\n");
+    s.append("  _cfg=$(mktemp -d /tmp/qits-docker-cfg.XXXXXX)\n");
+    s.append("  ( umask 077; printf '%s' \"$")
+        .append(SystemRunnerProtocol.IMAGE_BUILD_REGISTRY_AUTH)
+        .append("\" > \"$_cfg/config.json\" )\n");
+    s.append("  export DOCKER_CONFIG=\"$_cfg\"\n");
+    s.append("fi\n");
+    s.append("unset ").append(SystemRunnerProtocol.IMAGE_BUILD_REGISTRY_AUTH).append('\n');
+    if (b.dockerfileDir() != null) {
+      s.append("_df_dir=").append(shellQuote(b.dockerfileDir())).append('\n');
+    } else {
+      s.append("if [ -f ").append(shellQuote(dockerfile)).append(" ]; then\n");
+      s.append("  _df_dir=.\n");
+      s.append("else\n");
+      s.append("  _df_dir=docker\n");
+      s.append("fi\n");
+    }
+    if (b.outputDir() != null) {
+      s.append("mkdir -p -- ").append(shellQuote(b.outputDir())).append('\n');
+    }
+    s.append("buildctl build --frontend dockerfile.v0");
+    s.append(" --local context=").append(shellQuote(context));
+    s.append(" --local dockerfile=\"$_df_dir\"");
+    s.append(" --opt filename=").append(shellQuote(dockerfile));
+    if (b.target() != null) {
+      s.append(" --opt target=").append(shellQuote(b.target()));
+    }
+    for (String key :
+        List.of(
+            "QITS_MAVEN_REPOSITORY_URL",
+            "QITS_MAVEN_CENTRAL_URL",
+            "QITS_NPM_REGISTRY_URL",
+            "QITS_NPM_PROXY_URL",
+            "GOPROXY")) {
+      if (nodeArtifacts != null
+          && nodeArtifacts.containsKey(key)
+          && !b.buildArgs().containsKey(key)) {
+        s.append(" --opt ").append(shellQuote("build-arg:" + key + "=" + nodeArtifacts.get(key)));
+      }
+    }
+    for (Map.Entry<String, String> arg : b.buildArgs().entrySet()) {
+      s.append(" --opt ")
+          .append(shellQuote("build-arg:" + arg.getKey() + "=" + arg.getValue()));
+    }
+    if (b.push()) {
+      s.append(" --output ")
+          .append(shellQuote("type=image,name=" + b.image() + ",push=true"));
+    } else if (b.outputDir() != null) {
+      s.append(" --output ").append(shellQuote("type=local,dest=" + b.outputDir()));
+    }
+    s.append(" --metadata-file \"$_meta\"\n");
+    s.append("if [ -s \"$_meta\" ]; then\n");
+    s.append(
+        "  _digest=$(sed -n 's/.*\"containerimage\\.digest\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$_meta\" | head -n 1)\n");
+    s.append("  if [ -n \"$_digest\" ]; then\n");
+    s.append("    printf '%s%s\\n' ")
+        .append(shellQuote(SystemRunnerProtocol.IMAGE_DIGEST_PREFIX))
+        .append(" \"$_digest\"\n");
+    s.append("  fi\n");
+    s.append("fi\n");
+    return s.toString();
+  }
+
+  private static String shellQuote(String value) {
+    return "'" + value.replace("'", "'\\''") + "'";
   }
 
   /** {@code 0}, {@code root}, or either with a group: the one user no lease may be. */

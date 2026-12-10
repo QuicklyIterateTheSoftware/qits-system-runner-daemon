@@ -34,7 +34,7 @@ public record SlotImages(String ci, String workspace, String desk, String agent,
       case WORKSPACE -> workspace;
       case DESK -> desk;
       case AGENT -> agent;
-      case RELEASE -> release;
+      case RELEASE, IMAGE_BUILD -> release;
     };
   }
 }

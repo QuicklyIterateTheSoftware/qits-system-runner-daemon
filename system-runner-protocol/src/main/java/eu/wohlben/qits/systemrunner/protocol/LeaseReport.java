@@ -35,6 +35,8 @@ import java.util.List;
  * @param memoryLimitBytes the memory limit the container has now, as docker's {@code
  *     HostConfig.Memory} says it (qits-3601); null when unknown or there is no container. Left out
  *     of the wire when null
+ * @param digest the image digest an {@link SlotType#IMAGE_BUILD} lease built/pushed (qits-3379),
+ *     or null. Left out of the wire when null
  */
 public record LeaseReport(
     String leaseId,
@@ -48,7 +50,8 @@ public record LeaseReport(
     Boolean oomKilled,
     List<String> resolvers,
     boolean resolversStale,
-    Long memoryLimitBytes) {
+    Long memoryLimitBytes,
+    String digest) {
 
   public LeaseReport {
     if (leaseId == null || leaseId.isBlank()) {
@@ -58,6 +61,37 @@ public record LeaseReport(
       throw new IllegalArgumentException("a lease report has no state");
     }
     resolvers = resolvers == null ? List.of() : List.copyOf(resolvers);
+    digest = digest == null || digest.isBlank() ? null : digest.strip();
+  }
+
+  /** A report without a digest: the shape before qits-3379. */
+  public LeaseReport(
+      String leaseId,
+      LeaseState state,
+      String specHash,
+      Integer exitCode,
+      String detail,
+      Long oomKills,
+      Long oomEvents,
+      Long memoryPeakBytes,
+      Boolean oomKilled,
+      List<String> resolvers,
+      boolean resolversStale,
+      Long memoryLimitBytes) {
+    this(
+        leaseId,
+        state,
+        specHash,
+        exitCode,
+        detail,
+        oomKills,
+        oomEvents,
+        memoryPeakBytes,
+        oomKilled,
+        resolvers,
+        resolversStale,
+        memoryLimitBytes,
+        null);
   }
 
   /** A report without the memory limit: the shape before qits-3601. */
