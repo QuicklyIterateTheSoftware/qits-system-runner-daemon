@@ -40,7 +40,9 @@ import org.junit.jupiter.api.io.TempDir;
  * {@link SignIns}' state machine against a fake process seam — the login CLI is a {@link
  * FakeProcesses} the suite prints into and exits — and {@link FakeDocker} for every docker call
  * around it (the pull check, {@code auth status}, the first-run keys, the removals). The slow work
- * runs on the calling thread, so every transition is in order by the time a call returns.
+ * runs on the calling thread, so every transition a call makes is in order by the time it returns.
+ * The expiry is the one exception: it is the {@code timer}'s, so its test does not wait for a
+ * deadline but runs the scheduled task itself, on the test thread.
  */
 @EnabledOnOs(OS.LINUX)
 class SignInsTest {
@@ -79,8 +81,14 @@ class SignInsTest {
   }
 
   @AfterEach
-  void tearDown() {
-    timer.shutdownNow();
+  void tearDown() throws InterruptedException {
+    // An expiry that fires on the timer thread kills there too, and its `docker rm -f` (the
+    // FakeDocker script, writing into @TempDir) can come after the test saw the kill: let the
+    // timer's running work finish, uninterrupted, before JUnit deletes the directory. The pending
+    // 10-minute deadlines are dropped, not waited for.
+    timer.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+    timer.shutdown();
+    assertTrue(timer.awaitTermination(10, TimeUnit.SECONDS), "the timer's work finished");
   }
 
   private LoginProbe probe(TargetVolumes volumes) {
@@ -474,17 +482,19 @@ class SignInsTest {
 
   @Test
   void aSignInNobodyFinishesExpiresAndIsKilled() throws Exception {
-    SignIns signIns = signIns(Duration.ofMillis(200));
+    SignIns signIns = signIns(SignIns.DEADLINE);
     signIns.start(new SignIn(S1, "claude"), IMAGE, runnerDocker.driver(), pull);
     FakeRunning login = processes.last();
     login.print("visit: " + CLAUDE_URL + "\n");
 
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-    // EXPIRED is sent before the kill lands, so wait for both (qits-2088: a CI flake).
-    while ((sent.getLast().state() != SignInState.EXPIRED || !login.killed)
-        && System.nanoTime() < deadline) {
-      Thread.sleep(20);
-    }
+    // The deadline passes when the test says so, not on the wall clock (qits-3678): a short real
+    // one could expire while start() still prepared, before any login process ran. The expiry is
+    // the timer's one task; run here, it sends EXPIRED and kills on the test thread.
+    assertEquals(1, timer.getQueue().size(), "the sign-in's deadline is scheduled");
+    Runnable expiry = timer.getQueue().peek();
+    assertTrue(timer.remove(expiry));
+    expiry.run();
+
     assertEquals(SignInState.EXPIRED, sent.getLast().state());
     assertTrue(login.killed);
     assertEquals(Optional.empty(), signIns.runningFor("claude"));

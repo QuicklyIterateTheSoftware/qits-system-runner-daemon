@@ -290,6 +290,46 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** The latest {@code estate}, kept across reconnects; null before the first. */
   private volatile Estate estate;
 
+  /**
+   * The newest {@code estate} to arrive, set as its frame is decoded on the socket's loop, so in
+   * arrival order (qits-3678). The toolkit runs domain frames on a pool, concurrent and unordered,
+   * so the order in which their threads reach {@link #onEstate} says nothing about which came last.
+   * Kept across reconnects like {@link #estate}: every decoded frame is handed to the domain (one
+   * parked on a session's Ack gate too), so this only ever names an estate whose own {@link
+   * #onEstate} is still to come, and any later estate, on any connection, replaces it.
+   */
+  private volatile Estate newest;
+
+  /** Held while {@link #onEstate} compares with {@link #newest} and stores {@link #estate}. */
+  private final Object estateOrder = new Object();
+
+  private final DomainCodec<SystemRunnerMessage> codec =
+      new DomainCodec<>() {
+        @Override
+        public Class<SystemRunnerMessage> messageType() {
+          return CODEC.messageType();
+        }
+
+        @Override
+        public Set<String> types() {
+          return CODEC.types();
+        }
+
+        @Override
+        public Map<String, Object> encode(SystemRunnerMessage message) {
+          return CODEC.encode(message);
+        }
+
+        @Override
+        public SystemRunnerMessage decode(String type, Map<String, Object> map) {
+          SystemRunnerMessage message = CODEC.decode(type, map);
+          if (message instanceof Estate e) {
+            newest = e;
+          }
+          return message;
+        }
+      };
+
   /** This connection's {@code estate} arrived: only then is anything removed. */
   private volatile boolean estateThisSession;
 
@@ -821,7 +861,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   @Override
   public DomainCodec<SystemRunnerMessage> codec() {
-    return CODEC;
+    return codec;
   }
 
   /**
@@ -1354,7 +1394,16 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * the purges are made, and the {@code inventory} says what is left.
    */
   private void onEstate(Estate e, RunnerSession session) {
-    estate = e;
+    synchronized (estateOrder) {
+      // qits-3678: an older frame whose thread came after a newer one's must not become the
+      // latest, or convergeEstate skips the newer one as overtaken and converges this one.
+      Estate last = newest;
+      if (last != null && e != last) {
+        LOG.debugf("system-runner skipped an estate: a newer one had arrived before its turn");
+        return;
+      }
+      estate = e;
+    }
     if (decommissioning) {
       return;
     }
