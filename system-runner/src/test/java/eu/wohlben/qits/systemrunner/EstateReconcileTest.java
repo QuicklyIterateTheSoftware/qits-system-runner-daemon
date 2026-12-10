@@ -2259,18 +2259,27 @@ class EstateReconcileTest {
     // The line this runner's inspect reads off a container from before qits-2091.
     inspected(L1, H1, "null", "<no value>");
     estateThenAck(workspace(L1, H1));
-    start();
+    try (LogCapture log = LogCapture.start(SystemRunnerDomain.class)) {
+      start();
 
-    Inventory inventory = awaitInventory(i -> leaseOf(i, L1, r -> true));
-    assertEquals(new LeaseReport(L1, LeaseState.RUNNING, H1, null, null), report(inventory, L1));
-    awaitTrue(() -> runner.session().held().equals(List.of(L1)));
-    // A second estate converges the lease again: still nothing to do.
-    int sent = host.all(Inventory.class).size();
-    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
-    awaitTrue(() -> host.all(Inventory.class).size() >= sent + 2);
-    for (String verb : List.of("run", "start", "stop", "rm")) {
-      assertFalse(touched(verb, lease(L1)), docker.calls()::toString);
+      Inventory inventory = awaitInventory(i -> leaseOf(i, L1, r -> true));
+      assertEquals(new LeaseReport(L1, LeaseState.RUNNING, H1, null, null), report(inventory, L1));
+      awaitTrue(() -> runner.session().held().equals(List.of(L1)));
+      // The first estate's own convergence, before the second comes: the inventory above can be
+      // the Ack's, and only the newest estate to arrive is converged (qits-3601, qits-3678).
+      awaitTrue(() -> convergences(log) >= 1);
+      // A second estate converges the lease again: still nothing to do.
+      host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+      awaitTrue(() -> convergences(log) >= 2 && domain.quiescent());
+      for (String verb : List.of("run", "start", "stop", "rm")) {
+        assertFalse(touched(verb, lease(L1)), docker.calls()::toString);
+      }
     }
+  }
+
+  /** How many estates the domain has converged: one INFO line each. */
+  private static long convergences(LogCapture log) {
+    return log.lines().stream().filter(l -> l.startsWith("INFO system-runner's estate:")).count();
   }
 
   /** The lease's container as the inspect answers it from now on, its dns and generation said. */
