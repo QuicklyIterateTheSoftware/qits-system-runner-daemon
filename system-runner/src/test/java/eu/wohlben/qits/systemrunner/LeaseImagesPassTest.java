@@ -1,5 +1,7 @@
 package eu.wohlben.qits.systemrunner;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.wohlben.qits.runner.protocol.Ack;
@@ -28,10 +30,12 @@ import io.vertx.core.Vertx;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -53,6 +57,9 @@ import org.junit.jupiter.api.io.TempDir;
  * image's repository (the workspace image) as the whole truth and remove a tag the coming estate is
  * about to keep warm or run. The harness is {@link EstateReconcileTest}'s: a real {@link
  * RunnerRuntime} against {@link FakeRunnerHost} and {@link FakeDocker}.
+ *
+ * <p>And the scope qits-3545 widened: every slot prefix of the {@code Ack}, the node mirror's and the
+ * runner's own repository, and {@code <none>} rows, removed by id.
  */
 @EnabledOnOs(OS.LINUX)
 class LeaseImagesPassTest {
@@ -68,6 +75,18 @@ class LeaseImagesPassTest {
   private static final String REGISTRY = "registry.example:5000/qits/";
   private static final String WS_IMAGE = REGISTRY + "workspace:2026.1023.1";
   private static final String OLD_TAG = REGISTRY + "workspace:2026.1001.1";
+
+  private static final String RELEASE_TOOLS = REGISTRY + "build-images/release-tools:latest";
+  private static final String MIRROR = REGISTRY + "qits-mirror-node:2026.1209.225025";
+  private static final String SELF_IMAGE = REGISTRY + "qits-system-runner:2026.1210.1";
+
+  private static final List<String> SLOT_PREFIXES =
+      Arrays.asList(
+          REGISTRY + "ci-",
+          REGISTRY + "workspace",
+          REGISTRY + "project-agent",
+          null,
+          REGISTRY + "build-images");
 
   private static final SystemRunnerAck ACK =
       new SystemRunnerAck(
@@ -150,6 +169,140 @@ class LeaseImagesPassTest {
             .map(FakeDocker::withoutConfig)
             .anyMatch(c -> c.equals(List.of("image", "rm", OLD_TAG))),
         docker.calls()::toString);
+  }
+
+  @Test
+  void theScopeCoversEverySlotPrefixAndThePlatformImagesInsideTheRegistryOnly() {
+    LeaseImagesPass.Scope none =
+        LeaseImagesPass.Scope.of(Set.of(), SLOT_PREFIXES, List.of(MIRROR, SELF_IMAGE));
+    assertEquals(LeaseImagesPass.Scope.NONE, none, "nothing before an estate (qits-2513)");
+
+    LeaseImagesPass.Scope scope =
+        LeaseImagesPass.Scope.of(
+            Set.of(RELEASE_TOOLS),
+            SLOT_PREFIXES,
+            Arrays.asList(MIRROR, SELF_IMAGE, "docker.io/acme/mirror:1", null, " "));
+    // Slot types this node runs no lease of are covered too.
+    assertTrue(scope.covers(REGISTRY + "project-agent"));
+    assertTrue(scope.covers(REGISTRY + "workspace"));
+    assertTrue(scope.covers(REGISTRY + "ci-go"));
+    assertTrue(scope.covers(REGISTRY + "build-images/ci-slot"));
+    assertTrue(scope.covers(REGISTRY + "build-images/release-tools"));
+    assertTrue(scope.covers(REGISTRY + "qits-mirror-node"));
+    assertTrue(scope.covers(REGISTRY + "qits-system-runner"));
+    // A name boundary, and nothing outside the platform registry.
+    assertFalse(scope.covers(REGISTRY + "workspaces"));
+    assertFalse(scope.covers(REGISTRY + "build-images-old"));
+    assertFalse(scope.covers(REGISTRY + "qits-ci"));
+    assertFalse(scope.covers("docker.io/acme/mirror"));
+    assertFalse(scope.covers("other.example/qits/workspace"));
+    assertFalse(scope.covers("postgres"));
+    // A platform image outside the registry is still kept.
+    assertTrue(scope.keep().contains("docker.io/acme/mirror:1"));
+    assertTrue(scope.keep().containsAll(List.of(RELEASE_TOOLS, MIRROR, SELF_IMAGE)));
+
+    assertEquals("registry.example:5000/qits/", LeaseImagesPass.root(REGISTRY + "workspace"));
+    assertEquals(null, LeaseImagesPass.root("docker.io/library"));
+    assertEquals(null, LeaseImagesPass.root("workspace"));
+  }
+
+  /**
+   * The laptop target's disk (qits-3545): RELEASE leases only, and every one of these images was
+   * kept before.
+   */
+  @Test
+  void aPassRemovesEveryUnusedPlatformImageThatIsNotCurrentAndNothingElse() throws Exception {
+    String rtOld = id('b');
+    String ciSlot = id('c');
+    String agentOld = id('d');
+    String wsOld = id('e');
+    String mirrorOld = id('f');
+    String selfOld = id('1');
+    String wsUsed = id('4');
+    docker.answerFor("image-inspect", RELEASE_TOOLS, 0, id('a') + "\n", "");
+    docker.answerFor("image-inspect", MIRROR, 0, id('2') + "\n", "");
+    docker.answerFor("image-inspect", SELF_IMAGE, 0, id('3') + "\n", "");
+    docker.answerFor("ps", "ancestor=" + wsUsed, 0, "c0ffee\n", "");
+    docker.answer(
+        "image-ls",
+        0,
+        String.join(
+            "\n",
+            RELEASE_TOOLS + "|" + id('a'),
+            REGISTRY + "build-images/release-tools:<none>|" + rtOld,
+            REGISTRY + "build-images/ci-slot:<none>|" + ciSlot,
+            REGISTRY + "project-agent:2026.1208.72528|" + agentOld,
+            // The same image under its digest only: the tagged row is the one handled.
+            REGISTRY + "project-agent:<none>|" + agentOld,
+            REGISTRY + "workspace:2026.1206.233553|" + wsOld,
+            REGISTRY + "workspace:in-use|" + wsUsed,
+            MIRROR + "|" + id('2'),
+            REGISTRY + "qits-mirror-node:2026.1208.113404|" + mirrorOld,
+            SELF_IMAGE + "|" + id('3'),
+            REGISTRY + "qits-system-runner:<none>|" + selfOld,
+            // The running mirror under a second tag: kept by id.
+            REGISTRY + "qits-mirror-node:latest|" + id('2'),
+            REGISTRY + "qits-ci:2026.1|" + id('5'),
+            "postgres:15|" + id('6'),
+            "<none>:<none>|" + id('7'),
+            "other.example/qits/workspace:1|" + id('8'))
+            + "\n",
+        "");
+
+    passWith(
+        LeaseImagesPass.Scope.of(Set.of(RELEASE_TOOLS), SLOT_PREFIXES, List.of(MIRROR, SELF_IMAGE)));
+
+    List<List<String>> removed =
+        docker.calls().stream().map(FakeDocker::withoutConfig).filter(this::isRemoval).toList();
+    assertEquals(
+        List.of(
+            List.of("image", "rm", rtOld),
+            List.of("image", "rm", ciSlot),
+            List.of("image", "rm", REGISTRY + "project-agent:2026.1208.72528"),
+            List.of("image", "rm", REGISTRY + "workspace:2026.1206.233553"),
+            List.of("image", "rm", REGISTRY + "qits-mirror-node:2026.1208.113404"),
+            List.of("image", "rm", selfOld)),
+        removed,
+        docker.calls()::toString);
+  }
+
+  @Test
+  void theDomainsScopeTakesTheAcksSlotPrefixesOnceAnEstateArrived() throws Exception {
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, ACK.extensions()));
+          }
+        };
+    start();
+    awaitTrue(() -> host.all(Inventory.class).size() >= 1);
+    assertEquals(LeaseImagesPass.Scope.NONE, domain.imageScope());
+
+    host.send(new Estate(List.of(), List.of()));
+    awaitTrue(() -> domain.currentImages().contains(WS_IMAGE));
+    LeaseImagesPass.Scope scope = domain.imageScope();
+    assertTrue(scope.covers(REGISTRY + "project-agent"), scope::toString);
+    assertTrue(scope.covers(REGISTRY + "ci-go"), scope::toString);
+    assertTrue(scope.keep().contains(WS_IMAGE), scope::toString);
+  }
+
+  private static String id(char c) {
+    return "sha256:" + String.valueOf(c).repeat(64);
+  }
+
+  private void passWith(LeaseImagesPass.Scope scope) {
+    new LeaseImagesPass(
+            () -> scope, new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(10)))
+        .run(
+            new HousekeepingContext(
+                IDENTITY,
+                TARGET,
+                null,
+                null,
+                Duration.ofSeconds(10),
+                state,
+                Clock.systemUTC(),
+                Logger.getLogger(LeaseImagesPassTest.class)));
   }
 
   private boolean isRemoval(List<String> call) {

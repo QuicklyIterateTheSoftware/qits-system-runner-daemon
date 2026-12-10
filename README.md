@@ -67,6 +67,16 @@ lease in it (`SystemRunnerDomain`, `LeaseLauncher`):
   warm pull never holds the convergence and never fails a lease; one that fails is logged once and
   tried again when a later estate (or a reconnect's `Ack`, from the kept estate) names the image.
   The housekeeping that removes old lease images keeps every warm image of the latest estate.
+- **Old platform images are removed** by a housekeeping pass (`LeaseImagesPass`), once an estate
+  has been taken. It looks at the repositories of the current images, at every repository under the
+  `Ack`'s slot image prefixes — also for slot types this node runs no lease of, so a node whose
+  desk slots went to 0 does not keep its last project-agent image — and at the node mirror's and
+  the runner's own repository inside the platform registry (`<host>/<namespace>/` of a slot
+  prefix). It removes each image there that is not current, not the mirror's or the runner's
+  running image, and that no container, running or stopped, was created from; `<none>` rows (an
+  image only its digest names, which `docker image prune` leaves on the containerd store) by their
+  id. `docker image rm` without `-f`, never a prune. Images outside the platform registry are
+  never looked at (qits-3545).
 
 It reports an `inventory` at the greeting, around every convergence and whenever the periodic look
 sees a change; probes the agent logins on the credential volume (`loginState`) after every

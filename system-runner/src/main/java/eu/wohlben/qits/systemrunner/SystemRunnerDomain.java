@@ -75,6 +75,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 import org.jboss.logging.Logger;
 
 /**
@@ -227,6 +228,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /** Clears stale UDP conntrack entries when a host-publishing container starts (qits-3554). */
   private final UdpConntrackSweep udpConntrack;
+
+  /** The runner's own image, read once found ({@link NodeMirrorPlane#ownImage}). */
+  private final Supplier<Optional<String>> selfImage;
 
   /**
    * The build plane with the latest {@code Ack}'s registry mirrors merged in, and the node's image
@@ -582,6 +586,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.memory =
         new MemorySampler(cgroups, buildkit.memoryCapBytes(), buildkit.concurrentBuilds());
     this.docker = RunnerDocker.of(identity, settings);
+    this.selfImage = NodeMirrorPlane.ownImage(docker);
     this.targetId = settings.runnerId();
     this.slots = settings.slots();
     this.names = new TargetNames(identity, settings.runnerId());
@@ -613,7 +618,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         new UdpConntrackSweep(
             docker,
             ContainerEvents.FORKED,
-            NodeMirrorPlane.ownImage(docker),
+            selfImage,
             identity,
             settings.runnerId());
     this.basePlane =
@@ -641,7 +646,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker);
     this.releaseWork =
         new ReleaseWork(
-            identity, settings.runnerId(), docker, volumes, NodeMirrorPlane.ownImage(docker));
+            identity, settings.runnerId(), docker, volumes, selfImage);
     this.execs =
         new LeaseExecs(docker, names, containers, this::entryOf, this::holdsReleaseWork, LeaseExecs.BASE);
     this.platformDns = new PlatformDns(docker, resolvConf);
@@ -651,7 +656,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             settings.runnerId(),
             docker,
             leaseNetwork,
-            NodeMirrorPlane.ownImage(docker),
+            selfImage,
             this::registryPull,
             settings.stateDir(),
             basePlane.names().network(),
@@ -1243,7 +1248,28 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** The old lease images, after the toolkit's own passes. */
   @Override
   public List<HousekeepingPass> housekeeping() {
-    return List.of(new LeaseImagesPass(docker, this::currentImages));
+    return List.of(new LeaseImagesPass(this::imageScope, docker));
+  }
+
+  /**
+   * What {@link LeaseImagesPass} looks at (qits-3545): the current images, every slot type's image
+   * prefix from the latest {@code Ack} — the types this node runs no lease of included — and the
+   * node mirror's and the runner's own images. Nothing until an estate has been taken (qits-2513).
+   */
+  LeaseImagesPass.Scope imageScope() {
+    Set<String> current = currentImages();
+    if (current.isEmpty()) {
+      return LeaseImagesPass.Scope.NONE;
+    }
+    SystemRunnerAck a = ack;
+    List<String> prefixes = new ArrayList<>();
+    for (SlotType type : SlotType.values()) {
+      prefixes.add(a.slotImages().of(type));
+    }
+    List<String> platform = new ArrayList<>();
+    platform.add(a.nodeMirrorOrOff().image());
+    selfImage.get().ifPresent(platform::add);
+    return LeaseImagesPass.Scope.of(current, prefixes, platform);
   }
 
   /** When the running pull of {@code image} started; empty once it settled, its outcome kept. */
