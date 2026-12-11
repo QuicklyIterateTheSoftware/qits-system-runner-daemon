@@ -222,6 +222,8 @@ A `LeaseSpec` arrives over a socket and becomes an argv to a root-equivalent dae
   never gets the owner label: the toolkit's reconcile removes every owner-labelled container that
   is not a held lease. `DISK_USAGE` (`docker system df`) is the one read of node-wide totals; it
   answers no name.
+  `VOLUME_SIZES` (`docker system df -v`) reads node-wide too, and drops every row that is not in
+  `LIST_VOLUMES`'s answer before it is answered.
 - **A spec's environment is never logged**: it carries the lease's token.
 
 ## The toolkit's calls are pacted here (qits-1163)

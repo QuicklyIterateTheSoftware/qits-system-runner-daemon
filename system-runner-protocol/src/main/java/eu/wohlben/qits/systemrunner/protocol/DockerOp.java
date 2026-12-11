@@ -6,7 +6,8 @@ package eu.wohlben.qits.systemrunner.protocol;
  * qits.system.runner=<targetId>}, a volume such a container mounts, or the runner's node mirror
  * (its container and volumes, under their derived names and the mirror's stamp label {@code
  * qits.system.runner.mirror}; qits-3677) — and one docker command each, except {@link
- * #DISK_USAGE}, which reads the node's totals; an op this version does not know is a refused frame,
+ * #DISK_USAGE}, which reads the node's totals, and {@link #VOLUME_SIZES}, which reads every volume's
+ * size and answers only this target's; an op this version does not know is a refused frame,
  * never a guess.
  */
 public enum DockerOp {
@@ -28,7 +29,7 @@ public enum DockerOp {
   /**
    * {@code docker volume ls}, filtered by the owner label, plus the node mirror's volumes and the
    * volumes a container carrying the owner label mounts; each row's {@code ownedBy} says which
-   * ({@code label}, {@code mirror} or {@code mount}). No size: see {@link #DISK_USAGE}.
+   * ({@code label}, {@code mirror} or {@code mount}). No size: see {@link #VOLUME_SIZES}.
    */
   LIST_VOLUMES,
   /** {@code docker volume inspect} of one volume, labelled or mounted by an owned container. */
@@ -50,10 +51,23 @@ public enum DockerOp {
    * {"types": [...]}}. The node's totals, never a name: docker walks every volume to say it, so it
    * runs under a deadline of its own, longer than the other ops'. {@code name} is ignored.
    */
-  DISK_USAGE;
+  DISK_USAGE,
+  /**
+   * {@code docker system df -v} (qits-3677): the size of each of this target's own volumes — the
+   * same set {@link #LIST_VOLUMES} answers — as {@code {"volumes": [{name, ownedBy, sizeBytes,
+   * links}…]}}, {@code sizeBytes} and {@code links} null where docker did not measure them (never
+   * 0). Every other volume on the node is left out. A separate op so the plain listing stays fast:
+   * docker walks every volume to say it, so it runs under the same deadline as {@link #DISK_USAGE},
+   * and an answer docker did not give in full is {@code FAILED}, never a short list. {@code name} is
+   * ignored.
+   */
+  VOLUME_SIZES;
 
   /** Whether the op names one container or volume, so {@link Docker#name()} is required. */
   public boolean named() {
-    return this != LIST_CONTAINERS && this != LIST_VOLUMES && this != DISK_USAGE;
+    return this != LIST_CONTAINERS
+        && this != LIST_VOLUMES
+        && this != DISK_USAGE
+        && this != VOLUME_SIZES;
   }
 }

@@ -1,5 +1,8 @@
 package eu.wohlben.qits.systemrunner;
 
+import eu.wohlben.qits.containers.driver.ContainersDriver.VolumeUsage;
+import eu.wohlben.qits.containers.driver.ContainersTimeouts;
+import eu.wohlben.qits.containers.driver.DockerContainersDriver;
 import eu.wohlben.qits.containers.driver.docker.ContainerProcess;
 import eu.wohlben.qits.containers.driver.docker.DockerArgv;
 import eu.wohlben.qits.containers.driver.docker.ExecArgv;
@@ -59,6 +62,14 @@ import org.jboss.logging.Logger;
  * node's four totals, no name in them, under {@value #DISK_USAGE_SECONDS}s of its own — docker
  * walks every volume to say it (qits-1621).
  *
+ * <p><b>This target's volume sizes</b> ({@code VOLUME_SIZES}, qits-3677) are {@code docker system
+ * df -v}, read with the containers driver's own reader, and answered only for the volumes {@code
+ * LIST_VOLUMES} answers — each row {@code {name, ownedBy, sizeBytes, links}}, a size or a count
+ * docker did not measure null, never 0. Docker's listing is node-wide; every other volume in it is
+ * dropped here. Under {@value #VOLUME_SIZES_SECONDS}s of its own, and an answer cut short is
+ * {@code FAILED}: a short list would read as volumes that hold nothing. A separate op, so the plain
+ * listing stays as fast as it was.
+ *
  * <p><b>A volume is also owned by being mounted.</b> A lease adopted from the retired
  * qits-workspaces-runner mounts volumes under that runner's names ({@code
  * qits-workspaces-runner-ws-5053-8d45fd1d}) and without the owner label. Such a volume counts as
@@ -98,6 +109,9 @@ final class DockerOperations {
 
   /** {@code docker system df}'s deadline: it sizes every volume on the node (qits-1621). */
   static final int DISK_USAGE_SECONDS = 120;
+
+  /** {@code docker system df -v}'s deadline: the driver's, it walks every volume's files. */
+  static final int VOLUME_SIZES_SECONDS = (int) ContainersTimeouts.VOLUME_USAGE.toSeconds();
 
   /** Every text answer's cap, in UTF-8 bytes: the log, an exec's stdout and its stderr each. */
   static final int OUTPUT_CAP = 1024 * 1024;
@@ -150,6 +164,7 @@ final class DockerOperations {
         case INSPECT_VOLUME -> inspectVolume(request);
         case LOG_PAGE -> logPage(request);
         case DISK_USAGE -> diskUsage(request.requestId());
+        case VOLUME_SIZES -> volumeSizes(request.requestId());
       };
     } catch (RuntimeException e) {
       LOG.warnf("system-runner's docker %s of %s failed: %s", request.op(), request.name(), e);
@@ -330,6 +345,67 @@ final class DockerOperations {
         types.truncated(),
         null,
         null);
+  }
+
+  /**
+   * The sizes of the volumes {@link #listVolumes} answers, as {@code {"volumes": [...]}}: one row
+   * per owned volume in that listing's order, {@code sizeBytes} and {@code links} null where docker
+   * did not measure them — or where {@code df -v} did not name the volume at all (made between the
+   * two reads). The owned set is read first, so a node whose docker cannot list is failed before the
+   * slow walk; a {@code df -v} that timed out, failed or was cut by the stdout cap is failed.
+   */
+  private DockerResult volumeSizes(UUID requestId) {
+    DockerResult owned = listVolumes(requestId);
+    if (owned.status() != DockerStatus.OK) {
+      return owned;
+    }
+    List<String> argv = DockerArgv.systemDfVolumes(docker.binary());
+    Duration deadline = Duration.ofSeconds(VOLUME_SIZES_SECONDS);
+    RunnerDocker.Result df = docker.run(argv, deadline);
+    if (df.timedOut()) {
+      return failed(
+          requestId,
+          "docker did not answer within " + deadline.toSeconds() + "s: docker system df -v");
+    }
+    if (!df.ok()) {
+      return failed(requestId, "docker system df -v failed: " + df.detail());
+    }
+    if (df.stdoutTruncated()) {
+      return failed(
+          requestId,
+          "docker system df -v answered more than the runner reads ("
+              + ContainerProcess.STDOUT_CAP
+              + " bytes): the sizes are not read short");
+    }
+    Map<String, VolumeUsage> usage = new LinkedHashMap<>();
+    for (VolumeUsage volume : DockerContainersDriver.readVolumeUsage(df.stdout())) {
+      usage.put(volume.name(), volume);
+    }
+    JsonArray rows = new JsonArray();
+    JsonArray listed = new JsonArray(owned.body());
+    for (int i = 0; i < listed.size(); i++) {
+      JsonObject row = listed.getJsonObject(i);
+      String name = row.getString("Name");
+      VolumeUsage measured = usage.get(name);
+      rows.add(
+          new JsonObject()
+              .put("name", name)
+              .put("ownedBy", row.getString("ownedBy"))
+              .put("sizeBytes", measured == null ? null : measuredOrNull(measured.sizeBytes()))
+              .put("links", measured == null ? null : measuredOrNull(measured.links())));
+    }
+    return new DockerResult(
+        requestId,
+        DockerStatus.OK,
+        new JsonObject().put("volumes", rows).encode(),
+        owned.truncated(),
+        null,
+        null);
+  }
+
+  /** Docker's measure, or null for {@link VolumeUsage#UNKNOWN}: unmeasured is never 0. */
+  private static Long measuredOrNull(long value) {
+    return value == VolumeUsage.UNKNOWN ? null : value;
   }
 
   // --- one container -----------------------------------------------------------------------------

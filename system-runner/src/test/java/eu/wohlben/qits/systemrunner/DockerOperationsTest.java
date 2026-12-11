@@ -470,6 +470,116 @@ class DockerOperationsTest {
     assertTrue(late.body().contains("120s"), late.body());
   }
 
+  /** This target's labelled volume and its mirror's state volume; another runner's mirror too. */
+  private void ownedVolumesForSizes() {
+    noOwnedContainers();
+    answer(
+        "docker volume ls --filter label=qits.system.runner=r1",
+        "{\"Name\":\"" + VOLUME + "\"}\n");
+    answer(
+        "docker volume ls --filter label=qits.system.runner.mirror",
+        "{\"Name\":\"" + MIRROR_STATE + "\"}\n{\"Name\":\"" + OTHER_STATE + "\"}\n");
+  }
+
+  @Test
+  void theVolumeSizesAreDockerSystemDfVerboseUnderItsOwnDeadlineAndOnlyThisTargetsVolumes() {
+    ownedVolumesForSizes();
+    answer(
+        "docker system df -v",
+        VOLUME
+            + "|1|1.5GB\n"
+            + MIRROR_STATE
+            + "|1|12.3MB\n"
+            + OTHER_STATE
+            + "|1|9GB\n"
+            + "somebody-elses-volume|0|40GB\n");
+
+    DockerResult result = ask(DockerOp.VOLUME_SIZES, null);
+
+    assertEquals(DockerStatus.OK, result.status(), result.body());
+    List<String> df = calls.getLast();
+    assertEquals(
+        List.of(
+            "docker",
+            "system",
+            "df",
+            "-v",
+            "--format",
+            "{{range .Volumes}}{{.Name}}|{{.Links}}|{{.Size}}\\n{{end}}"),
+        df);
+    assertEquals(Duration.ofSeconds(120), deadlines.getLast());
+    assertEquals(DockerOperations.VOLUME_SIZES_SECONDS, 120);
+    JsonArray rows = new JsonObject(result.body()).getJsonArray("volumes");
+    assertEquals(2, rows.size(), rows::encode);
+    JsonObject labelled = rows.getJsonObject(0);
+    assertEquals(VOLUME, labelled.getString("name"));
+    assertEquals("label", labelled.getString("ownedBy"));
+    assertEquals(1_500_000_000L, labelled.getLong("sizeBytes"));
+    assertEquals(1L, labelled.getLong("links"));
+    JsonObject mirror = rows.getJsonObject(1);
+    assertEquals(MIRROR_STATE, mirror.getString("name"));
+    assertEquals("mirror", mirror.getString("ownedBy"));
+    assertTrue(mirror.getLong("sizeBytes") > 12_000_000L, mirror::encode);
+    assertFalse(result.body().contains("somebody-elses-volume"), result.body());
+    assertFalse(result.body().contains(OTHER_STATE), result.body());
+    assertFalse(result.truncated());
+  }
+
+  @Test
+  void aSizeOrCountDockerDidNotMeasureIsNullNeverZero() {
+    ownedVolumesForSizes();
+    answer("docker system df -v", VOLUME + "|N/A|N/A\n");
+
+    JsonArray rows =
+        new JsonObject(ask(DockerOp.VOLUME_SIZES, null).body()).getJsonArray("volumes");
+
+    assertEquals(2, rows.size(), rows::encode);
+    assertTrue(rows.getJsonObject(0).containsKey("sizeBytes"), rows::encode);
+    assertNull(rows.getJsonObject(0).getValue("sizeBytes"), rows::encode);
+    assertNull(rows.getJsonObject(0).getValue("links"), rows::encode);
+    // the mirror's volume is owned but df -v did not name it: listed, unmeasured
+    assertEquals(MIRROR_STATE, rows.getJsonObject(1).getString("name"));
+    assertNull(rows.getJsonObject(1).getValue("sizeBytes"), rows::encode);
+  }
+
+  @Test
+  void aVolumeSizesReadThatFailedTimedOutOrWasCutIsFailedNeverAShortList() {
+    ownedVolumesForSizes();
+    answer("docker system df -v", 1, "", "Cannot connect to the Docker daemon");
+    DockerResult failed = ask(DockerOp.VOLUME_SIZES, null);
+    assertEquals(DockerStatus.FAILED, failed.status());
+    assertTrue(failed.body().contains("Cannot connect to the Docker daemon"), failed.body());
+
+    answers.put(
+        "docker system df -v", new RunnerDocker.Result(-1, "", "killed", true, false));
+    DockerResult late = ask(DockerOp.VOLUME_SIZES, null);
+    assertEquals(DockerStatus.FAILED, late.status());
+    assertTrue(late.body().contains("120s"), late.body());
+
+    answers.put(
+        "docker system df -v",
+        new RunnerDocker.Result(0, VOLUME + "|1|1GB\n", "", false, true));
+    DockerResult cut = ask(DockerOp.VOLUME_SIZES, null);
+    assertEquals(DockerStatus.FAILED, cut.status());
+    assertTrue(cut.body().contains("not read short"), cut.body());
+
+    answers.clear();
+    calls.clear();
+    answer("docker volume ls", 1, "", "Cannot connect to the Docker daemon");
+    DockerResult unlisted = ask(DockerOp.VOLUME_SIZES, null);
+    assertEquals(DockerStatus.FAILED, unlisted.status());
+    assertTrue(
+        calls.stream().noneMatch(c -> c.contains("df")),
+        "no slow walk when the owned volumes cannot be listed: " + calls);
+  }
+
+  @Test
+  void thePlainVolumeListingNeverAsksForSizes() {
+    ownedVolumesForSizes();
+    ask(DockerOp.LIST_VOLUMES, null);
+    assertTrue(calls.stream().noneMatch(c -> c.contains("df")), calls::toString);
+  }
+
   // --- one container -----------------------------------------------------------------------------
 
   @Test

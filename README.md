@@ -1044,6 +1044,15 @@ this change is seen as it is, with nothing relabelled. It still never carries th
 which the toolkit's reconcile removes containers by (`EstateReconcileTest` holds it). A runner
 before qits-3677 refuses a `docker` frame that asks `DISK_USAGE`.
 
+qits-3677 also adds, with no capability bump, the `docker` op `VOLUME_SIZES`: `docker system df
+-v`, read with qits-containers-driver's reader (`DockerContainersDriver.readVolumeUsage`), answered
+as `{"volumes": [{name, ownedBy, sizeBytes, links}…]}` for exactly the volumes `LIST_VOLUMES`
+answers, in its order — every other volume on the node is dropped. `sizeBytes` and `links` are null
+where docker did not measure them (never 0), and for an owned volume `df -v` did not name. Under
+120 s of its own (`ContainersTimeouts.VOLUME_USAGE`); a `df -v` that failed, timed out or passed the
+runner's stdout cap is `FAILED`, never a short list. `LIST_VOLUMES` itself is unchanged and never
+sizes anything. A runner before it refuses a `docker` frame that asks `VOLUME_SIZES`.
+
 qits-3545 adds, with no capability bump: a lease entry's `repository` (`{projectId, name}`), left out
 while null and read as none when this version cannot read it (an estate never fails on it). A runner
 before it ignores the field, and the lease runs without the mirror's objects. So release the runner

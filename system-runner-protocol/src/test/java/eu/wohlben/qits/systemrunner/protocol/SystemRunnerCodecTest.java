@@ -194,6 +194,7 @@ class SystemRunnerCodecTest {
         new SignInProgress(S1, null, SignInState.FAILED, null, null, "Login failed"),
         new Docker(R1, DockerOp.LIST_CONTAINERS, null, null, null, null, null),
         new Docker(R1, DockerOp.DISK_USAGE, null, null, null, null, null),
+        new Docker(R1, DockerOp.VOLUME_SIZES, null, null, null, null, null),
         new Docker(R1, DockerOp.LOGS, LEASE_CONTAINER, 500, "10m", null, null),
         new Docker(
             R1, DockerOp.LOG_PAGE, LEASE_CONTAINER, null, "2026-12-07T16:00:00.1Z", null, null),
@@ -1066,6 +1067,17 @@ class SystemRunnerCodecTest {
             + "\"tail\":null,\"since\":null,\"argv\":null,\"timeoutSeconds\":null}",
         new Docker(R1, DockerOp.DISK_USAGE, null, null, null, null, null));
     assertFalse(DockerOp.DISK_USAGE.named());
+  }
+
+  @Test
+  void thisTargetsVolumeSizesAreADockerOpThatNamesNothing() {
+    assertJson(
+        "{\"type\":\"docker\",\"requestId\":\""
+            + R1
+            + "\",\"op\":\"VOLUME_SIZES\",\"name\":null,"
+            + "\"tail\":null,\"since\":null,\"argv\":null,\"timeoutSeconds\":null}",
+        new Docker(R1, DockerOp.VOLUME_SIZES, null, null, null, null, null));
+    assertFalse(DockerOp.VOLUME_SIZES.named());
   }
 
   // --- the golden spelling ---------------------------------------------------------------------
