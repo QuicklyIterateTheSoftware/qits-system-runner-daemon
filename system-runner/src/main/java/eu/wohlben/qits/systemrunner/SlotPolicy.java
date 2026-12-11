@@ -963,6 +963,11 @@ enum SlotPolicy {
         s.append(" --opt ").append(shellQuote("build-arg:" + key + "=" + nodeArtifacts.get(key)));
       }
     }
+    if (nodeArtifacts != null
+        && nodeArtifacts.containsKey("QITS_NPM_PROXY_URL")
+        && !b.buildArgs().containsKey("QITS_NPM_REPLACE_REGISTRY_HOST")) {
+      s.append(" --opt ").append(shellQuote("build-arg:QITS_NPM_REPLACE_REGISTRY_HOST=always"));
+    }
     for (Map.Entry<String, String> arg : b.buildArgs().entrySet()) {
       s.append(" --opt ")
           .append(shellQuote("build-arg:" + arg.getKey() + "=" + arg.getValue()));

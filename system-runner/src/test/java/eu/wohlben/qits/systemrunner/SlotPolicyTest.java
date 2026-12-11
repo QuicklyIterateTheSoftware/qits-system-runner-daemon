@@ -1323,7 +1323,9 @@ class SlotPolicyTest {
             ALL_MOUNTS.withWorkKey(RELEASE_KEY),
             BUILD,
             LEASES,
-            Map.of("GOPROXY", "http://172.18.0.1:47380/artifacts/registry/artifacts/go/go"),
+            Map.of(
+                "GOPROXY", "http://172.18.0.1:47380/artifacts/registry/artifacts/go/go",
+                "QITS_NPM_PROXY_URL", "http://172.18.0.1:47380/artifacts/mirror/npm/npmjs/"),
             Map.of(),
             build);
     assertEquals(BUILD.buildkitHost(), cs.env().get(SlotPolicy.BUILDKIT_HOST));
@@ -1331,6 +1333,8 @@ class SlotPolicyTest {
     String script = cs.args().get(1);
     assertTrue(script.contains("buildctl build --frontend dockerfile.v0"));
     assertTrue(script.contains("build-arg:GOPROXY=http://172.18.0.1:47380/artifacts/registry/artifacts/go/go"));
+    assertTrue(script.contains("build-arg:QITS_NPM_PROXY_URL=http://172.18.0.1:47380/artifacts/mirror/npm/npmjs/"));
+    assertTrue(script.contains("build-arg:QITS_NPM_REPLACE_REGISTRY_HOST=always"));
     assertTrue(script.contains("build-arg:QITS_DOMAIN=example.eu"));
     assertTrue(script.contains("--opt target='sbom'"));
     assertTrue(script.contains("--output 'type=local,dest=.sbom'"));
