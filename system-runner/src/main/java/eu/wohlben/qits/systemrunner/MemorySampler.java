@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -72,6 +73,7 @@ final class MemorySampler {
   private final Path meminfo;
   private final Path pressureMemory;
   private final Map<String, Sample> samples = new HashMap<>();
+  private volatile Map<String, String> leaseByContainer = Map.of();
   private final Long builderMemoryBytes;
   private final Integer builderConcurrentBuilds;
   private String driver;
@@ -115,8 +117,12 @@ final class MemorySampler {
   synchronized void sample(List<LeaseContainers.Seen> now) {
     node = readNode();
     Set<String> listed = new HashSet<>();
+    Map<String, String> containers = new HashMap<>();
     for (LeaseContainers.Seen seen : now) {
       listed.add(seen.leaseId());
+      if (seen.id() != null && seen.leaseId() != null) {
+        containers.put(seen.id(), seen.leaseId());
+      }
       Sample last = samples.get(seen.leaseId());
       if (last != null && !last.containerId().equals(seen.id())) {
         samples.remove(seen.leaseId());
@@ -148,6 +154,18 @@ final class MemorySampler {
                   coarse(before.memoryPeakBytes(), peak))));
     }
     samples.keySet().retainAll(listed);
+    leaseByContainer = Map.copyOf(containers);
+  }
+
+  /**
+   * The lease whose container has the full id {@code containerId}, as the last sample's listing
+   * had it (running or not), or empty (qits-3739). Not synchronized: the kernel log's thread asks
+   * it while a sample may be reading the tree.
+   */
+  Optional<String> leaseOfContainer(String containerId) {
+    return containerId == null
+        ? Optional.empty()
+        : Optional.ofNullable(leaseByContainer.get(containerId));
   }
 
   /** The last sample of {@code leaseId}, or {@link LeaseMemory#NONE}. */
