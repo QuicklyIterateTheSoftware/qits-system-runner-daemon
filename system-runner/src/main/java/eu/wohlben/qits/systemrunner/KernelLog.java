@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jboss.logging.Logger;
@@ -49,6 +50,12 @@ import org.jboss.logging.Logger;
  * in the ring, so the boot id and the sequence number of the last shipped record are kept in the
  * state directory ({@value #CURSOR}); with the same boot id, records up to that number are skipped,
  * and a new boot starts afresh.
+ *
+ * <p><b>The lease a kill hit</b> (qits-3739): a line whose cgroup is one of this runner's lease
+ * containers also carries {@code qits.lease.id}, as that container's docker events do — so the
+ * kernel's own account of a kill is found by the lease it hit, not only by a container id nobody
+ * has at hand. The containers are the ones the last look listed ({@link
+ * MemorySampler#leaseOfContainer}); a container made since is shipped without it.
  */
 final class KernelLog {
 
@@ -100,6 +107,7 @@ final class KernelLog {
   private final Sleeper sleeper;
   private final Duration retry;
   private final Duration poll;
+  private final Function<String, Optional<String>> leaseOf;
 
   private volatile boolean closed;
   private Thread thread;
@@ -119,6 +127,20 @@ final class KernelLog {
       Sleeper sleeper,
       Duration retry,
       Duration poll) {
+    this(settings, stateDir, records, clock, sleeper, retry, poll, id -> Optional.empty());
+  }
+
+  /** The same, naming the lease of a line's container by {@code leaseOf} (qits-3739). */
+  KernelLog(
+      KernelLogSettings settings,
+      Path stateDir,
+      NodeRecords records,
+      Clock clock,
+      Sleeper sleeper,
+      Duration retry,
+      Duration poll,
+      Function<String, Optional<String>> leaseOf) {
+    this.leaseOf = leaseOf;
     this.device = settings.device();
     this.uptime = settings.uptime();
     this.bootIdFile = settings.bootId();
@@ -315,7 +337,7 @@ final class KernelLog {
     if (p.seq() <= lastSeq || !matches(p.message())) {
       return true;
     }
-    records.ship(nodeRecord(p, at));
+    records.ship(nodeRecord(p, at, leaseOf));
     lastSeq = p.seq();
     if (!bootId.isEmpty()) {
       keep();
@@ -382,13 +404,19 @@ final class KernelLog {
     return Optional.of(m.group(1) != null ? m.group(1) : m.group(2));
   }
 
-  /** WARN, the kernel's text, its sequence and priority, and the container when it names one. */
-  static NodeRecord nodeRecord(Parsed p, long epochNanos) {
+  /**
+   * WARN, the kernel's text, its sequence and priority, the container when it names one, and that
+   * container's lease when {@code leaseOf} knows it (qits-3739).
+   */
+  static NodeRecord nodeRecord(
+      Parsed p, long epochNanos, Function<String, Optional<String>> leaseOf) {
     Map<String, String> attributes = new LinkedHashMap<>();
     attributes.put(ContainerEvents.RECORD_KIND, KIND);
     attributes.put("kernel.seq", Long.toString(p.seq()));
     attributes.put("kernel.priority", Integer.toString(p.priority()));
-    containerId(p.message()).ifPresent(id -> attributes.put("container.id", id));
+    Optional<String> container = containerId(p.message());
+    container.ifPresent(id -> attributes.put("container.id", id));
+    container.flatMap(leaseOf).ifPresent(lease -> attributes.put("qits.lease.id", lease));
     return new NodeRecord(epochNanos, NodeRecord.Level.WARN, p.message(), attributes);
   }
 

@@ -976,7 +976,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             Clock.systemUTC(),
             duration -> Thread.sleep(duration.toMillis()),
             KernelLog.RETRY,
-            KernelLog.POLL);
+            KernelLog.POLL,
+            memory::leaseOfContainer);
     containerEvents.start();
     kernelLog.start();
   }

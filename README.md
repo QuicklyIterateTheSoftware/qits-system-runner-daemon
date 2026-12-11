@@ -145,7 +145,8 @@ log. `qits targets list -o json` maps a target's name to its id. Every record ca
   nothing else. Always WARN. The body is the kernel's text; the attributes are `kernel.seq`,
   `kernel.priority` (the syslog priority as the kernel wrote it, facility bits included: `3` is
   `kern.err`, `6` `kern.info`) and `container.id` when the line names a docker cgroup
-  (`docker-<id>.scope` or `/docker/<id>`). Time is boot plus the record's timestamp; a record that
+  (`docker-<id>.scope` or `/docker/<id>`), plus `qits.lease.id` when that container is one of this
+  runner's leases as the last look listed it (qits-3739). Time is boot plus the record's timestamp; a record that
   arrives live is stamped when it arrives, which also corrects the drift a suspended host leaves.
   This boot's id and the last shipped sequence number are kept in `<stateDir>/kernel-log.cursor`,
   so a restart skips what was shipped and a reboot starts afresh.

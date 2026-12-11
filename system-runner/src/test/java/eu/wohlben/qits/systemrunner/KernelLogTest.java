@@ -22,6 +22,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -63,6 +64,9 @@ class KernelLogTest {
   private final Deque<Runnable> atSleep = new ArrayDeque<>();
 
   private KernelLog reader;
+
+  /** What the reader under test names a container's lease by; none unless a test sets one. */
+  private Function<String, Optional<String>> leaseOf = id -> Optional.empty();
 
   @Test
   void onlyOomKillsAndFatalFaultsShipAsWarnsWithTheirSequencePriorityAndContainer()
@@ -248,6 +252,41 @@ class KernelLogTest {
   }
 
   @Test
+  void aKillInALeaseContainerNamesTheLeaseAndOtherContainersNone() {
+    String other = CID.substring(0, 60) + "ffff";
+    String lease = "01a2624f-9d47-7251-86b9-5b234882e4e3";
+    KernelLog.Parsed hit = KernelLog.parse("6,102,960000000,-;" + OOM_KILL).orElseThrow();
+    KernelLog.Parsed neighbour =
+        KernelLog.parse("6,103,960000000,-;" + OOM_KILL.replace(CID, other)).orElseThrow();
+    Function<String, Optional<String>> leases =
+        id -> CID.equals(id) ? Optional.of(lease) : Optional.empty();
+
+    NodeRecord named = KernelLog.nodeRecord(hit, NOW_NANOS, leases);
+    assertEquals(CID, named.attributes().get("container.id"));
+    assertEquals(lease, named.attributes().get("qits.lease.id"));
+
+    NodeRecord unnamed = KernelLog.nodeRecord(neighbour, NOW_NANOS, leases);
+    assertEquals(other, unnamed.attributes().get("container.id"));
+    assertFalse(unnamed.attributes().containsKey("qits.lease.id"));
+    KernelLog.Parsed noCgroup = KernelLog.parse("3,104,970000000,-;" + OUT_OF_MEMORY).orElseThrow();
+    NodeRecord none = KernelLog.nodeRecord(noCgroup, NOW_NANOS, leases);
+    assertFalse(none.attributes().containsKey("qits.lease.id"));
+  }
+
+  @Test
+  void theReaderShipsALeaseContainersKillWithItsLease() throws Exception {
+    Path kmsg = kmsg("6,102,960000000,-;" + OOM_KILL);
+    uptime("1000.50 3000.00");
+    bootId("boot-a");
+    leaseOf = id -> CID.equals(id) ? Optional.of("lease-1") : Optional.empty();
+
+    run(kmsg);
+
+    assertEquals(1, shipped.size(), shipped::toString);
+    assertEquals("lease-1", shipped.get(0).attributes().get("qits.lease.id"));
+  }
+
+  @Test
   void theParserIgnoresContinuationsAndJunk() {
     assertTrue(KernelLog.parse(" SUBSYSTEM=memory").isEmpty());
     assertTrue(KernelLog.parse("").isEmpty());
@@ -288,7 +327,8 @@ class KernelLogTest {
           }
         },
         KernelLog.RETRY,
-        KernelLog.POLL);
+        KernelLog.POLL,
+        leaseOf);
   }
 
   private Path kmsg(String... lines) throws IOException {

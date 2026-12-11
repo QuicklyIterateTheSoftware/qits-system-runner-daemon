@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -330,6 +331,52 @@ class MemorySamplerTest {
     assertEquals(new MemorySampler.LeaseMemory(0L, 0L, null), sampler.lease("l1"));
     sampler.sample(List.of());
     assertEquals(MemorySampler.LeaseMemory.NONE, sampler.lease("l1"));
+  }
+
+  // ---- kills inside a lease (qits-3739) ---------------------------------------------------------
+
+  @Test
+  void aChildProcessKilledInsideARunningLeaseCountsInItsOomKills() throws IOException {
+    Path scope = Files.createDirectories(root.resolve("system.slice/docker-" + ID1 + ".scope"));
+    events(scope, 0, 0);
+    MemorySampler sampler = sampler();
+    sampler.sample(List.of(running("l1", ID1)));
+    assertEquals(0L, sampler.lease("l1").oomKills());
+
+    // A maven fork inside the container is killed at the lease's limit; its main process lives on,
+    // so docker's State.OOMKilled never says so — the cgroup's oom_kill does.
+    events(scope, 1, 1);
+    sampler.sample(List.of(running("l1", ID1)));
+    assertEquals(new MemorySampler.LeaseMemory(1L, 1L, null), sampler.lease("l1"));
+  }
+
+  @Test
+  void aMainProcessKillTheLookCaughtIsCountedOnceWhenTheLeaseExits() throws IOException {
+    Path scope = Files.createDirectories(root.resolve("system.slice/docker-" + ID1 + ".scope"));
+    events(scope, 0, 0);
+    MemorySampler sampler = sampler();
+    sampler.sample(List.of(running("l1", ID1)));
+    events(scope, 1, 1);
+    sampler.sample(List.of(running("l1", ID1)));
+
+    Files.delete(scope.resolve("memory.events"));
+    Files.delete(scope);
+    // exited(...) carries docker's OOMKilled true: the same kill, never a second one.
+    sampler.sample(List.of(exited("l1", ID1)));
+    sampler.sample(List.of(exited("l1", ID1)));
+    assertEquals(1L, sampler.lease("l1").oomKills());
+  }
+
+  @Test
+  void aContainerIdNamesItsLeaseWhileTheLastLookListedIt() throws IOException {
+    MemorySampler sampler = sampler();
+    assertEquals(Optional.empty(), sampler.leaseOfContainer(ID1));
+    sampler.sample(List.of(running("l1", ID1), exited("l2", ID2)));
+    assertEquals(Optional.of("l1"), sampler.leaseOfContainer(ID1));
+    assertEquals(Optional.of("l2"), sampler.leaseOfContainer(ID2), "an exited one too");
+    assertEquals(Optional.empty(), sampler.leaseOfContainer(null));
+    sampler.sample(List.of(exited("l2", ID2)));
+    assertEquals(Optional.empty(), sampler.leaseOfContainer(ID1), "no longer listed: forgotten");
   }
 
   // ---- the inspect -------------------------------------------------------------------------------
