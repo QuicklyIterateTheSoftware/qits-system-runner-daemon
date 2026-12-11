@@ -82,7 +82,7 @@
             <!-- qits-2665: the runner's own consumer pact of qits-egress's Claude credential doors
                  (EgressCredentialPactTest). -->
             <groupId>eu.wohlben.qits</groupId>
-            <artifactId>qits-egress-golden-masters</artifactId>
+            <artifactId>qits-egress-goservice-golden-masters</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>

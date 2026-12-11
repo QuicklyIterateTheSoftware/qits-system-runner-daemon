@@ -62,9 +62,11 @@
 
         <!-- qits-egress's recordings of its Claude credential doors (qits-2665): the states "a claude
              credential is held" and "no claude credential is held", which EgressCredentialPactTest
-             pacts the runner's hand-over and login state against. A first adoption, so this pin was
-             set by hand; the maintenance bump moves it from here on. -->
-        <qits.egress-golden-masters.version>2026.1130.155946</qits.egress-golden-masters.version>
+             pacts the runner's hand-over and login state against. qits-egress is the Go
+             qits-egress-goservice now (qits-3709) and the Java qits-egress-golden-masters is gone, so
+             they come from qits-egress-goservice-golden-masters (same recordings, index provider
+             still "qits-egress"). Moved by hand for qits-3677; the maintenance bump moves it on. -->
+        <qits.egress-goservice-golden-masters.version>2026.1210.205250</qits.egress-goservice-golden-masters.version>
 
         <!-- Where the platform publishes it. Overridden by CI (-Dqits.maven.repository.url), derived
              from QITS_DOMAIN; the default below is the public host. -->
@@ -139,8 +141,8 @@
             </dependency>
             <dependency>
                 <groupId>eu.wohlben.qits</groupId>
-                <artifactId>qits-egress-golden-masters</artifactId>
-                <version>${qits.egress-golden-masters.version}</version>
+                <artifactId>qits-egress-goservice-golden-masters</artifactId>
+                <version>${qits.egress-goservice-golden-masters.version}</version>
                 <scope>test</scope>
             </dependency>
             <dependency>
